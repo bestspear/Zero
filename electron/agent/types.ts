@@ -169,6 +169,7 @@ export interface ContextBreakdown {
   hardConstraintsTokens: number;
   currentPlanTokens: number;
   coreToolsTokens: number;
+  orchestrationTokens?: number;
   skillsTokens: number;
   mcpTokens: number;
   skillAuthoringTokens: number;

@@ -8,6 +8,14 @@ import type {
   MiddleMessage,
 } from "./types";
 
+export interface InFlightTaskBrief {
+  id: string;
+  kind: "subagent" | "command" | "mcp";
+  label: string;
+  durationMs: number;
+  subagentSessionId?: string;
+}
+
 export interface CompiledContext {
   systemPrompt: string;
   messages: MiddleMessage[];
@@ -114,6 +122,79 @@ function formatPlan(
   return lines.join("\n");
 }
 
+function formatDurationShort(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m > 0 ? `${m}m${String(s).padStart(2, "0")}s` : `${sec}s`;
+}
+
+/**
+ * Compact tail-side orchestration & parallel capability cheat-sheet (~70-95 tokens)
+ * plus live in-flight background tasks/subagents for this session.
+ * Keeps full JSON tool schemas cached at Token 0 while eliminating "single-threaded
+ * tunnel vision" in 100K-1M token loops.
+ */
+function buildOrchestrationSection(
+  baseTools: CoreToolSchema[],
+  inFlightTasks: InFlightTaskBrief[] = []
+): string {
+  const names = new Set(baseTools.map((t) => t.name));
+  const lines: string[] = ["## Core Orchestration & Parallel Capabilities"];
+
+  const parallelCapable = ["fs", "exec", "subagent", "wait", "mcp", "session", "skill"].filter(
+    (n) => names.has(n)
+  );
+  if (parallelCapable.length >= 2) {
+    lines.push(
+      "- Parallel Calls: Emit multiple independent read/search/exec/mcp/subagent calls in ONE turn — Zero runs them concurrently."
+    );
+  }
+
+  if (names.has("subagent")) {
+    lines.push(
+      names.has("wait")
+        ? "- Multi-Agent (`subagent` + `wait`): Split independent modules/audits into parallel scoped subagents (explicitly configuring their 5 core modules), then sync via `wait({ taskIds, mode: \"all\" | \"any\" })` or async callbacks."
+        : "- Multi-Agent (`subagent`): Delegate independent modules/audits to scoped subagents by configuring their 5 core modules explicitly."
+    );
+  }
+
+  if (names.has("exec") && names.has("wait")) {
+    lines.push(
+      "- Long Tasks (`exec` + `wait`): Launch slow builds/tests/scans with `background: true` to keep working in parallel; re-attach via `wait` or inspect 20-min checkpoints."
+    );
+  }
+
+  const extras: string[] = [];
+  if (names.has("browser")) {
+    extras.push("`browser` shares user WebView cookies/cache in headless mode");
+  }
+  if (names.has("session")) {
+    extras.push("`session` inspects peer/subagent logs");
+  }
+  if (extras.length > 0) {
+    lines.push(`- Workspace Tools: ${extras.join("; ")}.`);
+  }
+
+  if (inFlightTasks.length > 0) {
+    const shown = inFlightTasks.slice(0, 10);
+    lines.push(
+      `In-Flight Tasks (${inFlightTasks.length} running — do NOT duplicate; call \`wait\` to sync or continue parallel work):`
+    );
+    for (const tk of shown) {
+      const tag = tk.kind === "subagent" ? "SUBAGENT" : tk.kind === "mcp" ? "MCP" : "CMD";
+      const label = tk.label.length > 72 ? `${tk.label.slice(0, 69)}...` : tk.label;
+      const subRef = tk.subagentSessionId ? ` [session:${tk.subagentSessionId}]` : "";
+      lines.push(`  - [${tag}] ${tk.id} (${formatDurationShort(tk.durationMs)}): ${label}${subRef}`);
+    }
+    if (inFlightTasks.length > shown.length) {
+      lines.push(`  - ...and ${inFlightTasks.length - shown.length} more running`);
+    }
+  }
+
+  return lines.length > 1 ? lines.join("\n") : "";
+}
+
 function serializeMiddleMessage(m: MiddleMessage): string {
   if (m.role === "user") return `USER: ${m.content}`;
   if (m.role === "tool") return `TOOL(${m.toolName}): ${m.content}`;
@@ -170,6 +251,7 @@ export class ContextManager {
       iter?: number;
       previousUnfinishedPlan?: AgentSessionRecord["currentPlan"];
       loopPrompt?: string;
+      inFlightTasks?: InFlightTaskBrief[];
     }
   ): CompiledContext {
     // Respect parent-configured core module overrides (used by subagents)
@@ -241,6 +323,11 @@ export class ContextManager {
         : { count: 0, text: "None registered." };
     const mcpSection = ["## MCP Servers", mcpView.text].join("\n");
 
+    const orchestrationSection = buildOrchestrationSection(
+      baseTools,
+      options?.inFlightTasks ?? []
+    );
+
     const authoringSection = session.skillAuthoringActive ? SKILL_AUTHORING_GUIDE : "";
 
     const identityLine =
@@ -258,6 +345,9 @@ export class ContextManager {
       skillsSection,
       mcpSection,
     ];
+    if (orchestrationSection) {
+      pinnedParts.push(orchestrationSection);
+    }
     if (authoringSection) {
       pinnedParts.push(authoringSection);
     }
@@ -323,6 +413,7 @@ export class ContextManager {
     }
 
     const coreToolsTokens = estimateTokens(JSON.stringify(effectiveTools));
+    const orchestrationTokens = orchestrationSection ? estimateTokens(orchestrationSection) : 0;
     const originalRequestTokens = estimateTokens(originalRequestSection);
     const hardConstraintsTokens = estimateTokens(hardConstraintsSection);
     const currentPlanTokens = estimateTokens(planSection);
@@ -337,6 +428,7 @@ export class ContextManager {
       hardConstraintsTokens +
       currentPlanTokens +
       coreToolsTokens +
+      orchestrationTokens +
       skillsTokens +
       mcpTokens +
       skillAuthoringTokens +
@@ -350,6 +442,7 @@ export class ContextManager {
       hardConstraintsTokens,
       currentPlanTokens,
       coreToolsTokens,
+      orchestrationTokens,
       skillsTokens,
       mcpTokens,
       skillAuthoringTokens,

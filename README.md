@@ -95,6 +95,7 @@ Zero solves both simultaneously by splitting each LLM request into an **immutabl
 │       • Current Execution Plan (live statuses + enforcement rules)         │
 │       • Progressive Skills (<= 30: L2 summaries · > 30: L1 domains)        │
 │       • MCP Server Directory (name + 1-line summary only)                  │
+│       • Core Orchestration & Live In-Flight Tasks (~80 tokens)             │
 │       • [On-demand] Skill Authoring Protocol                               │
 │     </pinned_core_context>                                                 │
 │  4. Latest User Prompt / Tool Result + Loop Step Cue (or Plan Reminder)    │
@@ -120,6 +121,7 @@ Zero solves both simultaneously by splitting each LLM request into an **immutabl
 | **Tail · Core 3** | Current Execution Plan | Never | Per-turn isolated lifecycle, live-pinned above Composer, enforced by Plan Gate |
 | **Tail · Core 4** | Progressive Skills | Never | `<= 30`: Layer 2 summaries · `> 30`: Layer 1 domains |
 | **Tail · Core 5** | MCP Server Directory | Never | Server name + 1-line description only |
+| **Tail · Core 6** | Core Orchestration & In-Flight Tasks | Never | ~80-token parallel/multi-agent capability reminder (scoped by allowed tools) + live running commands/subagents to eliminate serial tunnel vision |
 | **Tail · Conditional** | Skill Authoring / Loop Cue | Ephemeral | Loaded strictly on demand (skill authoring, snapshot resume, multi-step reminder) |
 
 ### Core Tools

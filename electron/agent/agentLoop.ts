@@ -177,7 +177,16 @@ export class AgentLoopEngine {
         providerId: session.lastRunConfig?.providerId,
         modelId: session.lastRunConfig?.model,
       }) ?? this.configStore.getConfig();
-    return this.contextManager.compile(session, resolved, CORE_TOOL_SCHEMAS).breakdown;
+    const inFlightTasks = this.taskManager.listRunningTasks(session.id).map((tk) => ({
+      id: tk.id,
+      kind: tk.kind,
+      label: tk.label,
+      durationMs: tk.durationMs,
+      subagentSessionId: tk.subagentSessionId,
+    }));
+    return this.contextManager.compile(session, resolved, CORE_TOOL_SCHEMAS, {
+      inFlightTasks,
+    }).breakdown;
   }
 
   cancel(runId: string) {
@@ -1085,12 +1094,20 @@ export class AgentLoopEngine {
       }
       const loopPrompt = loopPromptParts.join("\n\n") || undefined;
 
-      // 1. Compile context (static identity prefix + middle history + tail-anchored fixed core modules + loopPrompt)
+      // 1. Compile context (static identity prefix + middle history + tail-pinned core modules + live in-flight tasks + loopPrompt)
+      const inFlightTasks = this.taskManager.listRunningTasks(session.id).map((tk) => ({
+        id: tk.id,
+        kind: tk.kind,
+        label: tk.label,
+        durationMs: tk.durationMs,
+        subagentSessionId: tk.subagentSessionId,
+      }));
       let compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS, {
         mode,
         iter,
         previousUnfinishedPlan,
         loopPrompt,
+        inFlightTasks,
       });
       if (emitToUi) {
         hooks.emit({ ...base, type: "context_updated", breakdown: compiled.breakdown });
@@ -1149,6 +1166,13 @@ export class AgentLoopEngine {
           iter,
           previousUnfinishedPlan,
           loopPrompt,
+          inFlightTasks: this.taskManager.listRunningTasks(session.id).map((tk) => ({
+            id: tk.id,
+            kind: tk.kind,
+            label: tk.label,
+            durationMs: tk.durationMs,
+            subagentSessionId: tk.subagentSessionId,
+          })),
         });
         if (emitToUi) {
           hooks.emit({ ...base, type: "context_updated", breakdown: compiled.breakdown });

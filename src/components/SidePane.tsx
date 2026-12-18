@@ -1119,6 +1119,9 @@ const TraceTab: React.FC = () => {
             </span>
             <span>
               {isZh ? "核心 Tools" : "Tools"}: {contextBreakdown.coreToolsTokens}
+              {contextBreakdown.orchestrationTokens
+                ? ` (+${contextBreakdown.orchestrationTokens})`
+                : ""}
             </span>
             <span>
               Skills (L{contextBreakdown.skillDisclosureLayer}·{contextBreakdown.skillCount}):{" "}
