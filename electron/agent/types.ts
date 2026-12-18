@@ -1,5 +1,5 @@
 export type LlmProvider = "openai" | "anthropic" | "gemini" | "ollama";
-export type ThinkingEffort = "low" | "medium" | "high";
+export type ThinkingEffort = "low" | "medium" | "high" | "max";
 
 export interface ConfiguredModel {
   id: string;

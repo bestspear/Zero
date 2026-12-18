@@ -33,6 +33,7 @@ import type {
   ProviderConfig,
   ResumableSessionInfo,
   SidePaneTab,
+  SidePaneTabItem,
   SkillsSnapshot,
   StepItem,
   SubagentSessionRecord,
@@ -73,6 +74,87 @@ function syncDocumentLocale(locale: Locale) {
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function upsertSidePaneTab(
+  tabs: SidePaneTabItem[],
+  activeTabId: string | null,
+  sidePaneWidth: number,
+  kind: SidePaneTab,
+  opts?: {
+    title?: string;
+    subagentId?: string;
+    commandTaskId?: string;
+    filePath?: string;
+    artifactId?: string;
+  }
+): {
+  sidePaneOpen: true;
+  sidePaneTabs: SidePaneTabItem[];
+  activeSidePaneTabId: string;
+  sidePaneTab: SidePaneTab;
+  browserFullView: false;
+  sidePaneWidth: number;
+} {
+  const nextWidth = kind === "browser" && sidePaneWidth < 520 ? 540 : sidePaneWidth;
+
+  // Deduplicate smartly: specific subagents get their own closable tab; modules reuse their tab
+  const existingIdx = tabs.findIndex((t) => {
+    if (t.kind !== kind) return false;
+    if (kind === "subagents" && opts?.subagentId) {
+      return t.subagentId === opts.subagentId;
+    }
+    return true;
+  });
+
+  if (existingIdx !== -1) {
+    const existing = tabs[existingIdx];
+    const updated: SidePaneTabItem = {
+      ...existing,
+      ...(opts?.title ? { title: opts.title } : {}),
+      ...(opts?.subagentId ? { subagentId: opts.subagentId } : {}),
+      ...(opts?.commandTaskId !== undefined ? { commandTaskId: opts.commandTaskId } : {}),
+      ...(opts?.filePath !== undefined ? { filePath: opts.filePath } : {}),
+      ...(opts?.artifactId !== undefined ? { artifactId: opts.artifactId } : {}),
+    };
+    const nextTabs = tabs.map((t, i) => (i === existingIdx ? updated : t));
+    return {
+      sidePaneOpen: true,
+      sidePaneTabs: nextTabs,
+      activeSidePaneTabId: updated.id,
+      sidePaneTab: kind,
+      browserFullView: false,
+      sidePaneWidth: nextWidth,
+    };
+  }
+
+  const created: SidePaneTabItem = {
+    id: makeId("sptab"),
+    kind,
+    title: opts?.title,
+    subagentId: opts?.subagentId,
+    commandTaskId: opts?.commandTaskId,
+    filePath: opts?.filePath,
+    artifactId: opts?.artifactId,
+  };
+
+  // Replace currently active launcher tab in-place (Antigravity / Chrome new-tab behavior)
+  const activeIdx = tabs.findIndex((t) => t.id === activeTabId);
+  let nextTabs: SidePaneTabItem[];
+  if (activeIdx !== -1 && tabs[activeIdx].kind === "launcher") {
+    nextTabs = tabs.map((t, i) => (i === activeIdx ? created : t));
+  } else {
+    nextTabs = [...tabs, created];
+  }
+
+  return {
+    sidePaneOpen: true,
+    sidePaneTabs: nextTabs,
+    activeSidePaneTabId: created.id,
+    sidePaneTab: kind,
+    browserFullView: false,
+    sidePaneWidth: nextWidth,
+  };
 }
 
 /**
@@ -354,7 +436,12 @@ interface AppState {
   sidebarWidth: number;
   sidePaneOpen: boolean;
   sidePaneWidth: number;
-  sidePaneTab: SidePaneTab;
+  sidePaneTabs: SidePaneTabItem[];
+  activeSidePaneTabId: string | null;
+  sidePaneTab: SidePaneTab | null;
+  browserFullView: boolean;
+  activeCommandTaskId: string | null;
+  activeChangePath: string | null;
   commandPaletteOpen: boolean;
   settingsOpen: boolean;
   addProjectModalOpen: boolean;
@@ -462,7 +549,24 @@ interface AppState {
   setSidePaneOpen: (open: boolean) => void;
   toggleSidePane: () => void;
   setSidePaneWidth: (width: number) => void;
-  setSidePaneTab: (tab: SidePaneTab) => void;
+  setSidePaneTab: (tab: SidePaneTab | null) => void;
+  addSidePaneLauncherTab: () => void;
+  activateSidePaneTab: (tabId: string) => void;
+  closeSidePaneTab: (tabId: string) => void;
+  openSidePaneModule: (
+    kind: SidePaneTab,
+    opts?: {
+      title?: string;
+      subagentId?: string;
+      commandTaskId?: string;
+      filePath?: string;
+      artifactId?: string;
+    }
+  ) => void;
+  setBrowserFullView: (full: boolean) => void;
+  openCommandInSidePane: (taskId?: string | null) => void;
+  openChangeInSidePane: (filePath?: string | null) => void;
+  refreshRunningTasks: () => Promise<void>;
   setCommandPaletteOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setAddProjectModalOpen: (open: boolean) => void;
@@ -533,7 +637,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   sidebarWidth: 256,
   sidePaneOpen: false,
   sidePaneWidth: 440,
-  sidePaneTab: "browser",
+  sidePaneTabs: [],
+  activeSidePaneTabId: null,
+  sidePaneTab: null,
+  browserFullView: false,
+  activeCommandTaskId: null,
+  activeChangePath: null,
   commandPaletteOpen: false,
   settingsOpen: false,
   addProjectModalOpen: false,
@@ -861,15 +970,151 @@ export const useAppStore = create<AppState>((set, get) => ({
   setSidebarOpen: (open) => set({ sidebarOpen: open }),
   toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
   setSidebarWidth: (width) => set({ sidebarWidth: Math.max(210, Math.min(340, width)) }),
-  setSidePaneOpen: (open) => set({ sidePaneOpen: open }),
-  toggleSidePane: () => set((s) => ({ sidePaneOpen: !s.sidePaneOpen })),
+  setSidePaneOpen: (open) =>
+    set((s) => {
+      if (!open) {
+        return { sidePaneOpen: false };
+      }
+      if (s.sidePaneTabs.length === 0) {
+        const launcher: SidePaneTabItem = { id: makeId("sptab"), kind: "launcher" };
+        return {
+          sidePaneOpen: true,
+          sidePaneTabs: [launcher],
+          activeSidePaneTabId: launcher.id,
+          sidePaneTab: null,
+          browserFullView: false,
+        };
+      }
+      const active =
+        s.sidePaneTabs.find((t) => t.id === s.activeSidePaneTabId) ?? s.sidePaneTabs[0];
+      return {
+        sidePaneOpen: true,
+        activeSidePaneTabId: active.id,
+        sidePaneTab: active.kind === "launcher" ? null : active.kind,
+        browserFullView: false,
+      };
+    }),
+  toggleSidePane: () =>
+    set((s) => {
+      if (s.sidePaneOpen) {
+        return { sidePaneOpen: false };
+      }
+      if (s.sidePaneTabs.length === 0) {
+        const launcher: SidePaneTabItem = { id: makeId("sptab"), kind: "launcher" };
+        return {
+          sidePaneOpen: true,
+          sidePaneTabs: [launcher],
+          activeSidePaneTabId: launcher.id,
+          sidePaneTab: null,
+          browserFullView: false,
+        };
+      }
+      const active =
+        s.sidePaneTabs.find((t) => t.id === s.activeSidePaneTabId) ?? s.sidePaneTabs[0];
+      return {
+        sidePaneOpen: true,
+        activeSidePaneTabId: active.id,
+        sidePaneTab: active.kind === "launcher" ? null : active.kind,
+        browserFullView: false,
+      };
+    }),
   setSidePaneWidth: (width) => set({ sidePaneWidth: Math.max(360, Math.min(920, width)) }),
-  setSidePaneTab: (tab) =>
+  addSidePaneLauncherTab: () =>
+    set((s) => {
+      const existingLauncher = s.sidePaneTabs.find((t) => t.kind === "launcher");
+      if (existingLauncher) {
+        return {
+          sidePaneOpen: true,
+          activeSidePaneTabId: existingLauncher.id,
+          sidePaneTab: null,
+          browserFullView: false,
+        };
+      }
+      const launcher: SidePaneTabItem = { id: makeId("sptab"), kind: "launcher" };
+      return {
+        sidePaneOpen: true,
+        sidePaneTabs: [...s.sidePaneTabs, launcher],
+        activeSidePaneTabId: launcher.id,
+        sidePaneTab: null,
+        browserFullView: false,
+      };
+    }),
+  activateSidePaneTab: (tabId) =>
+    set((s) => {
+      const target = s.sidePaneTabs.find((t) => t.id === tabId);
+      if (!target) return {};
+      return {
+        sidePaneOpen: true,
+        activeSidePaneTabId: target.id,
+        sidePaneTab: target.kind === "launcher" ? null : target.kind,
+        browserFullView: false,
+        ...(target.subagentId ? { activeSubagentId: target.subagentId } : {}),
+        ...(target.commandTaskId ? { activeCommandTaskId: target.commandTaskId } : {}),
+        ...(target.artifactId ? { activeArtifactId: target.artifactId } : {}),
+        ...(target.kind === "browser" && s.sidePaneWidth < 520 ? { sidePaneWidth: 540 } : {}),
+      };
+    }),
+  closeSidePaneTab: (tabId) =>
+    set((s) => {
+      const idx = s.sidePaneTabs.findIndex((t) => t.id === tabId);
+      if (idx === -1) return {};
+      const remaining = s.sidePaneTabs.filter((t) => t.id !== tabId);
+      if (remaining.length === 0) {
+        return {
+          sidePaneOpen: false,
+          sidePaneTabs: [],
+          activeSidePaneTabId: null,
+          sidePaneTab: null,
+        };
+      }
+      if (s.activeSidePaneTabId !== tabId) {
+        return { sidePaneTabs: remaining };
+      }
+      const next = remaining[Math.min(idx, remaining.length - 1)];
+      return {
+        sidePaneTabs: remaining,
+        activeSidePaneTabId: next.id,
+        sidePaneTab: next.kind === "launcher" ? null : next.kind,
+        ...(next.subagentId ? { activeSubagentId: next.subagentId } : {}),
+        ...(next.commandTaskId ? { activeCommandTaskId: next.commandTaskId } : {}),
+        ...(next.artifactId ? { activeArtifactId: next.artifactId } : {}),
+      };
+    }),
+  openSidePaneModule: (kind, opts) =>
+    set((s) =>
+      upsertSidePaneTab(s.sidePaneTabs, s.activeSidePaneTabId, s.sidePaneWidth, kind, opts)
+    ),
+  setSidePaneTab: (tab) => {
+    if (tab === null) {
+      get().addSidePaneLauncherTab();
+      return;
+    }
+    get().openSidePaneModule(tab);
+  },
+  setBrowserFullView: (full) =>
     set((s) => ({
-      sidePaneTab: tab,
-      sidePaneOpen: true,
-      sidePaneWidth: tab === "browser" && s.sidePaneWidth < 520 ? 540 : s.sidePaneWidth,
+      browserFullView: full,
+      // Keep only ONE BrowserPane mounted at a time so native WebContentsView never conflicts
+      sidePaneOpen: full ? false : s.sidePaneOpen,
     })),
+  openCommandInSidePane: (taskId = null) =>
+    set((s) => ({
+      ...upsertSidePaneTab(s.sidePaneTabs, s.activeSidePaneTabId, s.sidePaneWidth, "commands", {
+        commandTaskId: taskId ?? undefined,
+      }),
+      activeCommandTaskId: taskId,
+    })),
+  openChangeInSidePane: (filePath = null) =>
+    set((s) => ({
+      ...upsertSidePaneTab(s.sidePaneTabs, s.activeSidePaneTabId, s.sidePaneWidth, "changes", {
+        filePath: filePath ?? undefined,
+      }),
+      activeChangePath: filePath,
+    })),
+  refreshRunningTasks: async () => {
+    const tasks = await agentDesktopBridge.listTasks();
+    set({ runningTasks: tasks });
+  },
   setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
   setSettingsOpen: (open) => set({ settingsOpen: open }),
   setAddProjectModalOpen: (open) => set({ addProjectModalOpen: open }),
@@ -1023,12 +1268,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   openFileInPane: async (relPath) => {
-    set({
-      sidePaneOpen: true,
-      sidePaneTab: "files",
+    set((s) => ({
+      ...upsertSidePaneTab(s.sidePaneTabs, s.activeSidePaneTabId, s.sidePaneWidth, "files", {
+        filePath: relPath,
+      }),
       selectedFilePath: relPath,
       loadingFile: true,
-    });
+    }));
     try {
       const content = await readWorkspaceFile(get().workspace.path, relPath);
       set({ selectedFileContent: content, loadingFile: false });
@@ -1089,6 +1335,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       conversations: [conv, ...s.conversations],
       activeConversationId: id,
       activeProjectId: targetProject.id,
+      browserFullView: false,
       projects: s.projects.map((p) =>
         p.id === targetProject.id ? { ...p, collapsed: false } : p
       ),
@@ -1124,6 +1371,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       activeConversationId: id,
       activeProjectId: proj.id,
+      browserFullView: false,
       workspace: { name: proj.name, path: proj.path },
       activeArtifactId: convArtifacts[0]?.id ?? state.activeArtifactId,
       ...(pathChanged
@@ -1218,11 +1466,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   setAgentMode: (mode) => set({ agentMode: mode }),
 
   openArtifact: (artifactId) => {
-    set({
+    set((s) => ({
+      ...upsertSidePaneTab(s.sidePaneTabs, s.activeSidePaneTabId, s.sidePaneWidth, "artifacts", {
+        artifactId,
+      }),
       activeArtifactId: artifactId,
-      sidePaneTab: "artifacts",
-      sidePaneOpen: true,
-    });
+    }));
   },
 
   approveArtifactFeedback: (artifactId) => {
@@ -1394,10 +1643,21 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   openSubagentInSidePane: (subagentId) => {
-    set({
-      activeSubagentId: subagentId,
-      sidePaneOpen: true,
-      sidePaneTab: "subagents",
+    set((s) => {
+      const sub = s.subagentsById[subagentId];
+      return {
+        ...upsertSidePaneTab(
+          s.sidePaneTabs,
+          s.activeSidePaneTabId,
+          s.sidePaneWidth,
+          "subagents",
+          {
+            subagentId,
+            title: sub?.title,
+          }
+        ),
+        activeSubagentId: subagentId,
+      };
     });
     const convId = get().activeConversationId;
     if (!get().subagentsById[subagentId] && convId) {
@@ -1454,6 +1714,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       let nextActiveArtifactId = state.activeArtifactId;
       let nextSidePaneOpen = state.sidePaneOpen;
       let nextSidePaneTab = state.sidePaneTab;
+      let nextSidePaneTabs = state.sidePaneTabs;
+      let nextActiveSidePaneTabId = state.activeSidePaneTabId;
+      let nextSidePaneWidth = state.sidePaneWidth;
       let nextDiffsByConv = state.diffsByConversation;
       let nextContextByConv = state.contextByConversation;
 
@@ -2074,8 +2337,18 @@ export const useAppStore = create<AppState>((set, get) => ({
             };
             nextArtifacts = { ...nextArtifacts, [doc.id]: doc };
             nextActiveArtifactId = doc.id;
-            nextSidePaneOpen = true;
-            nextSidePaneTab = "artifacts";
+            const tabRes = upsertSidePaneTab(
+              nextSidePaneTabs,
+              nextActiveSidePaneTabId,
+              nextSidePaneWidth,
+              "artifacts",
+              { artifactId: doc.id }
+            );
+            nextSidePaneOpen = tabRes.sidePaneOpen;
+            nextSidePaneTab = tabRes.sidePaneTab;
+            nextSidePaneTabs = tabRes.sidePaneTabs;
+            nextActiveSidePaneTabId = tabRes.activeSidePaneTabId;
+            nextSidePaneWidth = tabRes.sidePaneWidth;
 
             const refBlockId = `art-ref-${doc.id}`;
             return {
@@ -2213,6 +2486,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeArtifactId: nextActiveArtifactId,
         sidePaneOpen: nextSidePaneOpen,
         sidePaneTab: nextSidePaneTab,
+        sidePaneTabs: nextSidePaneTabs,
+        activeSidePaneTabId: nextActiveSidePaneTabId,
+        sidePaneWidth: nextSidePaneWidth,
         diffsByConversation: nextDiffsByConv,
         contextByConversation: nextContextByConv,
         eventTrace: nextTrace,

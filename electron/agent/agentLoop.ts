@@ -1294,10 +1294,20 @@ export class AgentLoopEngine {
       consecutivePlanNudges = 0;
       toolRoundsThisTurn += 1;
 
-      // 5. Execute requested core tools
-      for (const tc of response.toolCalls) {
-        if (ctrl.signal.aborted) break;
+      // 5. Execute requested core tools (running parallel-safe exec / subagent / MCP / read batches concurrently!)
+      const isParallelSafeTool = (tc: (typeof response.toolCalls)[number]): boolean => {
+        if (this.mcpManager?.resolveNativeTool(tc.name)) return true;
+        const act = String(tc.args?.action || "").toLowerCase();
+        if (tc.name === "exec") return act !== "kill";
+        if (tc.name === "subagent") return act !== "cancel";
+        if (tc.name === "wait" || tc.name === "session") return true;
+        if (tc.name === "mcp") return act === "servers" || act === "list_tools" || act === "call";
+        if (tc.name === "skill") return act === "list" || act === "read";
+        if (tc.name === "fs") return act === "list" || act === "read" || act === "search";
+        return false;
+      };
 
+      const runOneTool = async (tc: (typeof response.toolCalls)[number]) => {
         const nativeMcpRef = this.mcpManager?.resolveNativeTool(tc.name) ?? null;
         const uiToolId = `${runId}-tc-${iter}-${tc.id}`;
         const initialCategory = nativeMcpRef
@@ -1313,17 +1323,6 @@ export class AgentLoopEngine {
                   : "mcp";
 
         if (emitToUi) {
-          hooks.emit({
-            ...base,
-            type: "focus_updated",
-            focus: nativeMcpRef
-              ? isZh
-                ? `正在原生调用 MCP ${nativeMcpRef.serverName}/${nativeMcpRef.toolName}...`
-                : `Calling MCP ${nativeMcpRef.serverName}/${nativeMcpRef.toolName}...`
-              : isZh
-                ? `正在调用 ${tc.name}...`
-                : `Running ${tc.name}...`,
-          });
           hooks.emit({
             ...base,
             type: "tool_started",
@@ -1427,17 +1426,66 @@ export class AgentLoopEngine {
           });
         }
 
-        if (ctrl.signal.aborted) {
-          break;
+        return { tc, execResult };
+      };
+
+      // Partition tool calls into sequential steps and concurrent parallel batches
+      type ToolBatch = { parallel: boolean; items: typeof response.toolCalls };
+      const batches: ToolBatch[] = [];
+      for (const tc of response.toolCalls) {
+        const canParallel = isParallelSafeTool(tc);
+        const lastBatch = batches[batches.length - 1];
+        if (canParallel && lastBatch && lastBatch.parallel) {
+          lastBatch.items.push(tc);
+        } else {
+          batches.push({ parallel: canParallel, items: [tc] });
+        }
+      }
+
+      for (const batch of batches) {
+        if (ctrl.signal.aborted) break;
+
+        if (emitToUi) {
+          if (batch.items.length > 1) {
+            hooks.emit({
+              ...base,
+              type: "focus_updated",
+              focus: isZh
+                ? `正在并发执行 ${batch.items.length} 项任务...`
+                : `Running ${batch.items.length} tasks in parallel...`,
+            });
+          } else {
+            const tc = batch.items[0];
+            const nativeMcpRef = this.mcpManager?.resolveNativeTool(tc.name) ?? null;
+            hooks.emit({
+              ...base,
+              type: "focus_updated",
+              focus: nativeMcpRef
+                ? isZh
+                  ? `正在原生调用 MCP ${nativeMcpRef.serverName}/${nativeMcpRef.toolName}...`
+                  : `Calling MCP ${nativeMcpRef.serverName}/${nativeMcpRef.toolName}...`
+                : isZh
+                  ? `正在调用 ${tc.name}...`
+                  : `Running ${tc.name}...`,
+            });
+          }
         }
 
-        session.middleMessages.push({
-          role: "tool",
-          toolCallId: tc.id,
-          toolName: tc.name,
-          content: execResult.output,
-          timestamp: Date.now(),
-        });
+        const results = batch.parallel && batch.items.length > 1
+          ? await Promise.all(batch.items.map((tc) => runOneTool(tc)))
+          : [await runOneTool(batch.items[0])];
+
+        if (ctrl.signal.aborted) break;
+
+        for (const { tc, execResult } of results) {
+          session.middleMessages.push({
+            role: "tool",
+            toolCallId: tc.id,
+            toolName: tc.name,
+            content: execResult.output,
+            timestamp: Date.now(),
+          });
+        }
         this.sessionStore.update(session);
       }
     }

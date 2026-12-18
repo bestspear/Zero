@@ -15,7 +15,35 @@ export interface StreamCallbacks {
 function thinkingBudgetTokens(effort: ThinkingEffort): number {
   if (effort === "low") return 2048;
   if (effort === "high") return 12288;
+  if (effort === "max") return 32768;
   return 6144;
+}
+
+/**
+ * Per-(provider, baseUrl, model, requestedEffort) memory of the highest
+ * thinking tier confirmed to succeed on that endpoint. Prevents repeated
+ * HTTP 400/422 probes on subsequent loop iterations once a model steps down.
+ */
+const thinkingCapabilityCache = new Map<string, number>();
+
+function thinkingCacheKey(
+  provider: string,
+  baseUrl: string,
+  model: string,
+  effort: ThinkingEffort
+): string {
+  return `${provider}::${baseUrl}::${model}::${effort}`;
+}
+
+function isThinkingParamRejection(status: number, errText: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  // Never confuse context length / quota / billing errors with thinking param rejection
+  if (/(context_length|maximum context|too many tokens|rate.?limit|quota|insufficient)/i.test(errText)) {
+    return false;
+  }
+  return /(reason|think|effort|budget|xhigh|max_tokens|temperature|unknown|extra_forbidden|unrecognized|unsupported|invalid|enum|one of|must be|not allowed|unexpected|schema)/i.test(
+    errText
+  );
 }
 
 /**
@@ -136,15 +164,17 @@ function toOpenAiMessages(
     if (m.role === "user") {
       out.push({ role: "user", content: m.content });
     } else if (m.role === "assistant") {
+      const hasTools = Boolean(m.toolCalls && m.toolCalls.length > 0);
       const msg: Record<string, unknown> = {
         role: "assistant",
-        content: m.content || null,
+        // Never emit `{ role: "assistant", content: null }` with zero tool_calls (rejected with HTTP 400 by strict APIs!)
+        content: m.content || (hasTools ? null : "(continued)"),
       };
       // DeepSeek-reasoner / Kimi / GLM require reasoning_content preserved on assistant tool-call turns
-      if (includeReasoningContent && m.thinking && m.toolCalls && m.toolCalls.length > 0) {
+      if (includeReasoningContent && m.thinking && hasTools) {
         msg.reasoning_content = m.thinking;
       }
-      if (m.toolCalls && m.toolCalls.length > 0) {
+      if (hasTools && m.toolCalls) {
         msg.tool_calls = m.toolCalls.map((tc) => ({
           id: tc.id,
           type: "function",
@@ -166,43 +196,115 @@ function toOpenAiMessages(
   return out;
 }
 
-function applyOpenAiThinkingParams(
-  body: Record<string, unknown>,
+interface OpenAiThinkingCandidate {
+  label: string;
+  preserveReasoning: boolean;
+  apply: (body: Record<string, unknown>) => void;
+}
+
+/**
+ * Builds an ordered stepped degradation ladder for OpenAI-compatible endpoints.
+ * When `effort === "max"`, probes highest tier first (`xhigh` / 32K) and steps
+ * down gracefully to that model's true maximum (`high` / 12K / toggle-only)
+ * rather than disabling thinking completely.
+ */
+function buildOpenAiThinkingLadder(
   config: ResolvedLlmConfig,
   baseUrl: string
-): boolean {
-  if (!config.thinkingEnabled) return false;
+): OpenAiThinkingCandidate[] {
+  const off: OpenAiThinkingCandidate = {
+    label: "off",
+    preserveReasoning: false,
+    apply: () => {},
+  };
+  if (!config.thinkingEnabled) return [off];
+
   const modelLower = config.model.toLowerCase();
   const baseLower = baseUrl.toLowerCase();
+  const effort = config.thinkingEffort;
 
-  // OpenAI o1/o3/o4/gpt-5 reasoning series
+  // 1. OpenAI o1 / o3 / o4 / gpt-5 reasoning series
   if (/(^|\/)(o1|o3|o4|gpt-5)/i.test(modelLower)) {
-    body.reasoning_effort = config.thinkingEffort;
-    delete body.temperature;
-    return true;
+    const levels: string[] = effort === "max" ? ["xhigh", "high"] : [effort];
+    return [
+      ...levels.map((lvl) => ({
+        label: `openai:${lvl}`,
+        preserveReasoning: true,
+        apply: (body: Record<string, unknown>) => {
+          body.reasoning_effort = lvl;
+          delete body.temperature;
+        },
+      })),
+      off,
+    ];
   }
 
-  // DeepSeek / GLM / Volcano Ark / Doubao thinking parameter
+  // 2. DeepSeek / GLM / Volcano Ark / Doubao: try effort pass-through for smart proxies first,
+  //    then cleanly step down to native binary toggle `thinking: { type: "enabled" }` (keeps thinking ON!)
   if (
     /(deepseek|glm-4\.[5-9]|glm-5|doubao|seed-thinking)/i.test(modelLower) ||
     /(api\.deepseek\.com|volces\.com|bigmodel\.cn)/i.test(baseLower)
   ) {
-    body.thinking = { type: "enabled" };
-    return true;
+    const effortTries: string[] = effort === "max" ? ["xhigh", "high"] : [effort];
+    return [
+      ...effortTries.map((lvl) => ({
+        label: `thinking+effort:${lvl}`,
+        preserveReasoning: true,
+        apply: (body: Record<string, unknown>) => {
+          body.thinking = { type: "enabled" };
+          body.reasoning_effort = lvl;
+        },
+      })),
+      {
+        label: "thinking:enabled",
+        preserveReasoning: true,
+        apply: (body: Record<string, unknown>) => {
+          body.thinking = { type: "enabled" };
+        },
+      },
+      off,
+    ];
   }
 
-  // DashScope (Qwen3), SiliconFlow, Ollama, vLLM style `enable_thinking`
+  // 3. DashScope (Qwen3), SiliconFlow, Ollama, vLLM style `enable_thinking` + optional `thinking_budget`
   if (
     /(qwen|qwq|r1)/i.test(modelLower) ||
     /(dashscope|siliconflow|11434)/i.test(baseLower)
   ) {
-    body.enable_thinking = true;
-    return true;
+    const budgets =
+      effort === "max" ? [32768, 12288] : [thinkingBudgetTokens(effort)];
+    return [
+      ...budgets.map((b) => ({
+        label: `enable_thinking:${b}`,
+        preserveReasoning: true,
+        apply: (body: Record<string, unknown>) => {
+          body.enable_thinking = true;
+          body.thinking_budget = b;
+        },
+      })),
+      {
+        label: "enable_thinking",
+        preserveReasoning: true,
+        apply: (body: Record<string, unknown>) => {
+          body.enable_thinking = true;
+        },
+      },
+      off,
+    ];
   }
 
-  // Generic OpenAI-compatible gateways (OpenRouter, NewAPI, LiteLLM, etc.)
-  body.reasoning_effort = config.thinkingEffort;
-  return true;
+  // 4. Generic OpenAI-compatible gateways (OpenRouter, NewAPI, LiteLLM, custom local proxies)
+  const levels: string[] = effort === "max" ? ["xhigh", "high"] : [effort];
+  return [
+    ...levels.map((lvl) => ({
+      label: `effort:${lvl}`,
+      preserveReasoning: true,
+      apply: (body: Record<string, unknown>) => {
+        body.reasoning_effort = lvl;
+      },
+    })),
+    off,
+  ];
 }
 
 async function callOpenAiCompatible(
@@ -224,18 +326,27 @@ async function callOpenAiCompatible(
     headers.Authorization = `Bearer ${config.apiKey.trim()}`;
   }
 
-  const buildBody = (withThinking: boolean): Record<string, unknown> => {
+  const ladder = buildOpenAiThinkingLadder(config, base);
+  const cacheKey = thinkingCacheKey(config.provider, base, config.model, config.thinkingEffort);
+  const cachedStart = config.thinkingEnabled
+    ? Math.min(thinkingCapabilityCache.get(cacheKey) ?? 0, ladder.length - 1)
+    : ladder.length - 1;
+
+  const buildBody = (candidate: OpenAiThinkingCandidate): Record<string, unknown> => {
+    // When thinking is enabled, OpenAI-compatible reasoning models count thinking + answer tokens
+    // together inside `max_tokens`. Ensure enough headroom so thinking never truncates before output/tool_calls.
+    const effectiveMaxTokens = candidate.preserveReasoning
+      ? Math.max(config.maxOutputTokens, thinkingBudgetTokens(config.thinkingEffort) + 4096)
+      : config.maxOutputTokens;
     const body: Record<string, unknown> = {
       model: config.model,
-      messages: toOpenAiMessages(systemPrompt, messages, withThinking),
+      messages: toOpenAiMessages(systemPrompt, messages, candidate.preserveReasoning),
       temperature: config.temperature,
-      max_tokens: config.maxOutputTokens,
+      max_tokens: effectiveMaxTokens,
       stream: true,
     };
 
-    if (withThinking) {
-      applyOpenAiThinkingParams(body, config, base);
-    }
+    candidate.apply(body);
 
     if (tools.length > 0) {
       body.tools = tools.map((t) => ({
@@ -251,31 +362,37 @@ async function callOpenAiCompatible(
     return body;
   };
 
-  let res = await fetch(url, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(buildBody(config.thinkingEnabled)),
-    signal,
-  });
+  let res: Response | null = null;
+  let lastErrText = "";
+  let lastStatus = 0;
 
-  // Transparent fallback if a strict endpoint or non-reasoning model rejects thinking fields
-  if (!res.ok && (res.status === 400 || res.status === 422) && config.thinkingEnabled) {
-    const firstErr = await res.text().catch(() => "");
-    if (/(reason|think|effort|temperature|unknown|extra_forbidden|unrecognized|unsupported|invalid)/i.test(firstErr)) {
-      res = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(buildBody(false)),
-        signal,
-      });
-    } else {
-      throw new Error(`LLM API error (${res.status}): ${firstErr.slice(0, 400)}`);
+  for (let idx = cachedStart; idx < ladder.length; idx++) {
+    const attempt = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(buildBody(ladder[idx])),
+      signal,
+    });
+    if (attempt.ok) {
+      if (config.thinkingEnabled) {
+        thinkingCapabilityCache.set(cacheKey, idx);
+      }
+      res = attempt;
+      break;
     }
+    lastStatus = attempt.status;
+    lastErrText = await attempt.text().catch(() => "");
+    if (idx < ladder.length - 1 && isThinkingParamRejection(lastStatus, lastErrText)) {
+      continue;
+    }
+    if (idx === cachedStart && cachedStart > 0) {
+      thinkingCapabilityCache.delete(cacheKey);
+    }
+    throw new Error(`LLM API error (${lastStatus}): ${lastErrText.slice(0, 400)}`);
   }
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`LLM API error (${res.status}): ${errText.slice(0, 400)}`);
+  if (!res) {
+    throw new Error(`LLM API error (${lastStatus}): ${lastErrText.slice(0, 400)}`);
   }
 
   let thinking = "";
@@ -456,6 +573,7 @@ async function callAnthropic(
       for (const tc of m.toolCalls || []) {
         blocks.push({ type: "tool_use", id: tc.id, name: tc.name, input: tc.args });
       }
+      if (blocks.length === 0) blocks.push({ type: "text", text: "(continued)" });
       anthropicMessages.push({ role: "assistant", content: blocks });
     } else if (m.role === "tool") {
       const prev = anthropicMessages[anthropicMessages.length - 1];
@@ -472,12 +590,26 @@ async function callAnthropic(
     }
   }
 
-  const buildAnthropicBody = (withThinking: boolean): Record<string, unknown> => {
-    const budget = thinkingBudgetTokens(config.thinkingEffort);
+  const anthLadder: Array<{ budget: number | null }> = !config.thinkingEnabled
+    ? [{ budget: null }]
+    : config.thinkingEffort === "max"
+      ? [{ budget: 32768 }, { budget: 16384 }, { budget: 12288 }, { budget: null }]
+      : [{ budget: thinkingBudgetTokens(config.thinkingEffort) }, { budget: null }];
+
+  const anthCacheKey = thinkingCacheKey("anthropic", base, config.model, config.thinkingEffort);
+  const anthStart = config.thinkingEnabled
+    ? Math.min(thinkingCapabilityCache.get(anthCacheKey) ?? 0, anthLadder.length - 1)
+    : anthLadder.length - 1;
+
+  const buildAnthropicBody = (budget: number | null): Record<string, unknown> => {
+    const withThinking = budget !== null;
+    const headroom = budget && budget >= 24576 ? 8192 : budget && budget >= 12288 ? 4096 : 2048;
     const body: Record<string, unknown> = {
       model: config.model,
       system: systemPrompt,
-      max_tokens: withThinking ? Math.max(config.maxOutputTokens, budget + 2048) : config.maxOutputTokens,
+      max_tokens: withThinking
+        ? Math.max(config.maxOutputTokens, budget + headroom)
+        : config.maxOutputTokens,
       messages: anthropicMessages,
     };
     if (withThinking) {
@@ -501,30 +633,37 @@ async function callAnthropic(
     "anthropic-version": "2023-06-01",
   };
 
-  let res = await fetch(url, {
-    method: "POST",
-    headers: anthHeaders,
-    body: JSON.stringify(buildAnthropicBody(config.thinkingEnabled)),
-    signal,
-  });
+  let res: Response | null = null;
+  let anthLastErr = "";
+  let anthLastStatus = 0;
 
-  if (!res.ok && res.status === 400 && config.thinkingEnabled) {
-    const firstErr = await res.text().catch(() => "");
-    if (/(thinking|budget_tokens|unsupported|not supported)/i.test(firstErr)) {
-      res = await fetch(url, {
-        method: "POST",
-        headers: anthHeaders,
-        body: JSON.stringify(buildAnthropicBody(false)),
-        signal,
-      });
-    } else {
-      throw new Error(`Anthropic API error (${res.status}): ${firstErr.slice(0, 400)}`);
+  for (let idx = anthStart; idx < anthLadder.length; idx++) {
+    const attempt = await fetch(url, {
+      method: "POST",
+      headers: anthHeaders,
+      body: JSON.stringify(buildAnthropicBody(anthLadder[idx].budget)),
+      signal,
+    });
+    if (attempt.ok) {
+      if (config.thinkingEnabled) {
+        thinkingCapabilityCache.set(anthCacheKey, idx);
+      }
+      res = attempt;
+      break;
     }
+    anthLastStatus = attempt.status;
+    anthLastErr = await attempt.text().catch(() => "");
+    if (idx < anthLadder.length - 1 && isThinkingParamRejection(anthLastStatus, anthLastErr)) {
+      continue;
+    }
+    if (idx === anthStart && anthStart > 0) {
+      thinkingCapabilityCache.delete(anthCacheKey);
+    }
+    throw new Error(`Anthropic API error (${anthLastStatus}): ${anthLastErr.slice(0, 400)}`);
   }
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Anthropic API error (${res.status}): ${errText.slice(0, 400)}`);
+  if (!res) {
+    throw new Error(`Anthropic API error (${anthLastStatus}): ${anthLastErr.slice(0, 400)}`);
   }
 
   const json = (await res.json()) as {
@@ -599,6 +738,7 @@ async function callGemini(
       for (const tc of m.toolCalls || []) {
         parts.push({ functionCall: { name: tc.name, args: tc.args } });
       }
+      if (parts.length === 0) parts.push({ text: "(continued)" });
       contents.push({ role: "model", parts });
     } else if (m.role === "tool") {
       const part = {
@@ -616,15 +756,42 @@ async function callGemini(
     }
   }
 
-  const buildGeminiBody = (withThinking: boolean): Record<string, unknown> => {
+  const geminiLadder: Array<{ mode: "budget" | "dynamic" | "off"; budget?: number }> =
+    !config.thinkingEnabled
+      ? [{ mode: "off" }]
+      : config.thinkingEffort === "max"
+        ? [
+            { mode: "budget", budget: 24576 },
+            { mode: "budget", budget: 12288 },
+            { mode: "dynamic" },
+            { mode: "off" },
+          ]
+        : [
+            { mode: "budget", budget: thinkingBudgetTokens(config.thinkingEffort) },
+            { mode: "off" },
+          ];
+
+  const gemCacheKey = thinkingCacheKey("gemini", base, config.model, config.thinkingEffort);
+  const gemStart = config.thinkingEnabled
+    ? Math.min(thinkingCapabilityCache.get(gemCacheKey) ?? 0, geminiLadder.length - 1)
+    : geminiLadder.length - 1;
+
+  const buildGeminiBody = (step: {
+    mode: "budget" | "dynamic" | "off";
+    budget?: number;
+  }): Record<string, unknown> => {
     const generationConfig: Record<string, unknown> = {
       temperature: config.temperature,
       maxOutputTokens: config.maxOutputTokens,
     };
-    if (withThinking) {
+    if (step.mode === "budget" && step.budget) {
       generationConfig.thinkingConfig = {
         includeThoughts: true,
-        thinkingBudget: thinkingBudgetTokens(config.thinkingEffort),
+        thinkingBudget: step.budget,
+      };
+    } else if (step.mode === "dynamic") {
+      generationConfig.thinkingConfig = {
+        includeThoughts: true,
       };
     }
     const body: Record<string, unknown> = {
@@ -646,30 +813,37 @@ async function callGemini(
     return body;
   };
 
-  let res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(buildGeminiBody(config.thinkingEnabled)),
-    signal,
-  });
+  let res: Response | null = null;
+  let gemLastErr = "";
+  let gemLastStatus = 0;
 
-  if (!res.ok && res.status === 400 && config.thinkingEnabled) {
-    const firstErr = await res.text().catch(() => "");
-    if (/(thinking|thinkingConfig|Unknown name|not supported)/i.test(firstErr)) {
-      res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildGeminiBody(false)),
-        signal,
-      });
-    } else {
-      throw new Error(`Gemini API error (${res.status}): ${firstErr.slice(0, 400)}`);
+  for (let idx = gemStart; idx < geminiLadder.length; idx++) {
+    const attempt = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(buildGeminiBody(geminiLadder[idx])),
+      signal,
+    });
+    if (attempt.ok) {
+      if (config.thinkingEnabled) {
+        thinkingCapabilityCache.set(gemCacheKey, idx);
+      }
+      res = attempt;
+      break;
     }
+    gemLastStatus = attempt.status;
+    gemLastErr = await attempt.text().catch(() => "");
+    if (idx < geminiLadder.length - 1 && isThinkingParamRejection(gemLastStatus, gemLastErr)) {
+      continue;
+    }
+    if (idx === gemStart && gemStart > 0) {
+      thinkingCapabilityCache.delete(gemCacheKey);
+    }
+    throw new Error(`Gemini API error (${gemLastStatus}): ${gemLastErr.slice(0, 400)}`);
   }
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Gemini API error (${res.status}): ${errText.slice(0, 400)}`);
+  if (!res) {
+    throw new Error(`Gemini API error (${gemLastStatus}): ${gemLastErr.slice(0, 400)}`);
   }
 
   const json = (await res.json()) as {

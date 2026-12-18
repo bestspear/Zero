@@ -28,17 +28,19 @@ export const ZeroLogo: React.FC<{ className?: string }> = ({ className = "h-5 w-
       width="25"
       height="25"
       rx="6.5"
-      className="fill-[var(--bg-elevated)] stroke-[var(--border-strong)]"
-      strokeWidth="1.2"
+      fill="#76787D"
+      stroke="rgba(255,255,255,0.16)"
+      strokeWidth="0.9"
     />
     <circle
       cx="14"
       cy="14"
-      r="5.6"
-      className="stroke-[var(--text-primary)]"
-      strokeWidth="1.7"
+      r="7.9"
+      stroke="#FFFFFF"
+      strokeOpacity="0.95"
+      strokeWidth="1.05"
     />
-    <circle cx="19.3" cy="8.8" r="1.7" className="fill-[var(--text-primary)]" />
+    <circle cx="19.87" cy="8.71" r="2.05" fill="#0B0B0D" />
   </svg>
 );
 

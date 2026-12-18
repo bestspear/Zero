@@ -12,6 +12,7 @@ import {
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
 import type { AssistantMessage, UserMessage } from "../types/agent";
 import { Composer } from "./Composer";
+import { RightActivityCard } from "./RightActivityCard";
 import { ZeroLogo } from "./Sidebar";
 import { AssistantBlockRenderer } from "./TimelineBlocks";
 import { buildTurnNavItems, TurnNavigator } from "./TurnNavigator";
@@ -239,8 +240,10 @@ export const ChatStage: React.FC = () => {
   };
 
   return (
-    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)]">
-      {isEmpty ? (
+    <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--bg-surface)]">
+      {/* Main Centered Conversation Column (strictly separated from right activity card) */}
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {isEmpty ? (
         <div className="flex flex-1 flex-col items-center justify-center overflow-x-hidden overflow-y-auto px-6 py-10">
           <div className="w-full max-w-[540px] text-center">
             <h1 className="text-[22px] font-medium tracking-tight text-[var(--text-primary)]">
@@ -329,6 +332,10 @@ export const ChatStage: React.FC = () => {
       )}
 
       <Composer />
+      </div>
+
+      {/* Dedicated Right Lane for Activity Card (Commands · Subagents · Changes) */}
+      <RightActivityCard />
     </div>
   );
 };

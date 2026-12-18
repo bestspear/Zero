@@ -116,7 +116,8 @@ export class ConfigStore {
         thinkingEffort:
           raw.thinkingEffort === "low" ||
           raw.thinkingEffort === "medium" ||
-          raw.thinkingEffort === "high"
+          raw.thinkingEffort === "high" ||
+          raw.thinkingEffort === "max"
             ? raw.thinkingEffort
             : DEFAULT_AGENT_CONFIG.thinkingEffort,
         autoApprove:
@@ -202,7 +203,8 @@ export class ConfigStore {
       thinkingEffort:
         patch.thinkingEffort === "low" ||
         patch.thinkingEffort === "medium" ||
-        patch.thinkingEffort === "high"
+        patch.thinkingEffort === "high" ||
+        patch.thinkingEffort === "max"
           ? patch.thinkingEffort
           : this.config.thinkingEffort,
       autoApprove:

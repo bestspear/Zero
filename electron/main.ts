@@ -1,4 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from "electron";
+import fs from "node:fs";
 import path from "node:path";
 import { AgentBridge, type AgentRunRequest } from "./agentBridge";
 import type {
@@ -23,8 +24,23 @@ let mainWindow: BrowserWindow | null = null;
 let browserEngine: BrowserEngine | null = null;
 let agentBridge: AgentBridge | null = null;
 
+function loadAppIcon() {
+  const candidates = [
+    path.join(__dirname, "../build/icons/icon.png"),
+    path.join(process.resourcesPath || "", "build/icons/icon.png"),
+  ];
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) {
+      const img = nativeImage.createFromPath(p);
+      if (!img.isEmpty()) return img;
+    }
+  }
+  return undefined;
+}
+
 function createMainWindow() {
   const isMac = process.platform === "darwin";
+  const appIcon = loadAppIcon();
 
   mainWindow = new BrowserWindow({
     width: 1400,
@@ -33,6 +49,7 @@ function createMainWindow() {
     minHeight: 640,
     backgroundColor: "#151516",
     title: "Zero",
+    ...(appIcon ? { icon: appIcon } : {}),
     ...(isMac
       ? {
           titleBarStyle: "hiddenInset" as const,
@@ -303,6 +320,12 @@ process.on("unhandledRejection", (reason) => {
 });
 
 app.whenReady().then(() => {
+  if (process.platform === "darwin") {
+    const dockIcon = loadAppIcon();
+    if (dockIcon) {
+      app.dock?.setIcon(dockIcon);
+    }
+  }
   registerIpcHandlers();
   createMainWindow();
 

@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="./build/icons/icon.png" width="88" height="88" alt="Zero Logo" />
+
 # Zero
 
 **An Autonomous Desktop AI Agent Workspace**
@@ -30,7 +32,8 @@
   - **Layer 2**: Ultra-concise summaries (loaded when `<= 30` skills exist)
   - **Layer 3**: Full skill body loaded strictly on demand via `skill.read`
 - **Built-In Shared-Session Browser** — Right-pane Chromium WebView and background Headless Chromium share a single persistent session partition (`persist:zero-browser`) — log in once visually and let the agent automate headlessly with identical cookies and cache.
-- **Multi-Provider, Per-Session Models & Extended Thinking** — Connect OpenAI-compatible, Anthropic, Gemini, and Ollama providers with live model discovery. Each session pins its own model independently, and extended thinking (`low` / `medium` / `high`) works across reasoning protocols out of the box.
+- **Multi-Provider, Per-Session Models & Stepped Extended Thinking** — Connect OpenAI-compatible, Anthropic, Gemini, and Ollama providers with live model discovery and one-click Select All. Each session pins its own model independently, and extended thinking (`low` / `medium` / `high` / `max`) automatically steps down to each model's highest supported tier and remembers capabilities per model.
+- **Claude-Code-Style Activity Card, Dynamic `+` Side Tabs & Full-View Browser** — A dedicated fixed-width top-right card monitors concurrent commands, parallel subagents, and file changes live without shifting chat layout. Click any item or `+` in the right pane to open closable tabs on demand (or expand the built-in browser to Full View with one-click switchback to the session).
 - **Project-Centric Workspace & Calm UI** — Organize conversations by project folders (or default workspace), switch between **Full Access**, **Workspace Auto-Approve**, and **Manual Approval**, and jump across long conversations via the left-edge dot navigator.
 
 ## Architecture

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   AtSign,
   Check,
   CheckCircle2,
@@ -17,36 +18,41 @@ import {
   GitCompareArrows,
   Globe,
   Loader2,
+  Maximize2,
+  PanelRightClose,
+  Plug,
+  Plus,
   RefreshCw,
+  Search,
   SlidersHorizontal,
   Square,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
+import { browserBridge } from "../services/desktopBridge";
 import { useAppStore, useI18n } from "../store/useAppStore";
-import type { FileEntry, SidePaneTab, SubagentViewState } from "../types/agent";
+import type {
+  FileEntry,
+  SidePaneTab,
+  SidePaneTabItem,
+  SubagentViewState,
+  ToolCallBlock,
+} from "../types/agent";
 import { BrowserPane } from "./BrowserPane";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { PinnedGoalDock } from "./PinnedGoalDock";
 import { AssistantBlockRenderer } from "./TimelineBlocks";
 
 const TAB_ICONS: Record<SidePaneTab, React.FC<{ className?: string }>> = {
-  browser: Globe,
+  commands: Terminal,
   subagents: GitBranch,
-  artifacts: FileText,
-  files: Folder,
   changes: GitCompareArrows,
+  browser: Globe,
+  files: Folder,
+  artifacts: FileText,
   trace: Activity,
 };
-
-const TAB_ORDER: SidePaneTab[] = [
-  "subagents",
-  "browser",
-  "artifacts",
-  "files",
-  "changes",
-  "trace",
-];
 
 function formatSubElapsed(startMs: number, endMs: number): string {
   const sec = Math.max(0, Math.floor((endMs - startMs) / 1000));
@@ -697,7 +703,17 @@ const ChangesTab: React.FC = () => {
   const t = useI18n();
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const diffsByConversation = useAppStore((s) => s.diffsByConversation);
+  const activeChangePath = useAppStore((s) => s.activeChangePath);
   const diffs = diffsByConversation[activeConversationId] ?? [];
+  const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    if (!activeChangePath) return;
+    const node = cardRefs.current[activeChangePath];
+    if (node) {
+      node.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [activeChangePath, diffs.length]);
 
   if (diffs.length === 0) {
     return (
@@ -713,11 +729,18 @@ const ChangesTab: React.FC = () => {
 
   return (
     <div className="h-full space-y-3 overflow-y-auto p-3">
-      {diffs.map((diff) => (
-        <div
-          key={diff.filePath}
-          className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
-        >
+      {diffs.map((diff) => {
+        const focused = activeChangePath === diff.filePath;
+        return (
+          <div
+            key={diff.filePath}
+            ref={(el) => {
+              cardRefs.current[diff.filePath] = el;
+            }}
+            className={`overflow-hidden rounded-xl border bg-[var(--bg-surface)] ${
+              focused ? "border-[var(--border-focus)]" : "border-[var(--border-subtle)]"
+            }`}
+          >
           <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2">
             <span className="truncate font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
               {diff.filePath}
@@ -752,8 +775,291 @@ const ChangesTab: React.FC = () => {
               })}
             </div>
           </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
+const CommandsTab: React.FC = () => {
+  const locale = useAppStore((s) => s.locale);
+  const isZh = locale === "zh-CN";
+  const activeConversationId = useAppStore((s) => s.activeConversationId);
+  const conversations = useAppStore((s) => s.conversations);
+  const runningTasks = useAppStore((s) => s.runningTasks);
+  const activeCommandTaskId = useAppStore((s) => s.activeCommandTaskId);
+  const openCommandInSidePane = useAppStore((s) => s.openCommandInSidePane);
+  const cancelTask = useAppStore((s) => s.cancelTask);
+  const refreshRunningTasks = useAppStore((s) => s.refreshRunningTasks);
+
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [expandedRecentId, setExpandedRecentId] = useState<string | null>(null);
+  const cmdTabsRef = useHorizontalWheelScroll();
+
+  const activeCommands = useMemo(
+    () =>
+      runningTasks.filter(
+        (t) =>
+          t.callbackSessionId === activeConversationId &&
+          t.status === "running" &&
+          (t.kind === "command" || t.kind === "mcp")
+      ),
+    [runningTasks, activeConversationId]
+  );
+
+  const selectedTask =
+    activeCommands.find((t) => t.id === activeCommandTaskId) ?? activeCommands[0] ?? null;
+
+  // Poll live stdout/stderr tail & idleMs while at least one command is running
+  useEffect(() => {
+    if (activeCommands.length === 0) return;
+    setNowTick(Date.now());
+    void refreshRunningTasks();
+    const tickId = setInterval(() => setNowTick(Date.now()), 1000);
+    const pollId = setInterval(() => void refreshRunningTasks(), 1500);
+    return () => {
+      clearInterval(tickId);
+      clearInterval(pollId);
+    };
+  }, [activeCommands.length, refreshRunningTasks]);
+
+  const recentCommandBlocks = useMemo<ToolCallBlock[]>(() => {
+    const conv = conversations.find((c) => c.id === activeConversationId);
+    if (!conv) return [];
+    const list: ToolCallBlock[] = [];
+    for (const msg of conv.messages) {
+      if (msg.role !== "assistant") continue;
+      for (const b of msg.blocks) {
+        if (
+          b.kind === "tool_call" &&
+          (b.name === "exec" || b.category === "terminal" || b.category === "mcp")
+        ) {
+          list.push(b);
+        }
+      }
+    }
+    return list.reverse().slice(0, 30);
+  }, [conversations, activeConversationId]);
+
+  const live = selectedTask?.liveState ?? {};
+  const stdoutTail = typeof live.stdoutTail === "string" ? live.stdoutTail : "";
+  const stderrTail = typeof live.stderrTail === "string" ? live.stderrTail : "";
+  const cwdStr = typeof live.cwd === "string" ? live.cwd : "";
+  const cmdStr = typeof live.command === "string" ? live.command : selectedTask?.label || "";
+  const pidNum = typeof live.pid === "number" ? live.pid : null;
+  const idleMs = typeof live.idleMs === "number" ? live.idleMs : null;
+
+  return (
+    <div className="flex h-full min-w-0 flex-col">
+      {/* Multi-command horizontal switcher when commands are actively running */}
+      {activeCommands.length > 0 && (
+        <div className="flex items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 py-2">
+          <div
+            ref={cmdTabsRef}
+            className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
+            {activeCommands.map((task) => {
+              const selected = task.id === selectedTask?.id;
+              return (
+                <button
+                  key={task.id}
+                  type="button"
+                  onClick={() => openCommandInSidePane(task.id)}
+                  className={`inline-flex max-w-[190px] shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] transition ${
+                    selected
+                      ? "border-[var(--border-focus)] bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  }`}
+                >
+                  <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" />
+                  <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                    {task.kind === "mcp" ? "MCP" : "CMD"}
+                  </span>
+                  <span className="truncate font-mono">{task.label}</span>
+                  <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                    {formatSubElapsed(task.startedAt, nowTick)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          {activeCommands.length > 1 && (
+            <button
+              type="button"
+              onClick={() => {
+                for (const t of activeCommands) void cancelTask(t.id);
+              }}
+              className="shrink-0 rounded-md px-2 py-1 text-[11px] text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
+            >
+              {isZh ? "全部停止" : "Stop all"}
+            </button>
+          )}
         </div>
-      ))}
+      )}
+
+      <div className="min-w-0 flex-1 space-y-3 overflow-x-hidden overflow-y-auto p-3">
+        {/* Selected Live Running Command Inspector */}
+        {selectedTask ? (
+          <div className="overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)]">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2">
+              <div className="flex min-w-0 items-center gap-2">
+                {selectedTask.kind === "mcp" ? (
+                  <Plug className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                ) : (
+                  <Terminal className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                )}
+                <span className="truncate text-[12px] font-semibold text-[var(--text-primary)]">
+                  {selectedTask.kind === "mcp"
+                    ? isZh
+                      ? "运行中 MCP 调用"
+                      : "Running MCP Call"
+                    : isZh
+                      ? "运行中命令"
+                      : "Running Command"}
+                </span>
+                <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-400">
+                  {formatSubElapsed(selectedTask.startedAt, nowTick)}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void cancelTask(selectedTask.id)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--text-primary)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-fg)] transition hover:opacity-85"
+              >
+                <Square className="h-2.5 w-2.5 fill-current" />
+                <span>{isZh ? "停止" : "Stop"}</span>
+              </button>
+            </div>
+
+            <div className="space-y-2.5 p-3 text-[11.5px]">
+              <pre className="max-h-28 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] p-2.5 font-mono text-[11px] whitespace-pre-wrap break-all text-[var(--text-primary)]">
+                {cmdStr}
+              </pre>
+
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10.5px] text-[var(--text-muted)]">
+                <span>ID: {selectedTask.id}</span>
+                {pidNum !== null && <span>PID: {pidNum}</span>}
+                {idleMs !== null && (
+                  <span>
+                    {isZh ? "静默" : "Idle"}: {Math.floor(idleMs / 1000)}s
+                  </span>
+                )}
+                {cwdStr && <span className="truncate">CWD: {cwdStr}</span>}
+              </div>
+
+              {stdoutTail && (
+                <div>
+                  <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    stdout
+                  </div>
+                  <pre className="max-h-52 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-[var(--text-primary)]">
+                    {stdoutTail}
+                  </pre>
+                </div>
+              )}
+
+              {stderrTail && (
+                <div>
+                  <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-rose-400">
+                    stderr
+                  </div>
+                  <pre className="max-h-36 overflow-auto rounded-lg border border-rose-500/25 bg-rose-500/[0.06] p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-rose-300">
+                    {stderrTail}
+                  </pre>
+                </div>
+              )}
+
+              {!stdoutTail && !stderrTail && (
+                <div className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-2 text-[11px] text-[var(--text-muted)]">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>{isZh ? "等待命令输出..." : "Waiting for output..."}</span>
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-5 text-center text-[var(--text-muted)]">
+            <Terminal className="mx-auto mb-2 h-6 w-6 opacity-40" />
+            <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+              {isZh ? "当前无正在运行的命令" : "No commands running right now"}
+            </p>
+            <p className="mt-1 text-[11px]">
+              {isZh
+                ? "支持并发执行多个命令与 MCP 调用，运行时会在此实时展示输出与状态。"
+                : "Concurrent commands and MCP calls stream their live output here."}
+            </p>
+          </div>
+        )}
+
+        {/* Recent Executed Commands History */}
+        {recentCommandBlocks.length > 0 && (
+          <div>
+            <div className="mb-1.5 px-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+              {isZh
+                ? `本会话最近记录（${recentCommandBlocks.length}）`
+                : `Recent in this session (${recentCommandBlocks.length})`}
+            </div>
+            <div className="space-y-1.5">
+              {recentCommandBlocks.map((blk) => {
+                const open = expandedRecentId === blk.id;
+                const label =
+                  typeof blk.input?.command === "string"
+                    ? blk.input.command
+                    : blk.summary || blk.name;
+                return (
+                  <div
+                    key={blk.id}
+                    className="overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setExpandedRecentId(open ? null : blk.id)}
+                      className="flex w-full min-w-0 items-center justify-between gap-2 px-2.5 py-1.5 text-left transition hover:bg-[var(--bg-hover)]"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <span
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                            blk.status === "running"
+                              ? "animate-pulse bg-emerald-400"
+                              : blk.status === "success"
+                                ? "bg-emerald-400/70"
+                                : "bg-rose-400"
+                          }`}
+                        />
+                        <span className="min-w-0 truncate font-mono text-[11px] text-[var(--text-primary)]">
+                          {label}
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] text-[var(--text-muted)]">
+                        {typeof blk.durationMs === "number" && (
+                          <span>
+                            {blk.durationMs >= 1000
+                              ? `${(blk.durationMs / 1000).toFixed(1)}s`
+                              : `${blk.durationMs}ms`}
+                          </span>
+                        )}
+                        {open ? (
+                          <ChevronDown className="h-3 w-3" />
+                        ) : (
+                          <ChevronRight className="h-3 w-3" />
+                        )}
+                      </div>
+                    </button>
+                    {open && (
+                      <div className="space-y-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-app)] p-2.5">
+                        <pre className="max-h-44 overflow-auto font-mono text-[11px] whitespace-pre-wrap break-words text-[var(--text-secondary)]">
+                          {blk.output || JSON.stringify(blk.input, null, 2)}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 };
@@ -894,79 +1200,698 @@ const TraceTab: React.FC = () => {
   );
 };
 
-export const SidePane: React.FC = () => {
-  const t = useI18n();
-  const sidePaneOpen = useAppStore((s) => s.sidePaneOpen);
-  const sidePaneWidth = useAppStore((s) => s.sidePaneWidth);
-  const sidePaneTab = useAppStore((s) => s.sidePaneTab);
-  const setSidePaneTab = useAppStore((s) => s.setSidePaneTab);
-  const setSidePaneOpen = useAppStore((s) => s.setSidePaneOpen);
-  const activeConversationId = useAppStore((s) => s.activeConversationId);
-  const subagentsById = useAppStore((s) => s.subagentsById);
-  const paneTabsRef = useHorizontalWheelScroll();
+function detectNavigableUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  if (/^https?:\/\/\S+$/i.test(trimmed)) return trimmed;
+  if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/\S*)?$/i.test(trimmed)) {
+    return `http://${trimmed}`;
+  }
+  if (/^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+(:\d+)?(\/\S*)?$/.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return null;
+}
 
-  const runningSubCount = Object.values(subagentsById).filter(
-    (s) => s.parentConversationId === activeConversationId && s.status === "running"
+const LauncherTabView: React.FC = () => {
+  const locale = useAppStore((s) => s.locale);
+  const isZh = locale === "zh-CN";
+  const activeConversationId = useAppStore((s) => s.activeConversationId);
+  const conversations = useAppStore((s) => s.conversations);
+  const openSidePaneModule = useAppStore((s) => s.openSidePaneModule);
+  const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
+  const openCommandInSidePane = useAppStore((s) => s.openCommandInSidePane);
+  const openFileInPane = useAppStore((s) => s.openFileInPane);
+  const setBrowserFullView = useAppStore((s) => s.setBrowserFullView);
+  const loadSubagentsForConversation = useAppStore((s) => s.loadSubagentsForConversation);
+  const refreshRunningTasks = useAppStore((s) => s.refreshRunningTasks);
+  const refreshBrowserSession = useAppStore((s) => s.refreshBrowserSession);
+  const runningTasks = useAppStore((s) => s.runningTasks);
+  const subagentsById = useAppStore((s) => s.subagentsById);
+  const diffsByConversation = useAppStore((s) => s.diffsByConversation);
+  const artifacts = useAppStore((s) => s.artifacts);
+  const workspace = useAppStore((s) => s.workspace);
+  const dirCache = useAppStore((s) => s.dirCache);
+  const browserState = useAppStore((s) => s.browserState);
+  const contextBreakdown = useAppStore(
+    (s) => s.contextByConversation[activeConversationId] ?? null
+  );
+
+  const [query, setQuery] = useState("");
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+    if (activeConversationId) {
+      void loadSubagentsForConversation(activeConversationId);
+    }
+    void refreshRunningTasks();
+  }, [activeConversationId, loadSubagentsForConversation, refreshRunningTasks]);
+
+  const activeCommands = useMemo(
+    () =>
+      runningTasks.filter(
+        (tk) =>
+          tk.callbackSessionId === activeConversationId &&
+          tk.status === "running" &&
+          (tk.kind === "command" || tk.kind === "mcp")
+      ),
+    [runningTasks, activeConversationId]
+  );
+
+  const convSubagents = useMemo(
+    () =>
+      Object.values(subagentsById)
+        .filter((s) => s.parentConversationId === activeConversationId)
+        .sort((a, b) => {
+          if (a.status === "running" && b.status !== "running") return -1;
+          if (b.status === "running" && a.status !== "running") return 1;
+          return b.updatedAt - a.updatedAt;
+        }),
+    [subagentsById, activeConversationId]
+  );
+
+  const recentCommandBlocks = useMemo<ToolCallBlock[]>(() => {
+    const conv = conversations.find((c) => c.id === activeConversationId);
+    if (!conv) return [];
+    const list: ToolCallBlock[] = [];
+    for (const msg of conv.messages) {
+      if (msg.role !== "assistant") continue;
+      for (const b of msg.blocks) {
+        if (
+          b.kind === "tool_call" &&
+          (b.name === "exec" || b.category === "terminal" || b.category === "mcp")
+        ) {
+          list.push(b);
+        }
+      }
+    }
+    return list.reverse();
+  }, [conversations, activeConversationId]);
+
+  const hasLive = activeCommands.length > 0 || convSubagents.some((s) => s.status === "running");
+
+  useEffect(() => {
+    if (!hasLive) return;
+    setNowTick(Date.now());
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [hasLive]);
+
+  const diffs = diffsByConversation[activeConversationId] ?? [];
+  const totalAdds = diffs.reduce((acc, d) => acc + d.additions, 0);
+  const totalDels = diffs.reduce((acc, d) => acc + d.deletions, 0);
+  const convArtifactCount = Object.values(artifacts).filter(
+    (a) => a.conversationId === activeConversationId
   ).length;
 
-  if (!sidePaneOpen) return null;
+  const q = query.trim().toLowerCase();
+  const detectedUrl = useMemo(() => detectNavigableUrl(query), [query]);
+
+  const coreActions = useMemo(
+    () =>
+      [
+        {
+          id: "changes" as SidePaneTab,
+          label: isZh ? "代码变更" : "Review",
+          keywords: "review diff changes 代码 变更 修改",
+          meta:
+            diffs.length > 0 ? (
+              <span className="font-mono text-[11px]">
+                <span className="text-emerald-400">+{totalAdds}</span>{" "}
+                <span className="text-rose-400">-{totalDels}</span>
+              </span>
+            ) : null,
+          onSelect: () => openSidePaneModule("changes"),
+        },
+        {
+          id: "files" as SidePaneTab,
+          label: isZh ? "打开文件" : "Open File",
+          keywords: "open file explorer tree workspace 文件 目录",
+          meta: (
+            <span className="max-w-[120px] truncate font-mono text-[11px] text-[var(--text-muted)]">
+              {workspace.name}
+            </span>
+          ),
+          onSelect: () => openSidePaneModule("files"),
+        },
+        {
+          id: "commands" as SidePaneTab,
+          label: isZh ? "终端与命令" : "Terminal",
+          keywords: "terminal command exec mcp shell 终端 命令 任务",
+          meta:
+            activeCommands.length > 0 ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-400">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                {activeCommands.length}
+              </span>
+            ) : null,
+          onSelect: () => openCommandInSidePane(activeCommands[0]?.id ?? null),
+        },
+        {
+          id: "browser" as SidePaneTab,
+          label: isZh ? "浏览器" : "Browser",
+          keywords: "browser webview headless url web 浏览器 网页",
+          meta: null,
+          extraAction: {
+            label: isZh ? "全图视角" : "Full View",
+            onClick: () => setBrowserFullView(true),
+          },
+          onSelect: () => openSidePaneModule("browser"),
+        },
+        {
+          id: "artifacts" as SidePaneTab,
+          label: isZh ? "产物文档" : "Artifacts",
+          keywords: "artifacts docs report plan markdown 产物 文档 报告",
+          meta:
+            convArtifactCount > 0 ? (
+              <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                {convArtifactCount}
+              </span>
+            ) : null,
+          onSelect: () => openSidePaneModule("artifacts"),
+        },
+        {
+          id: "trace" as SidePaneTab,
+          label: isZh ? "上下文与日志" : "Context & Logs",
+          keywords: "context trace logs token compact 上下文 日志 压缩",
+          meta: contextBreakdown ? (
+            <span className="font-mono text-[11px] text-[var(--text-muted)]">
+              {Math.round(contextBreakdown.usageRatio * 100)}%
+            </span>
+          ) : null,
+          onSelect: () => openSidePaneModule("trace"),
+        },
+      ].filter(
+        (item) =>
+          !q ||
+          item.label.toLowerCase().includes(q) ||
+          item.keywords.toLowerCase().includes(q)
+      ),
+    [
+      isZh,
+      diffs.length,
+      totalAdds,
+      totalDels,
+      workspace.name,
+      activeCommands,
+      convArtifactCount,
+      contextBreakdown,
+      q,
+      openSidePaneModule,
+      openCommandInSidePane,
+      setBrowserFullView,
+    ]
+  );
+
+  const filteredSubagents = useMemo(
+    () =>
+      convSubagents.filter(
+        (s) =>
+          !q ||
+          s.title.toLowerCase().includes(q) ||
+          s.task.toLowerCase().includes(q)
+      ),
+    [convSubagents, q]
+  );
+
+  // Unified background task list (live running tasks first, then recent completed commands)
+  const taskEntries = useMemo(() => {
+    const items: Array<{
+      id: string;
+      taskId: string | null;
+      label: string;
+      kind: "command" | "mcp";
+      running: boolean;
+      elapsed: string;
+    }> = [];
+
+    for (const tk of activeCommands) {
+      items.push({
+        id: `live-${tk.id}`,
+        taskId: tk.id,
+        label: tk.label,
+        kind: tk.kind === "mcp" ? "mcp" : "command",
+        running: true,
+        elapsed: formatSubElapsed(tk.startedAt, nowTick),
+      });
+    }
+
+    for (const blk of recentCommandBlocks) {
+      const label =
+        typeof blk.input?.command === "string"
+          ? blk.input.command
+          : blk.summary || blk.name;
+      if (blk.status === "running" && items.some((x) => x.label === label)) continue;
+      items.push({
+        id: `hist-${blk.id}`,
+        taskId: null,
+        label,
+        kind: blk.category === "mcp" ? "mcp" : "command",
+        running: blk.status === "running",
+        elapsed:
+          typeof blk.durationMs === "number"
+            ? blk.durationMs >= 1000
+              ? `${(blk.durationMs / 1000).toFixed(1)}s`
+              : `${blk.durationMs}ms`
+            : "",
+      });
+    }
+
+    return items.filter((item) => !q || item.label.toLowerCase().includes(q));
+  }, [activeCommands, recentCommandBlocks, nowTick, q]);
+
+  const matchingFiles = useMemo(() => {
+    if (!q) return [];
+    const seen = new Set<string>();
+    const results: FileEntry[] = [];
+    for (const entries of Object.values(dirCache)) {
+      for (const entry of entries) {
+        if (entry.isDir || seen.has(entry.path)) continue;
+        if (entry.name.toLowerCase().includes(q) || entry.path.toLowerCase().includes(q)) {
+          seen.add(entry.path);
+          results.push(entry);
+          if (results.length >= 6) return results;
+        }
+      }
+    }
+    return results;
+  }, [dirCache, q]);
+
+  const openUrlInBrowser = async (url: string) => {
+    const activeBrowserTab = browserState.tabs.find(
+      (tb) => tb.id === browserState.activeTabId && tb.mode === "webview"
+    );
+    if (activeBrowserTab) {
+      openSidePaneModule("browser");
+      await browserBridge.navigate(url, activeBrowserTab.id, "webview");
+      await refreshBrowserSession();
+    } else {
+      await browserBridge.createTab("webview", url);
+      await refreshBrowserSession();
+      openSidePaneModule("browser");
+    }
+  };
+
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (detectedUrl) {
+      void openUrlInBrowser(detectedUrl);
+      return;
+    }
+    if (coreActions.length > 0) {
+      coreActions[0].onSelect();
+      return;
+    }
+    if (filteredSubagents.length > 0) {
+      openSubagentInSidePane(filteredSubagents[0].id);
+      return;
+    }
+    if (taskEntries.length > 0) {
+      openCommandInSidePane(taskEntries[0].taskId);
+      return;
+    }
+    if (matchingFiles.length > 0) {
+      void openFileInPane(matchingFiles[0].path);
+    }
+  };
+
+  const totalBgTaskCount = activeCommands.length + recentCommandBlocks.length;
+
+  return (
+    <div className="flex h-full flex-col overflow-y-auto bg-[var(--bg-app)] px-5 pt-10 pb-8">
+      <div className="mx-auto w-full max-w-[440px]">
+        {/* Search or Enter a URL Pill Bar */}
+        <form
+          onSubmit={handleSearchSubmit}
+          className="flex items-center gap-2.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 transition focus-within:border-[var(--text-secondary)] focus-within:ring-2 focus-within:ring-[var(--text-primary)]/12"
+        >
+          <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          <input
+            ref={inputRef}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={
+              isZh ? "搜索模块、文件或输入网址" : "Search or enter a URL"
+            }
+            className="min-w-0 flex-1 bg-transparent text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+          />
+          {detectedUrl && (
+            <button
+              type="submit"
+              className="shrink-0 rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+            >
+              {isZh ? "打开网页 ↵" : "Go ↵"}
+            </button>
+          )}
+          {query && (
+            <button
+              type="button"
+              onClick={() => {
+                setQuery("");
+                inputRef.current?.focus();
+              }}
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </form>
+
+        {/* Clean Borderless Core Module Actions */}
+        {coreActions.length > 0 && (
+          <div className="mt-3 space-y-0.5">
+            {coreActions.map((item) => {
+              const Icon = TAB_ICONS[item.id];
+              const extraAction = "extraAction" in item ? item.extraAction : undefined;
+              return (
+                <div
+                  key={item.id}
+                  className="group flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 transition hover:bg-[var(--bg-hover)]"
+                >
+                  <button
+                    type="button"
+                    onClick={item.onSelect}
+                    className="flex min-w-0 flex-1 items-center justify-between gap-2 py-0.5 text-left text-[13px] text-[var(--text-secondary)] transition group-hover:text-[var(--text-primary)]"
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <Icon className="h-4 w-4 shrink-0 text-[var(--text-muted)] transition group-hover:text-[var(--text-primary)]" />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {item.meta && <span className="shrink-0">{item.meta}</span>}
+                  </button>
+                  {extraAction && (
+                    <button
+                      type="button"
+                      onClick={extraAction.onClick}
+                      title={isZh ? "以全图视角打开浏览器" : "Open browser in full view"}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                    >
+                      <Maximize2 className="h-3 w-3" />
+                      <span>{extraAction.label}</span>
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Matching Workspace Files when Searching */}
+        {matchingFiles.length > 0 && (
+          <div className="mt-5">
+            <div className="flex items-center gap-2 px-2.5 pb-1.5 text-[12px] font-medium text-[var(--text-muted)]">
+              <span>{isZh ? "项目文件" : "Files"}</span>
+              <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--bg-subtle)] px-1.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                {matchingFiles.length}
+              </span>
+            </div>
+            <div className="space-y-0.5">
+              {matchingFiles.map((file) => (
+                <button
+                  key={file.path}
+                  type="button"
+                  onClick={() => void openFileInPane(file.path)}
+                  className="group flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                    <span className="truncate">{file.name}</span>
+                  </span>
+                  <span className="max-w-[160px] truncate font-mono text-[11px] text-[var(--text-muted)]">
+                    {file.path}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Subagents Section */}
+        <div className="mt-6">
+          <div className="flex items-center gap-2 px-2.5 pb-1.5 text-[12px] font-medium text-[var(--text-muted)]">
+            <span>{isZh ? "子 Agent" : "Subagents"}</span>
+            <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--bg-subtle)] px-1.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+              {q ? filteredSubagents.length : convSubagents.length}
+            </span>
+          </div>
+
+          {filteredSubagents.length > 0 ? (
+            <div className="space-y-0.5">
+              {filteredSubagents.slice(0, q ? 10 : 5).map((sub) => {
+                const isRun = sub.status === "running";
+                return (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => openSubagentInSidePane(sub.id)}
+                    className="group flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      {isRun ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-400" />
+                      ) : sub.status === "completed" ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                      ) : sub.status === "failed" ? (
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                      ) : (
+                        <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                      )}
+                      <span className="truncate">{sub.title}</span>
+                    </span>
+                    <span className="shrink-0 font-mono text-[11px] text-[var(--text-muted)]">
+                      {formatSubElapsed(sub.startedAt, isRun ? nowTick : sub.updatedAt)}
+                    </span>
+                  </button>
+                );
+              })}
+              {filteredSubagents.length > 5 && !q && (
+                <button
+                  type="button"
+                  onClick={() => openSidePaneModule("subagents")}
+                  className="mt-0.5 rounded-md px-2.5 py-1 text-[12px] text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+                >
+                  {isZh ? "查看全部" : "See all"}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="px-2.5 py-1 text-[12px] text-[var(--text-muted)]/70">
+              {isZh ? "当前会话暂无子 Agent" : "No subagents in this session"}
+            </div>
+          )}
+        </div>
+
+        {/* Background Tasks / Commands Section */}
+        <div className="mt-5">
+          <div className="flex items-center gap-2 px-2.5 pb-1.5 text-[12px] font-medium text-[var(--text-muted)]">
+            <span>{isZh ? "后台任务" : "Background Tasks"}</span>
+            <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--bg-subtle)] px-1.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+              {q ? taskEntries.length : totalBgTaskCount}
+            </span>
+          </div>
+
+          {taskEntries.length > 0 ? (
+            <div className="space-y-0.5">
+              {taskEntries.slice(0, q ? 8 : 3).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => openCommandInSidePane(item.taskId)}
+                  className="group flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    {item.running ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-400" />
+                    ) : item.kind === "mcp" ? (
+                      <Plug className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                    ) : (
+                      <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                    )}
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.elapsed && (
+                    <span className="shrink-0 font-mono text-[11px] text-[var(--text-muted)]">
+                      {item.elapsed}
+                    </span>
+                  )}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => openCommandInSidePane(activeCommands[0]?.id ?? null)}
+                className="mt-0.5 rounded-md px-2.5 py-1 text-[12px] text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+              >
+                {isZh ? "查看全部" : "See all"}
+              </button>
+            </div>
+          ) : (
+            <div className="px-2.5 py-1 text-[12px] text-[var(--text-muted)]/70">
+              {isZh ? "暂无后台命令任务" : "No background tasks yet"}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const SidePane: React.FC = () => {
+  const t = useI18n();
+  const locale = useAppStore((s) => s.locale);
+  const isZh = locale === "zh-CN";
+  const sidePaneOpen = useAppStore((s) => s.sidePaneOpen);
+  const sidePaneWidth = useAppStore((s) => s.sidePaneWidth);
+  const sidePaneTabs = useAppStore((s) => s.sidePaneTabs);
+  const activeSidePaneTabId = useAppStore((s) => s.activeSidePaneTabId);
+  const activateSidePaneTab = useAppStore((s) => s.activateSidePaneTab);
+  const closeSidePaneTab = useAppStore((s) => s.closeSidePaneTab);
+  const addSidePaneLauncherTab = useAppStore((s) => s.addSidePaneLauncherTab);
+  const setSidePaneOpen = useAppStore((s) => s.setSidePaneOpen);
+  const setBrowserFullView = useAppStore((s) => s.setBrowserFullView);
+  const browserFullView = useAppStore((s) => s.browserFullView);
+  const subagentsById = useAppStore((s) => s.subagentsById);
+  const runningTasks = useAppStore((s) => s.runningTasks);
+  const activeConversationId = useAppStore((s) => s.activeConversationId);
+
+  const tabStripRef = useHorizontalWheelScroll();
+
+  if (!sidePaneOpen || browserFullView) return null;
+
+  const activeTab: SidePaneTabItem | null =
+    sidePaneTabs.find((tb) => tb.id === activeSidePaneTabId) ?? sidePaneTabs[0] ?? null;
+
+  const hasRunningCommands = runningTasks.some(
+    (tk) =>
+      tk.callbackSessionId === activeConversationId &&
+      tk.status === "running" &&
+      (tk.kind === "command" || tk.kind === "mcp")
+  );
+
+  const renderTabLabel = (tab: SidePaneTabItem): string => {
+    if (tab.kind === "launcher") {
+      return isZh ? "新标签页" : "New Tab";
+    }
+    if (tab.kind === "subagents" && tab.subagentId) {
+      return subagentsById[tab.subagentId]?.title || tab.title || t.sidePane.tabs.subagents;
+    }
+    return tab.title || t.sidePane.tabs[tab.kind];
+  };
+
+  const isTabLive = (tab: SidePaneTabItem): boolean => {
+    if (tab.kind === "commands") return hasRunningCommands;
+    if (tab.kind === "subagents") {
+      if (tab.subagentId) {
+        return subagentsById[tab.subagentId]?.status === "running";
+      }
+      return Object.values(subagentsById).some(
+        (s) => s.parentConversationId === activeConversationId && s.status === "running"
+      );
+    }
+    return false;
+  };
 
   return (
     <aside
       style={{ width: sidePaneWidth }}
       className="flex h-full shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-app)]"
     >
+      {/* Dynamic Closable Pill Tabs + "+" Launcher Trigger */}
       <div
         data-tauri-drag-region
-        className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2"
+        className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2"
       >
         <div
-          ref={paneTabsRef}
-          className="no-drag flex items-center gap-0.5 overflow-x-auto rounded-lg bg-[var(--bg-app)] p-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          ref={tabStripRef}
+          className="no-drag flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
-          {TAB_ORDER.map((id) => {
-            const Icon = TAB_ICONS[id];
-            const active = sidePaneTab === id;
+          {sidePaneTabs.map((tab) => {
+            const isActive = tab.id === activeTab?.id;
+            const live = isTabLive(tab);
+            const Icon = tab.kind === "launcher" ? Search : TAB_ICONS[tab.kind];
+            const label = renderTabLabel(tab);
             return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setSidePaneTab(id)}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] font-medium transition ${
-                  active
-                    ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              <div
+                key={tab.id}
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => activateSidePaneTab(tab.id)}
+                title={label}
+                className={`group inline-flex max-w-[168px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full py-1 pr-1.5 pl-2.5 text-[12px] transition select-none ${
+                  isActive
+                    ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)] shadow-[inset_0_0_0_1px_var(--border-subtle)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                {id === "subagents" && runningSubCount > 0 ? (
-                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                {live ? (
+                  <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" />
                 ) : (
-                  <Icon className="h-3.5 w-3.5" />
+                  <Icon className="h-3.5 w-3.5 shrink-0 opacity-75" />
                 )}
-                <span>{t.sidePane.tabs[id]}</span>
-              </button>
+                <span className="min-w-0 truncate">{label}</span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeSidePaneTab(tab.id);
+                  }}
+                  title={isZh ? "关闭标签页" : "Close tab"}
+                  aria-label={isZh ? "关闭标签页" : "Close tab"}
+                  className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] ${
+                    isActive ? "opacity-75 hover:opacity-100" : "opacity-40 group-hover:opacity-90"
+                  }`}
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
             );
           })}
+
+          <button
+            type="button"
+            onClick={addSidePaneLauncherTab}
+            title={isZh ? "添加标签页" : "New tab"}
+            aria-label={isZh ? "添加标签页" : "New tab"}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <Plus className="h-4 w-4" />
+          </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setSidePaneOpen(false)}
-          title={t.sidePane.closePane}
-          aria-label={t.sidePane.closePane}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
+        <div className="no-drag flex shrink-0 items-center gap-1">
+          {activeTab?.kind === "browser" && (
+            <button
+              type="button"
+              onClick={() => setBrowserFullView(true)}
+              title={isZh ? "切换浏览器全图视角" : "Expand browser to full view"}
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            >
+              <Maximize2 className="h-3 w-3" />
+              <span>{isZh ? "全图视角" : "Full View"}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setSidePaneOpen(false)}
+            title={t.sidePane.closePane}
+            aria-label={t.sidePane.closePane}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <PanelRightClose className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
 
       <div className="min-h-0 flex-1">
-        {sidePaneTab === "subagents" && <SubagentsTab />}
-        {sidePaneTab === "browser" && <BrowserPane />}
-        {sidePaneTab === "artifacts" && <ArtifactsTab />}
-        {sidePaneTab === "files" && <FilesTab />}
-        {sidePaneTab === "changes" && <ChangesTab />}
-        {sidePaneTab === "trace" && <TraceTab />}
+        {(!activeTab || activeTab.kind === "launcher") && <LauncherTabView />}
+        {activeTab?.kind === "commands" && <CommandsTab />}
+        {activeTab?.kind === "subagents" && <SubagentsTab />}
+        {activeTab?.kind === "browser" && <BrowserPane />}
+        {activeTab?.kind === "artifacts" && <ArtifactsTab />}
+        {activeTab?.kind === "files" && <FilesTab />}
+        {activeTab?.kind === "changes" && <ChangesTab />}
+        {activeTab?.kind === "trace" && <TraceTab />}
       </div>
     </aside>
   );

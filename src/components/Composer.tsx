@@ -50,6 +50,7 @@ export const Composer: React.FC = () => {
   const resumeActiveSession = useAppStore((s) => s.resumeActiveSession);
   const cancelTask = useAppStore((s) => s.cancelTask);
   const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
+  const openCommandInSidePane = useAppStore((s) => s.openCommandInSidePane);
   const runningTasks = useAppStore((s) => s.runningTasks);
   const resumableSessions = useAppStore((s) => s.resumableSessions);
   const conversations = useAppStore((s) => s.conversations);
@@ -437,6 +438,8 @@ export const Composer: React.FC = () => {
                     onClick={() => {
                       if (task.kind === "subagent" && task.subagentSessionId) {
                         openSubagentInSidePane(task.subagentSessionId);
+                      } else {
+                        openCommandInSidePane(task.id);
                       }
                     }}
                     title={
@@ -444,13 +447,11 @@ export const Composer: React.FC = () => {
                         ? isZh
                           ? "点击在右侧查看子 Agent 对话详情"
                           : "Click to inspect subagent conversation in right pane"
-                        : task.label
+                        : isZh
+                          ? "点击在右侧查看命令实时输出"
+                          : "Click to inspect live command output in right pane"
                     }
-                    className={`flex min-w-0 items-center gap-1.5 text-left ${
-                      task.kind === "subagent" && task.subagentSessionId
-                        ? "cursor-pointer hover:text-[var(--text-primary)]"
-                        : "cursor-default"
-                    }`}
+                    className="flex min-w-0 cursor-pointer items-center gap-1.5 text-left hover:text-[var(--text-primary)]"
                   >
                     <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" />
                     <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
@@ -715,12 +716,16 @@ export const Composer: React.FC = () => {
                     ? "低"
                     : effort === "high"
                       ? "高"
-                      : "中"
+                      : effort === "max"
+                        ? "最大"
+                        : "中"
                   : effort === "low"
                     ? "Low"
                     : effort === "high"
                       ? "High"
-                      : "Med";
+                      : effort === "max"
+                        ? "Max"
+                        : "Med";
                 return (
                   <>
                     <button
@@ -779,6 +784,15 @@ export const Composer: React.FC = () => {
                               effort: "high" as ThinkingEffort,
                               label: isZh ? "思考 · 高" : "High",
                               desc: isZh ? "深度推理（12K 预算）" : "Deep reasoning (12K)",
+                            },
+                            {
+                              key: "max",
+                              enabled: true,
+                              effort: "max" as ThinkingEffort,
+                              label: isZh ? "思考 · 最大" : "Max",
+                              desc: isZh
+                                ? "极限推理（优先 32K/xhigh，自动适配最高档）"
+                                : "Max reasoning (32K/xhigh, auto-adapts to max tier)",
                             },
                           ] as const
                         ).map((opt) => {

@@ -332,6 +332,16 @@ export const SettingsModal: React.FC = () => {
     await persistCurrentProvider(nextModels);
   };
 
+  const handleSetFilteredModelsEnabled = async (enabled: boolean) => {
+    if (filteredModels.length === 0) return;
+    const targetIds = new Set(filteredModels.map((m) => m.id));
+    const nextModels = provModels.map((m) =>
+      targetIds.has(m.id) ? { ...m, enabled } : m
+    );
+    setProvModels(nextModels);
+    await persistCurrentProvider(nextModels);
+  };
+
   const handleRemoveModel = async (modelId: string) => {
     const nextModels = provModels.filter((m) => m.id !== modelId);
     setProvModels(nextModels);
@@ -765,12 +775,41 @@ export const SettingsModal: React.FC = () => {
                     {/* Manual Add Model Row */}
                     <div className="space-y-2">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-[12px] font-medium text-[var(--text-primary)]">
-                          {isZh
-                            ? `模型列表（已启用 ${provModels.filter((m) => m.enabled).length} / ${provModels.length}）`
-                            : `Models (${provModels.filter((m) => m.enabled).length} / ${provModels.length} enabled)`}
-                        </span>
-                        <div className="relative w-44">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                            {isZh
+                              ? `模型列表（已启用 ${provModels.filter((m) => m.enabled).length} / ${provModels.length}）`
+                              : `Models (${provModels.filter((m) => m.enabled).length} / ${provModels.length} enabled)`}
+                          </span>
+                          {filteredModels.length > 0 && (() => {
+                            const enabledInFiltered = filteredModels.filter((m) => m.enabled).length;
+                            const allEnabled = enabledInFiltered === filteredModels.length;
+                            const someEnabled = enabledInFiltered > 0 && !allEnabled;
+                            return (
+                              <label className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]">
+                                <input
+                                  type="checkbox"
+                                  checked={allEnabled}
+                                  ref={(el) => {
+                                    if (el) el.indeterminate = someEnabled;
+                                  }}
+                                  onChange={() => void handleSetFilteredModelsEnabled(!allEnabled)}
+                                  className="h-3 w-3 shrink-0 accent-[var(--text-primary)]"
+                                />
+                                <span>
+                                  {allEnabled
+                                    ? isZh
+                                      ? "取消全选"
+                                      : "Deselect all"
+                                    : isZh
+                                      ? "全选"
+                                      : "Select all"}
+                                </span>
+                              </label>
+                            );
+                          })()}
+                        </div>
+                        <div className="relative w-40 shrink-0">
                           <Search className="pointer-events-none absolute top-1/2 left-2 h-3 w-3 -translate-y-1/2 text-[var(--text-muted)]" />
                           <input
                             value={modelSearch}

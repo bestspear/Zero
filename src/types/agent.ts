@@ -4,7 +4,27 @@ export type AgentMode = "planning" | "fast" | "auto";
 
 export type RuntimeAdapterId = "electron-ipc-bridge";
 
-export type SidePaneTab = "browser" | "subagents" | "artifacts" | "files" | "changes" | "trace";
+export type SidePaneTab =
+  | "commands"
+  | "subagents"
+  | "changes"
+  | "browser"
+  | "files"
+  | "artifacts"
+  | "trace";
+
+export type SidePaneTabKind = SidePaneTab | "launcher";
+
+export interface SidePaneTabItem {
+  id: string;
+  kind: SidePaneTabKind;
+  /** Optional custom tab label (e.g. specific subagent title); falls back to module name */
+  title?: string;
+  subagentId?: string;
+  commandTaskId?: string;
+  filePath?: string;
+  artifactId?: string;
+}
 
 export interface WorkspaceInfo {
   path: string;
@@ -363,7 +383,7 @@ export type AgentEvent = (
 };
 
 export type LlmProvider = "openai" | "anthropic" | "gemini" | "ollama";
-export type ThinkingEffort = "low" | "medium" | "high";
+export type ThinkingEffort = "low" | "medium" | "high" | "max";
 
 export interface ConfiguredModel {
   id: string;

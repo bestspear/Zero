@@ -9,6 +9,10 @@ import {
   EyeOff,
   Globe,
   Loader2,
+  Maximize2,
+  MessageSquare,
+  Minimize2,
+  PanelLeftOpen,
   Play,
   Plus,
   RotateCw,
@@ -16,7 +20,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { browserBridge, isDesktopRuntime } from "../services/desktopBridge";
+import { browserBridge, isDesktopRuntime, isMacDesktop } from "../services/desktopBridge";
 import { useAppStore, useI18n } from "../store/useAppStore";
 
 function formatBytes(bytes: number): string {
@@ -47,18 +51,27 @@ const DEFAULT_TOOL_ARGS: Record<string, string> = {
   browser_get_session_info: JSON.stringify({}, null, 2),
 };
 
-export const BrowserPane: React.FC = () => {
+export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false }) => {
   const t = useI18n();
+  const locale = useAppStore((s) => s.locale);
+  const isZh = locale === "zh-CN";
   const inDesktop = isDesktopRuntime();
 
   const sidePaneOpen = useAppStore((s) => s.sidePaneOpen);
   const sidePaneTab = useAppStore((s) => s.sidePaneTab);
   const sidePaneWidth = useAppStore((s) => s.sidePaneWidth);
+  const browserFullView = useAppStore((s) => s.browserFullView);
+  const setBrowserFullView = useAppStore((s) => s.setBrowserFullView);
+  const setSidePaneTab = useAppStore((s) => s.setSidePaneTab);
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
   const settingsOpen = useAppStore((s) => s.settingsOpen);
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
   const addProjectModalOpen = useAppStore((s) => s.addProjectModalOpen);
+  const conversations = useAppStore((s) => s.conversations);
+  const activeConversationId = useAppStore((s) => s.activeConversationId);
+  const activeConv = conversations.find((c) => c.id === activeConversationId);
 
   const browserState = useAppStore((s) => s.browserState);
   const browserSessionInfo = useAppStore((s) => s.browserSessionInfo);
@@ -91,10 +104,12 @@ export const BrowserPane: React.FC = () => {
 
   // Any modal overlay or non-webview tab must cleanly detach the native Chromium WebContentsView
   const hasOverlay = settingsOpen || commandPaletteOpen || addProjectModalOpen;
+  const isBrowserVisible = fullView
+    ? browserFullView
+    : sidePaneOpen && sidePaneTab === "browser" && !browserFullView;
   const shouldMountWebview =
     inDesktop &&
-    sidePaneOpen &&
-    sidePaneTab === "browser" &&
+    isBrowserVisible &&
     !hasOverlay &&
     Boolean(activeTab && activeTab.mode === "webview");
 
@@ -147,6 +162,8 @@ export const BrowserPane: React.FC = () => {
     inDesktop,
     shouldMountWebview,
     syncBounds,
+    fullView,
+    browserFullView,
     sidebarOpen,
     sidebarWidth,
     sidePaneWidth,
@@ -163,19 +180,14 @@ export const BrowserPane: React.FC = () => {
     };
   }, [inDesktop]);
 
-  // Auto-open one WebView tab if user visits Browser tab in Electron with 0 tabs
+  // Auto-open one WebView tab if user visits Browser in Electron with 0 tabs
   useEffect(() => {
-    if (
-      inDesktop &&
-      sidePaneOpen &&
-      sidePaneTab === "browser" &&
-      browserState.tabs.length === 0
-    ) {
+    if (inDesktop && isBrowserVisible && browserState.tabs.length === 0) {
       void browserBridge.createTab("webview", "https://example.com").then(() => {
         void refreshBrowserSession();
       });
     }
-  }, [inDesktop, sidePaneOpen, sidePaneTab, browserState.tabs.length, refreshBrowserSession]);
+  }, [inDesktop, isBrowserVisible, browserState.tabs.length, refreshBrowserSession]);
 
   const handleNavigateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -237,6 +249,65 @@ export const BrowserPane: React.FC = () => {
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-app)]">
+      {/* Full-View Stage Header: One-Click Switch Back to Session or Dock to Side Pane */}
+      {fullView && (
+        <div
+          data-tauri-drag-region
+          className={`flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] pr-3 ${
+            sidebarOpen ? "pl-3" : isMacDesktop() ? "pl-[76px]" : "pl-3"
+          }`}
+        >
+          <div className="no-drag flex min-w-0 items-center gap-2">
+            {!sidebarOpen && (
+              <button
+                type="button"
+                onClick={toggleSidebar}
+                title={t.topBar.expandSidebar}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <PanelLeftOpen className="h-4 w-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setBrowserFullView(false)}
+              className="inline-flex max-w-[340px] items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+            >
+              <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
+              <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+              <span className="shrink-0">{isZh ? "切回 Session" : "Back to Session"}</span>
+              {activeConv && (
+                <>
+                  <span className="opacity-40">·</span>
+                  {activeConv.status === "running" && (
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-emerald-400" />
+                  )}
+                  <span className="truncate font-normal text-[var(--text-secondary)]">
+                    {activeConv.title}
+                  </span>
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="no-drag flex shrink-0 items-center gap-1.5">
+            <span className="hidden items-center gap-1.5 text-[11.5px] text-[var(--text-muted)] sm:inline-flex">
+              <Globe className="h-3.5 w-3.5" />
+              <span>{isZh ? "浏览器全图视角" : "Browser Full View"}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setSidePaneTab("browser")}
+              title={isZh ? "缩回到右侧边栏" : "Dock back to right side pane"}
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 text-[11.5px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            >
+              <Minimize2 className="h-3 w-3" />
+              <span>{isZh ? "侧栏模式" : "Side Pane"}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Tab Strip (WebView + Headless Tabs) */}
       <div className="flex items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2 py-1.5">
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
@@ -385,6 +456,17 @@ export const BrowserPane: React.FC = () => {
         >
           <Code2 className="h-3.5 w-3.5" />
         </button>
+
+        {!fullView && (
+          <button
+            type="button"
+            onClick={() => setBrowserFullView(true)}
+            title={isZh ? "浏览器全图视角" : "Browser Full View"}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+          </button>
+        )}
       </div>
 
       {/* Collapsible Shared Session (Cache + Cookie) Panel */}

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from "react";
 import { AddProjectModal } from "./components/AddProjectModal";
+import { BrowserPane } from "./components/BrowserPane";
 import { ChatStage } from "./components/ChatStage";
 import { CommandPalette } from "./components/CommandPalette";
 import { SettingsModal } from "./components/SettingsModal";
@@ -14,6 +15,7 @@ export const App: React.FC = () => {
   const initAgent = useAppStore((s) => s.initAgent);
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const sidePaneOpen = useAppStore((s) => s.sidePaneOpen);
+  const browserFullView = useAppStore((s) => s.browserFullView);
   const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
   const setSidePaneWidth = useAppStore((s) => s.setSidePaneWidth);
   const createConversation = useAppStore((s) => s.createConversation);
@@ -115,14 +117,20 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* Center Main Conversation Stage */}
+      {/* Center Main Stage: Full-View Browser OR Conversation Stage */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TopBar />
-        <ChatStage />
+        {browserFullView ? (
+          <BrowserPane fullView />
+        ) : (
+          <>
+            <TopBar />
+            <ChatStage />
+          </>
+        )}
       </main>
 
       {/* Right Inspector / Artifact Side Pane */}
-      {sidePaneOpen && (
+      {sidePaneOpen && !browserFullView && (
         <div
           onMouseDown={() => startResize("right")}
           className="w-[3px] shrink-0 cursor-col-resize bg-transparent transition hover:bg-[var(--accent)]/40"

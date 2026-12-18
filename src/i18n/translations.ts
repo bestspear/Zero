@@ -141,6 +141,7 @@ export interface Messages {
   };
   sidePane: {
     tabs: {
+      commands: string;
       browser: string;
       subagents: string;
       artifacts: string;
@@ -473,6 +474,7 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
     },
     sidePane: {
       tabs: {
+        commands: "进行中命令",
         browser: "浏览器",
         subagents: "子 Agent",
         artifacts: "产物",
@@ -806,6 +808,7 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
     },
     sidePane: {
       tabs: {
+        commands: "Commands",
         browser: "Browser",
         subagents: "Subagents",
         artifacts: "Artifacts",
