@@ -1,0 +1,529 @@
+export type ThemeMode = "dark" | "light";
+
+export type AgentMode = "planning" | "fast" | "auto";
+
+export type RuntimeAdapterId = "electron-ipc-bridge";
+
+export type SidePaneTab = "browser" | "subagents" | "artifacts" | "files" | "changes" | "trace";
+
+export interface WorkspaceInfo {
+  path: string;
+  name: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  path: string;
+  isDefault?: boolean;
+  collapsed?: boolean;
+  createdAt: number;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  extension?: string | null;
+}
+
+export interface FileContent {
+  path: string;
+  content: string;
+  truncated: boolean;
+  isBinary: boolean;
+  size: number;
+  lineCount: number;
+}
+
+export interface AttachmentRef {
+  id: string;
+  name: string;
+  path: string;
+  kind: "file" | "folder" | "image";
+}
+
+export type StepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
+
+export interface StepItem {
+  id: string;
+  title: string;
+  status: StepStatus;
+}
+
+export type ToolCategory = "file" | "search" | "terminal" | "edit" | "mcp" | "web";
+
+export type ToolStatus = "running" | "success" | "error";
+
+export interface DiffPayload {
+  filePath: string;
+  additions: number;
+  deletions: number;
+  patch: string;
+}
+
+export interface ThinkingBlock {
+  kind: "thinking";
+  id: string;
+  content: string;
+  streaming: boolean;
+  durationMs?: number;
+}
+
+export interface StepsBlock {
+  kind: "steps";
+  id: string;
+  steps: StepItem[];
+}
+
+export interface ToolCallBlock {
+  kind: "tool_call";
+  id: string;
+  name: string;
+  category: ToolCategory;
+  summary: string;
+  input: Record<string, unknown>;
+  output?: string;
+  status: ToolStatus;
+  startedAt?: number;
+  durationMs?: number;
+  diff?: DiffPayload;
+}
+
+export interface ApprovalBlock {
+  kind: "approval";
+  id: string;
+  runId: string;
+  title: string;
+  description: string;
+  command?: string;
+  risk: "low" | "medium" | "high";
+  status: "pending" | "approved" | "rejected";
+}
+
+export interface ArtifactRefBlock {
+  kind: "artifact_ref";
+  id: string;
+  artifactId: string;
+  title: string;
+  artifactKind: "plan" | "report" | "walkthrough" | "code";
+  summary: string;
+}
+
+export interface TextBlock {
+  kind: "text";
+  id: string;
+  content: string;
+}
+
+export type AssistantBlock =
+  | ThinkingBlock
+  | StepsBlock
+  | ToolCallBlock
+  | ApprovalBlock
+  | ArtifactRefBlock
+  | TextBlock;
+
+export interface UserMessage {
+  id: string;
+  role: "user";
+  content: string;
+  attachments: AttachmentRef[];
+  createdAt: number;
+}
+
+export interface AssistantMessage {
+  id: string;
+  role: "assistant";
+  runId: string;
+  blocks: AssistantBlock[];
+  status: "streaming" | "waiting_approval" | "done" | "cancelled" | "error";
+  errorMessage?: string;
+  createdAt: number;
+}
+
+export type TimelineMessage = UserMessage | AssistantMessage;
+
+export interface ArtifactDocument {
+  id: string;
+  conversationId: string;
+  title: string;
+  kind: "plan" | "report" | "walkthrough" | "code";
+  summary: string;
+  content: string;
+  requestFeedback?: boolean;
+  feedbackStatus?: "pending" | "approved";
+  updatedAt: number;
+}
+
+export interface Conversation {
+  id: string;
+  projectId: string;
+  title: string;
+  workspacePath: string;
+  pinned: boolean;
+  createdAt: number;
+  updatedAt: number;
+  messages: TimelineMessage[];
+  status: "idle" | "running" | "waiting_approval";
+  liveFocus?: string;
+  activeRunId?: string;
+  /** Per-session selected provider ID (isolated from other sessions & global default) */
+  providerId?: string;
+  /** Per-session selected model ID (isolated from other sessions & global default) */
+  modelId?: string;
+}
+
+export interface SessionSummaryRecord {
+  id: string;
+  title: string;
+  role: "primary" | "subagent";
+  parentSessionId?: string;
+  status: string;
+  workspacePath: string;
+  originalUserRequest: string;
+  planProgress: string;
+  messageCount: number;
+  compactionCount: number;
+  providerId?: string;
+  model?: string;
+  updatedAt: number;
+}
+
+export interface AgentRunRequest {
+  runId: string;
+  conversationId: string;
+  workspacePath: string;
+  prompt: string;
+  mode: AgentMode;
+  providerId?: string;
+  model: string;
+  attachments: AttachmentRef[];
+  locale?: "zh-CN" | "en-US";
+}
+
+export interface SubagentSessionRecord {
+  id: string;
+  title: string;
+  role: "subagent";
+  parentSessionId?: string;
+  depth: number;
+  workspacePath: string;
+  originalUserRequest: string;
+  currentPlan: StepItem[];
+  pinnedOverrides?: {
+    hardConstraints?: string[];
+    allowedTools?: string[];
+    skillDomains?: string[];
+    mcpServers?: string[];
+  };
+  middleMessages: Array<
+    | { role: "user"; content: string; timestamp: number }
+    | {
+        role: "assistant";
+        content: string;
+        thinking?: string;
+        toolCalls?: Array<{ id: string; name: string; args: Record<string, unknown> }>;
+        timestamp: number;
+      }
+    | {
+        role: "tool";
+        toolCallId: string;
+        toolName: string;
+        content: string;
+        timestamp: number;
+      }
+  >;
+  lastOutput?: string;
+  status?: "idle" | "running" | "paused" | "interrupted" | "completed" | "failed" | "cancelled";
+  taskId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SubagentViewState {
+  id: string;
+  parentConversationId: string;
+  taskId?: string;
+  title: string;
+  task: string;
+  hardConstraints?: string[];
+  allowedTools?: string[];
+  skillDomains?: string[];
+  status: "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  liveFocus?: string;
+  plan: StepItem[];
+  messages: AssistantMessage[];
+  startedAt: number;
+  updatedAt: number;
+}
+
+export type AgentEvent = (
+  | {
+      type: "subagent_spawned";
+      runId: string;
+      conversationId: string;
+      timestamp: number;
+      taskId: string;
+      title: string;
+      task: string;
+      hardConstraints?: string[];
+      allowedTools?: string[];
+      skillDomains?: string[];
+      initialPlan?: StepItem[];
+    }
+  | {
+      type: "run_started";
+      runId: string;
+      conversationId: string;
+      timestamp: number;
+      isResume?: boolean;
+      resumeReason?: "user_resume" | "auto_restart";
+    }
+  | { type: "focus_updated"; runId: string; conversationId: string; timestamp: number; focus: string }
+  | { type: "thinking_delta"; runId: string; conversationId: string; timestamp: number; blockId: string; delta: string }
+  | { type: "thinking_done"; runId: string; conversationId: string; timestamp: number; blockId: string; durationMs: number }
+  | { type: "steps_updated"; runId: string; conversationId: string; timestamp: number; blockId: string; steps: StepItem[] }
+  | {
+      type: "tool_started";
+      runId: string;
+      conversationId: string;
+      timestamp: number;
+      toolCallId: string;
+      name: string;
+      category: ToolCategory;
+      summary: string;
+      input: Record<string, unknown>;
+    }
+  | {
+      type: "tool_output_delta";
+      runId: string;
+      conversationId: string;
+      timestamp: number;
+      toolCallId: string;
+      output: string;
+    }
+  | {
+      type: "tool_completed";
+      runId: string;
+      conversationId: string;
+      timestamp: number;
+      toolCallId: string;
+      status: "success" | "error";
+      output: string;
+      durationMs: number;
+      diff?: DiffPayload;
+    }
+  | {
+      type: "approval_requested";
+      runId: string;
+      conversationId: string;
+      timestamp: number;
+      approvalId: string;
+      title: string;
+      description: string;
+      command?: string;
+      risk: "low" | "medium" | "high";
+    }
+  | {
+      type: "approval_resolved";
+      runId: string;
+      conversationId: string;
+      timestamp: number;
+      approvalId: string;
+      decision: "approved" | "rejected";
+    }
+  | {
+      type: "artifact_upserted";
+      runId: string;
+      conversationId: string;
+      timestamp: number;
+      id: string;
+      title: string;
+      kind: "plan" | "report" | "walkthrough" | "code";
+      summary: string;
+      content: string;
+      requestFeedback: boolean;
+    }
+  | { type: "text_delta"; runId: string; conversationId: string; timestamp: number; blockId: string; delta: string }
+  | { type: "context_updated"; runId: string; conversationId: string; timestamp: number; breakdown: ContextBreakdown }
+  | { type: "callback_received"; runId: string; conversationId: string; timestamp: number; callback: CallbackEnvelope }
+  | { type: "run_completed"; runId: string; conversationId: string; timestamp: number }
+  | { type: "run_cancelled"; runId: string; conversationId: string; timestamp: number }
+  | { type: "run_error"; runId: string; conversationId: string; timestamp: number; message: string }
+) & {
+  isSubagentEvent?: boolean;
+  parentConversationId?: string;
+  subagentSessionId?: string;
+  subagentTitle?: string;
+};
+
+export type LlmProvider = "openai" | "anthropic" | "gemini" | "ollama";
+export type ThinkingEffort = "low" | "medium" | "high";
+
+export interface ConfiguredModel {
+  id: string;
+  name: string;
+  contextWindowTokens?: number;
+  enabled: boolean;
+}
+
+export interface ProviderConfig {
+  id: string;
+  name: string;
+  protocol: LlmProvider;
+  baseUrl: string;
+  apiKey: string;
+  enabled: boolean;
+  models: ConfiguredModel[];
+  lastFetchedAt?: number;
+}
+
+export interface FetchModelsResult {
+  ok: boolean;
+  models: ConfiguredModel[];
+  latencyMs: number;
+  error?: string;
+  config?: AgentConfig;
+}
+
+export interface AgentConfig {
+  providers: ProviderConfig[];
+  activeProviderId: string | null;
+  activeModelId: string | null;
+  contextWindowTokens: number;
+  compactionThreshold: number;
+  maxOutputTokens: number;
+  temperature: number;
+  maxIterations: number;
+  thinkingEnabled: boolean;
+  thinkingEffort: ThinkingEffort;
+  autoApprove: boolean;
+  fullAccess: boolean;
+  hardConstraints: string[];
+}
+
+export interface SkillRecord {
+  id: string;
+  domain: string;
+  summary: string;
+  content: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SkillsSnapshot {
+  skills: SkillRecord[];
+  domains: Array<{ domain: string; count: number }>;
+  total: number;
+  threshold: number;
+  activeDisclosureLayer: 1 | 2;
+}
+
+export interface ContextBreakdown {
+  originalRequestTokens: number;
+  hardConstraintsTokens: number;
+  currentPlanTokens: number;
+  coreToolsTokens: number;
+  skillsTokens: number;
+  mcpTokens?: number;
+  skillAuthoringTokens: number;
+  compactedSummaryTokens: number;
+  middleHistoryTokens: number;
+  totalTokens: number;
+  contextWindowTokens: number;
+  usageRatio: number;
+  skillCount: number;
+  skillDisclosureLayer: 1 | 2;
+  skillAuthoringActive: boolean;
+  mcpCount?: number;
+  compactionCount: number;
+}
+
+export interface CoreToolInfo {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface ResumableSessionInfo {
+  id: string;
+  title: string;
+  workspacePath: string;
+  status: "paused" | "interrupted";
+  stopReason: "user_paused" | "process_shutdown";
+  canAutoResume: boolean;
+  planProgress: string;
+  updatedAt: number;
+}
+
+export interface TrackedTaskSnapshot {
+  id: string;
+  kind: "subagent" | "command" | "mcp";
+  label: string;
+  callbackSessionId: string;
+  subagentSessionId?: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  startedAt: number;
+  finishedAt?: number;
+  durationMs: number;
+  checkpointCount: number;
+  liveState?: Record<string, unknown>;
+}
+
+export interface CallbackEnvelope {
+  id: string;
+  taskId: string;
+  kind: "subagent" | "command" | "mcp";
+  targetSessionId: string;
+  sourceSessionId?: string;
+  label: string;
+  status: "completed" | "failed" | "cancelled" | "checkpoint";
+  summary: string;
+  payload: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  provider: string;
+  tag?: string;
+}
+
+export type McpTransport = "http" | "sse" | "stdio";
+
+export interface McpToolSpec {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpServerStatus {
+  id: string;
+  name: string;
+  description?: string;
+  transport: McpTransport;
+  url?: string;
+  command?: string;
+  args?: string[];
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+  enabled: boolean;
+  status: "connected" | "connecting" | "disconnected" | "error";
+  error?: string;
+  tools: McpToolSpec[];
+  toolsCount: number;
+  lastConnectedAt?: number;
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  transport: "stdio" | "sse" | "http";
+  endpoint: string;
+  enabled: boolean;
+  toolsCount: number;
+  status: "ready" | "standby" | "disconnected";
+}

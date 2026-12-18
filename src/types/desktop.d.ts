@@ -1,0 +1,164 @@
+import type {
+  AgentConfig,
+  AgentEvent,
+  AgentRunRequest,
+  ConfiguredModel,
+  ContextBreakdown,
+  CoreToolInfo,
+  FetchModelsResult,
+  FileContent,
+  FileEntry,
+  LlmProvider,
+  McpServerStatus,
+  McpTransport,
+  ProviderConfig,
+  ResumableSessionInfo,
+  SessionSummaryRecord,
+  SkillsSnapshot,
+  SubagentSessionRecord,
+  TrackedTaskSnapshot,
+  WorkspaceInfo,
+} from "./agent";
+import type {
+  BrowserBounds,
+  BrowserEngineSnapshot,
+  BrowserSessionInfo,
+  BrowserTabMode,
+  BrowserToolDefinition,
+  BrowserToolResult,
+} from "./browser";
+
+export interface ZeroDesktopAPI {
+  platform: string;
+  workspace: {
+    getDefault: () => Promise<WorkspaceInfo>;
+    pickFolder: (defaultPath?: string, title?: string) => Promise<WorkspaceInfo | null>;
+    pickFiles: (defaultPath?: string, title?: string) => Promise<string[]>;
+    listDir: (root: string, relPath?: string | null) => Promise<FileEntry[]>;
+    readFile: (root: string, relPath: string) => Promise<FileContent>;
+    searchFiles: (root: string, query: string, limit?: number) => Promise<FileEntry[]>;
+  };
+  agent: {
+    getRuntimeInfo: () => Promise<Record<string, unknown> | null>;
+    getConfig: () => Promise<AgentConfig | null>;
+    updateConfig: (patch: Partial<AgentConfig>) => Promise<AgentConfig | null>;
+    upsertProvider: (provider: ProviderConfig) => Promise<AgentConfig | null>;
+    deleteProvider: (providerId: string) => Promise<AgentConfig | null>;
+    setActiveModel: (providerId: string, modelId: string) => Promise<AgentConfig | null>;
+    setSessionModel: (
+      conversationId: string,
+      providerId: string,
+      modelId: string
+    ) => Promise<boolean>;
+    fetchProviderModels: (params: {
+      providerId?: string;
+      protocol: LlmProvider;
+      baseUrl: string;
+      apiKey: string;
+      existingModels?: ConfiguredModel[];
+    }) => Promise<FetchModelsResult | null>;
+    listCoreTools: () => Promise<CoreToolInfo[]>;
+    getSkills: () => Promise<SkillsSnapshot | null>;
+    deleteSkill: (id: string) => Promise<boolean>;
+    getContextSnapshot: (conversationId: string) => Promise<ContextBreakdown | null>;
+    compactSession: (
+      conversationId: string
+    ) => Promise<{
+      compacted: boolean;
+      beforeTokens: number;
+      afterTokens: number;
+      summarizedCount: number;
+    } | null>;
+    listSessions: (limit?: number) => Promise<SessionSummaryRecord[]>;
+    listSubagentSessions: (parentConversationId?: string) => Promise<SubagentSessionRecord[]>;
+    listMcpServers: () => Promise<McpServerStatus[]>;
+    upsertMcpServer: (server: {
+      id?: string;
+      name: string;
+      description?: string;
+      transport?: McpTransport;
+      url?: string;
+      headers?: Record<string, string>;
+      command?: string;
+      args?: string[];
+      env?: Record<string, string>;
+      enabled?: boolean;
+    }) => Promise<McpServerStatus[]>;
+    importMcpJson: (rawJson: string) => Promise<{
+      servers: McpServerStatus[];
+      imported: string[];
+      errors: Array<{ id: string; error: string }>;
+    }>;
+    connectMcpServer: (idOrName: string) => Promise<McpServerStatus>;
+    disconnectMcpServer: (idOrName: string) => Promise<McpServerStatus[]>;
+    removeMcpServer: (idOrName: string) => Promise<McpServerStatus[]>;
+    startRun: (request: AgentRunRequest) => Promise<void>;
+    cancelRun: (runId: string, conversationId?: string) => Promise<void>;
+    cancelSession: (
+      conversationId: string,
+      runId?: string
+    ) => Promise<{ abortedRuns: number; cancelledTaskIds: string[] } | void>;
+    listTasks: (conversationId?: string) => Promise<TrackedTaskSnapshot[]>;
+    cancelTask: (taskId: string) => Promise<boolean>;
+    listResumableSessions: () => Promise<ResumableSessionInfo[]>;
+    triggerAutoResume: () => Promise<{
+      autoResumedIds: string[];
+      resumable: ResumableSessionInfo[];
+    }>;
+    resumeSession: (
+      conversationId: string,
+      overrides?: {
+        mode?: string;
+        providerId?: string;
+        model?: string;
+        locale?: "zh-CN" | "en-US";
+      }
+    ) => Promise<{ started: boolean; runId?: string }>;
+    resolveApproval: (payload: {
+      runId: string;
+      conversationId: string;
+      approvalId: string;
+      decision: "approved" | "rejected";
+    }) => Promise<void>;
+    onEvent: (listener: (event: AgentEvent) => void) => () => void;
+    onSkillsChanged: (listener: (snapshot: SkillsSnapshot) => void) => () => void;
+    onMcpChanged: (listener: (servers: McpServerStatus[]) => void) => () => void;
+    onTasksChanged: (listener: (tasks: TrackedTaskSnapshot[]) => void) => () => void;
+    onResumableChanged: (listener: (sessions: ResumableSessionInfo[]) => void) => () => void;
+  };
+  browser: {
+    getState: () => Promise<BrowserEngineSnapshot | null>;
+    getSessionInfo: () => Promise<BrowserSessionInfo | null>;
+    listTools: () => Promise<BrowserToolDefinition[]>;
+    attachView: (bounds: BrowserBounds) => Promise<void>;
+    setBounds: (bounds: BrowserBounds) => Promise<void>;
+    detachView: () => Promise<void>;
+    createTab: (
+      mode: BrowserTabMode,
+      url?: string
+    ) => Promise<{ id: string; mode: BrowserTabMode; url: string; title: string } | null>;
+    closeTab: (tabId: string) => Promise<boolean>;
+    switchTab: (tabId: string) => Promise<boolean>;
+    navigate: (
+      url: string,
+      tabId?: string,
+      mode?: BrowserTabMode
+    ) => Promise<{ tabId: string; mode: BrowserTabMode; url: string; title: string }>;
+    goBack: (tabId?: string) => Promise<BrowserToolResult>;
+    goForward: (tabId?: string) => Promise<BrowserToolResult>;
+    reload: (tabId?: string) => Promise<BrowserToolResult>;
+    toggleDevTools: (tabId?: string) => Promise<void>;
+    executeTool: (name: string, args?: Record<string, unknown>) => Promise<BrowserToolResult>;
+    clearSession: (options: { cookies?: boolean; cache?: boolean }) => Promise<BrowserSessionInfo>;
+    onStateChange: (listener: (state: BrowserEngineSnapshot) => void) => () => void;
+  };
+  shell: {
+    openExternal: (url: string) => Promise<void>;
+  };
+}
+
+declare global {
+  interface Window {
+    zeroDesktop?: ZeroDesktopAPI;
+  }
+}

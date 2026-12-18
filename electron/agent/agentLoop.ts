@@ -1,0 +1,1325 @@
+import type { BrowserEngine } from "../browserEngine";
+import type { ConfigStore } from "./configStore";
+import { ContextManager } from "./contextManager";
+import {
+  CORE_TOOL_SCHEMAS,
+  executeCoreTool,
+  type SpawnSubagentParams,
+  type SpawnSubagentResult,
+} from "./coreTools";
+import { callLlm, callLlmTextOnly } from "./llmClient";
+import type { McpManager } from "./mcpManager";
+import type { SessionStore } from "./sessionStore";
+import type { SkillStore } from "./skillStore";
+import type { TaskManager } from "./taskManager";
+import type {
+  AgentSessionRecord,
+  CallbackEnvelope,
+  ContextBreakdown,
+  PlanStep,
+  ResolvedLlmConfig,
+} from "./types";
+
+const MAX_SUBAGENT_DEPTH = 3;
+
+export interface AgentLoopRunInput {
+  runId: string;
+  conversationId: string;
+  workspacePath: string;
+  prompt: string;
+  mode: string;
+  providerId?: string;
+  model?: string;
+  attachments?: Array<{ id: string; name: string; path: string; kind: string }>;
+  locale?: "zh-CN" | "en-US";
+  isCallbackWakeup?: boolean;
+}
+
+export interface AgentLoopHooks {
+  emit: (event: Record<string, unknown>) => void;
+  requestApproval: (info: {
+    runId: string;
+    conversationId: string;
+    title: string;
+    description: string;
+    command?: string;
+    risk: "low" | "medium" | "high";
+  }) => Promise<"approved" | "rejected">;
+  onSkillsChanged: () => void;
+  onSessionStateChanged?: () => void;
+}
+
+export interface ResumeSessionInput {
+  runId: string;
+  conversationId: string;
+  reason: "user_resume" | "auto_restart";
+  mode?: string;
+  providerId?: string;
+  model?: string;
+  locale?: "zh-CN" | "en-US";
+}
+
+export function detectSkillCreationIntent(prompt: string): boolean {
+  const p = prompt.trim();
+  if (/^\/skill\b/i.test(p)) return true;
+  return (
+    /(添加|新增|创建|生成|新建|编写|总结成|保存为|做成)\s*(一个|新的|新)?\s*skill/i.test(p) ||
+    /\b(create|add|new|generate|save)\s+(a\s+)?(new\s+)?skill\b/i.test(p)
+  );
+}
+
+/**
+ * Extracts balanced JSON objects containing `"mcpServers"` pasted directly in a user prompt
+ * so Zero can automatically import & connect native MCP servers on Turn 1.
+ */
+function extractMcpJsonCandidate(prompt: string): string | null {
+  const keyIdx = prompt.indexOf('"mcpServers"');
+  if (keyIdx === -1) return null;
+  const start = prompt.lastIndexOf("{", keyIdx);
+  if (start === -1) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < prompt.length; i++) {
+    const ch = prompt[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        return prompt.slice(start, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string {
+  return callbacks
+    .map(
+      (cb) =>
+        `[Callback Received | taskId=${cb.taskId} | kind=${cb.kind} | status=${cb.status}]\nSummary: ${cb.summary}\nPayload: ${JSON.stringify(
+          cb.payload
+        ).slice(0, 4000)}`
+    )
+    .join("\n\n");
+}
+
+export class AgentLoopEngine {
+  private configStore: ConfigStore;
+  private skillStore: SkillStore;
+  private sessionStore: SessionStore;
+  private contextManager: ContextManager;
+  private browserEngine: BrowserEngine;
+  private taskManager: TaskManager;
+  private mcpManager?: McpManager;
+  private activeControllers = new Map<string, AbortController>();
+  private sessionControllers = new Map<string, Set<AbortController>>();
+  private runningSessions = new Set<string>();
+  private shuttingDown = false;
+
+  constructor(deps: {
+    configStore: ConfigStore;
+    skillStore: SkillStore;
+    sessionStore: SessionStore;
+    browserEngine: BrowserEngine;
+    taskManager: TaskManager;
+    mcpManager?: McpManager;
+  }) {
+    this.configStore = deps.configStore;
+    this.skillStore = deps.skillStore;
+    this.sessionStore = deps.sessionStore;
+    this.browserEngine = deps.browserEngine;
+    this.taskManager = deps.taskManager;
+    this.mcpManager = deps.mcpManager;
+    this.contextManager = new ContextManager(deps.skillStore, deps.mcpManager);
+  }
+
+  isSessionRunning(sessionId: string): boolean {
+    return this.runningSessions.has(sessionId);
+  }
+
+  getContextSnapshot(conversationId: string): ContextBreakdown | null {
+    const session = this.sessionStore.get(conversationId);
+    if (!session) return null;
+    const resolved =
+      this.configStore.resolveLlmConfig({
+        providerId: session.lastRunConfig?.providerId,
+        modelId: session.lastRunConfig?.model,
+      }) ?? this.configStore.getConfig();
+    return this.contextManager.compile(session, resolved, CORE_TOOL_SCHEMAS).breakdown;
+  }
+
+  cancel(runId: string) {
+    const ctrl = this.activeControllers.get(runId);
+    if (ctrl) {
+      ctrl.abort();
+      this.activeControllers.delete(runId);
+    }
+  }
+
+  /**
+   * Stops everything currently executing for a conversation session:
+   * - Active run AbortController(s) (both explicit runId and all controllers bound to conversationId)
+   * - All running commands, MCP calls, and child subagents in TaskManager
+   * - Any queued pending callbacks so stopped work does not re-trigger the loop
+   */
+  cancelSession(conversationId: string, runId?: string): {
+    abortedRuns: number;
+    cancelledTaskIds: string[];
+  } {
+    let abortedRuns = 0;
+    if (runId) {
+      const ctrl = this.activeControllers.get(runId);
+      if (ctrl) {
+        ctrl.abort();
+        this.activeControllers.delete(runId);
+        abortedRuns += 1;
+      }
+    }
+    const ctrls = this.sessionControllers.get(conversationId);
+    if (ctrls) {
+      for (const c of ctrls) {
+        if (!c.signal.aborted) {
+          c.abort();
+          abortedRuns += 1;
+        }
+      }
+    }
+    // Drain queued callbacks so a cancelled session won't wake back up immediately
+    this.sessionStore.drainCallbacks(conversationId);
+    const cancelledTaskIds = this.taskManager.cancelSessionTasks(conversationId);
+    const sess = this.sessionStore.get(conversationId);
+    if (sess && !this.shuttingDown) {
+      sess.status = "paused";
+      sess.stopReason = "user_paused";
+      this.sessionStore.update(sess);
+    }
+    return { abortedRuns, cancelledTaskIds };
+  }
+
+  /**
+   * Called right before Electron process exits so any active running sessions
+   * are durably marked `interrupted` (`process_shutdown`) rather than `user_paused`.
+   */
+  prepareShutdown(): string[] {
+    this.shuttingDown = true;
+    const interruptedIds = this.sessionStore.markRunningAsInterrupted();
+    for (const ctrl of this.activeControllers.values()) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+    }
+    this.activeControllers.clear();
+    this.sessionControllers.clear();
+    return interruptedIds;
+  }
+
+  /**
+   * Repairs a persisted session snapshot before resuming (without injecting any user message):
+   * - If the last turn ended mid-tool-execution (assistant message with toolCalls missing
+   *   corresponding tool responses), fills in synthetic tool results for the missing IDs
+   *   so LLM APIs accept the snapshot cleanly.
+   * - Drops an empty trailing assistant placeholder if interrupted mid-thinking before output.
+   */
+  private repairSnapshotForResume(
+    session: AgentSessionRecord,
+    reason: "user_resume" | "auto_restart"
+  ): void {
+    const msgs = session.middleMessages;
+    if (msgs.length === 0) return;
+
+    // Remove empty trailing assistant stub with no content and no toolCalls
+    while (msgs.length > 0) {
+      const tail = msgs[msgs.length - 1];
+      if (
+        tail.role === "assistant" &&
+        !tail.content.trim() &&
+        (!tail.toolCalls || tail.toolCalls.length === 0)
+      ) {
+        msgs.pop();
+      } else {
+        break;
+      }
+    }
+    if (msgs.length === 0) return;
+
+    // Find the last assistant message after the last user message
+    let lastAssistantIdx = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === "user") break;
+      if (msgs[i].role === "assistant") {
+        lastAssistantIdx = i;
+        break;
+      }
+    }
+
+    if (lastAssistantIdx !== -1) {
+      const asst = msgs[lastAssistantIdx];
+      if (asst.role === "assistant" && asst.toolCalls && asst.toolCalls.length > 0) {
+        const answered = new Set<string>();
+        for (let j = lastAssistantIdx + 1; j < msgs.length; j++) {
+          const m = msgs[j];
+          if (m.role === "tool") answered.add(m.toolCallId);
+        }
+        const reasonNote =
+          reason === "auto_restart"
+            ? "[Interrupted by process restart before tool completed; inspect current state and re-run if still needed.]"
+            : "[Paused by user before tool completed; inspect current state and continue or re-run as needed.]";
+        for (const tc of asst.toolCalls) {
+          if (!answered.has(tc.id)) {
+            msgs.push({
+              role: "tool",
+              toolCallId: tc.id,
+              toolName: tc.name,
+              content: reasonNote,
+              timestamp: Date.now(),
+            });
+          }
+        }
+      }
+    }
+  }
+
+  async manualCompact(conversationId: string): Promise<{
+    compacted: boolean;
+    beforeTokens: number;
+    afterTokens: number;
+    summarizedCount: number;
+  }> {
+    const session = this.sessionStore.get(conversationId);
+    const resolved = this.configStore.resolveLlmConfig({
+      providerId: session?.lastRunConfig?.providerId,
+      modelId: session?.lastRunConfig?.model,
+    });
+    if (!session || !resolved) {
+      return { compacted: false, beforeTokens: 0, afterTokens: 0, summarizedCount: 0 };
+    }
+    const ctrl = new AbortController();
+    const res = await this.contextManager.compactMiddleHistory(
+      session,
+      resolved,
+      CORE_TOOL_SCHEMAS,
+      (sys, usr) => callLlmTextOnly(resolved, sys, usr, ctrl.signal),
+      { keepTailMessages: 0 }
+    );
+    this.sessionStore.update(session);
+    return {
+      compacted: res.compacted,
+      beforeTokens: res.beforeTokens,
+      afterTokens: res.afterTokens,
+      summarizedCount: res.summarizedCount,
+    };
+  }
+
+  async run(input: AgentLoopRunInput, hooks: AgentLoopHooks): Promise<void> {
+    const isZh = (input.locale ?? "zh-CN") === "zh-CN";
+    const base = { runId: input.runId, conversationId: input.conversationId };
+    const ctrl = new AbortController();
+    this.activeControllers.set(input.runId, ctrl);
+    let sessCtrls = this.sessionControllers.get(input.conversationId);
+    if (!sessCtrls) {
+      sessCtrls = new Set();
+      this.sessionControllers.set(input.conversationId, sessCtrls);
+    }
+    sessCtrls.add(ctrl);
+    this.runningSessions.add(input.conversationId);
+
+    try {
+      hooks.emit({ ...base, type: "run_started" });
+
+      const attachHeader =
+        input.attachments && input.attachments.length > 0
+          ? `[Attached files: ${input.attachments.map((a) => a.path).join(", ")}]\n`
+          : "";
+      const userContent = `${attachHeader}${input.prompt.trim()}`;
+      const isManualCompact = /^\/compact\b/i.test(input.prompt.trim());
+
+      const session: AgentSessionRecord = this.sessionStore.getOrCreate({
+        id: input.conversationId,
+        workspacePath: input.workspacePath,
+        firstUserPrompt: isManualCompact ? "(compact)" : userContent,
+      });
+
+      const resolvedProviderId = input.providerId || session.lastRunConfig?.providerId;
+      const resolvedModelId = input.model || session.lastRunConfig?.model;
+      const effectiveConfig = this.configStore.resolveLlmConfig({
+        providerId: resolvedProviderId,
+        modelId: resolvedModelId,
+      });
+
+      session.status = "running";
+      session.stopReason = undefined;
+      session.lastRunConfig = {
+        mode: input.mode,
+        providerId: effectiveConfig?.providerId ?? resolvedProviderId,
+        model: effectiveConfig?.model ?? resolvedModelId,
+        locale: input.locale,
+      };
+      this.sessionStore.update(session);
+      hooks.onSessionStateChanged?.();
+
+      if (!effectiveConfig) {
+        hooks.emit({
+          ...base,
+          type: "text_delta",
+          blockId: `${input.runId}-cfg-notice`,
+          delta: isZh
+            ? "尚未添加可用的模型供应商或模型。\n\n请按 **`⌘,`** 打开 **设置 → 模型供应商**，添加你的供应商（如 OpenAI、DeepSeek、Anthropic、Gemini、Ollama 本地或自定义兼容网关），点击「拉取模型」或手动添加模型并启用即可开始对话。"
+            : "No active model provider or enabled model is configured.\n\nPress **`⌘,`** to open **Settings → Model Providers**, add a provider, fetch or add models, and enable one to start.",
+        });
+        session.status = "idle";
+        this.sessionStore.update(session);
+        hooks.emit({ ...base, type: "run_completed" });
+        return;
+      }
+
+      if (effectiveConfig.provider !== "ollama" && !effectiveConfig.apiKey.trim()) {
+        hooks.emit({
+          ...base,
+          type: "text_delta",
+          blockId: `${input.runId}-cfg-notice`,
+          delta: isZh
+            ? `供应商 **${effectiveConfig.providerName}** 尚未填写 API Key。\n\n请按 **\`⌘,\`** 打开 **设置 → 模型供应商** 补全 API Key（本地 Ollama 无需 Key）。`
+            : `Provider **${effectiveConfig.providerName}** is missing an API Key. Open **Settings → Model Providers** (\`⌘,\`) to add it.`,
+        });
+        session.status = "idle";
+        this.sessionStore.update(session);
+        hooks.emit({ ...base, type: "run_completed" });
+        return;
+      }
+
+      if (isManualCompact) {
+        hooks.emit({
+          ...base,
+          type: "focus_updated",
+          focus: isZh ? "正在压缩中间上下文（保留 5 大核心模块）" : "Compacting middle context...",
+        });
+        const compactRes = await this.contextManager.compactMiddleHistory(
+          session,
+          effectiveConfig,
+          CORE_TOOL_SCHEMAS,
+          (sys, usr) => callLlmTextOnly(effectiveConfig, sys, usr, ctrl.signal),
+          { keepTailMessages: 0 }
+        );
+        session.status = "idle";
+        this.sessionStore.update(session);
+        const compiled = this.contextManager.compile(session, effectiveConfig, CORE_TOOL_SCHEMAS);
+        hooks.emit({ ...base, type: "context_updated", breakdown: compiled.breakdown });
+        hooks.emit({
+          ...base,
+          type: "text_delta",
+          blockId: `${input.runId}-compact-msg`,
+          delta: compactRes.compacted
+            ? isZh
+              ? `已完成中间上下文压缩（摘要 **${compactRes.summarizedCount}** 条历史消息）：\`${compactRes.beforeTokens}\` → \`${compactRes.afterTokens}\` tokens。\n\n以下 5 大核心模块已完整保留，未参与压缩：\n- 用户原始问题\n- 明确硬性约束\n- 当前执行 Plan\n- 核心 Tools\n- Skill 渐进式披露模块`
+              : `Compacted **${compactRes.summarizedCount}** middle messages: \`${compactRes.beforeTokens}\` → \`${compactRes.afterTokens}\` tokens. All 5 core modules remain untouched.`
+            : isZh
+              ? "当前中间历史为空或无需压缩。"
+              : "No middle history to compact.",
+        });
+        hooks.emit({ ...base, type: "run_completed" });
+        return;
+      }
+
+      if (detectSkillCreationIntent(input.prompt)) {
+        session.skillAuthoringActive = true;
+      }
+
+      // Auto-import & connect `{ "mcpServers": { ... } }` if pasted directly in the user prompt
+      if (this.mcpManager) {
+        const mcpCandidate = extractMcpJsonCandidate(input.prompt);
+        if (mcpCandidate) {
+          try {
+            const added = this.mcpManager.importConfigJson(mcpCandidate);
+            await Promise.allSettled(
+              added.map((srv) =>
+                Promise.race([
+                  this.mcpManager!.connectServer(srv.id),
+                  new Promise((_, reject) =>
+                    setTimeout(() => reject(new Error("MCP connect timeout")), 10_000)
+                  ),
+                ])
+              )
+            );
+          } catch {
+            // Invalid JSON or unreachable server: let model inspect/handle normally
+          }
+        }
+      }
+
+      // Append user input (or callback wakeup prompt) to middle history
+      session.middleMessages.push({
+        role: "user",
+        content: userContent,
+        timestamp: Date.now(),
+      });
+      this.sessionStore.update(session);
+
+      if (session.currentPlan.length > 0) {
+        hooks.emit({
+          ...base,
+          type: "steps_updated",
+          blockId: `${input.runId}-plan`,
+          steps: session.currentPlan,
+        });
+      }
+
+      const finalText = await this.executeLoopForSession({
+        session,
+        config: effectiveConfig,
+        runId: input.runId,
+        mode: input.mode,
+        isZh,
+        ctrl,
+        emitToUi: true,
+        hooks,
+      });
+
+      session.lastOutput = finalText;
+      if (this.shuttingDown) {
+        session.status = "interrupted";
+        session.stopReason = "process_shutdown";
+      } else if (ctrl.signal.aborted) {
+        session.status = "paused";
+        session.stopReason = "user_paused";
+      } else {
+        session.status = "idle";
+        session.stopReason = "completed";
+      }
+      this.sessionStore.update(session);
+      hooks.onSessionStateChanged?.();
+
+      if (ctrl.signal.aborted) {
+        if (!this.shuttingDown) {
+          hooks.emit({ ...base, type: "run_cancelled" });
+        }
+      } else {
+        const finalConfig =
+          this.configStore.resolveLlmConfig({
+            providerId: session.lastRunConfig?.providerId,
+            modelId: session.lastRunConfig?.model,
+          }) ?? effectiveConfig;
+        const finalCompiled = this.contextManager.compile(
+          session,
+          finalConfig,
+          CORE_TOOL_SCHEMAS
+        );
+        hooks.emit({ ...base, type: "context_updated", breakdown: finalCompiled.breakdown });
+        hooks.emit({ ...base, type: "run_completed" });
+      }
+    } catch (err) {
+      const s = this.sessionStore.get(input.conversationId);
+      if (s) {
+        if (this.shuttingDown) {
+          s.status = "interrupted";
+          s.stopReason = "process_shutdown";
+        } else if (ctrl.signal.aborted) {
+          s.status = "paused";
+          s.stopReason = "user_paused";
+        } else {
+          s.status = "failed";
+          s.stopReason = "error";
+        }
+        this.sessionStore.update(s);
+        hooks.onSessionStateChanged?.();
+      }
+      if (this.shuttingDown) {
+        // Process exiting: leave persisted interrupted snapshot intact
+      } else if (ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+        hooks.emit({ ...base, type: "run_cancelled" });
+      } else {
+        hooks.emit({
+          ...base,
+          type: "run_error",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      this.activeControllers.delete(input.runId);
+      const setForSession = this.sessionControllers.get(input.conversationId);
+      if (setForSession) {
+        setForSession.delete(ctrl);
+        if (setForSession.size === 0) {
+          this.sessionControllers.delete(input.conversationId);
+        }
+      }
+      this.runningSessions.delete(input.conversationId);
+    }
+  }
+
+  /**
+   * Silently resumes a paused or shutdown-interrupted session directly from its
+   * persisted snapshot WITHOUT injecting or displaying any user message.
+   */
+  async resumeFromSnapshot(
+    input: ResumeSessionInput,
+    hooks: AgentLoopHooks
+  ): Promise<void> {
+    if (this.runningSessions.has(input.conversationId)) return;
+    const session = this.sessionStore.get(input.conversationId);
+    if (!session) return;
+
+    const locale = input.locale ?? session.lastRunConfig?.locale ?? "zh-CN";
+    const isZh = locale === "zh-CN";
+    const mode = input.mode ?? session.lastRunConfig?.mode ?? "auto";
+    const providerId = input.providerId ?? session.lastRunConfig?.providerId;
+    const model = input.model ?? session.lastRunConfig?.model;
+    const base = { runId: input.runId, conversationId: session.id };
+
+    const ctrl = new AbortController();
+    this.activeControllers.set(input.runId, ctrl);
+    let sessCtrls = this.sessionControllers.get(session.id);
+    if (!sessCtrls) {
+      sessCtrls = new Set();
+      this.sessionControllers.set(session.id, sessCtrls);
+    }
+    sessCtrls.add(ctrl);
+    this.runningSessions.add(session.id);
+
+    try {
+      const effectiveConfig = this.configStore.resolveLlmConfig({
+        providerId,
+        modelId: model,
+      });
+      if (!effectiveConfig) {
+        hooks.emit({
+          ...base,
+          type: "run_error",
+          message: isZh
+            ? "无法从快照恢复：尚未配置可用模型供应商。"
+            : "Cannot resume from snapshot: no active model provider configured.",
+        });
+        return;
+      }
+
+      // If resuming an older session whose original prompt contained `mcpServers` JSON, ensure it's mounted natively
+      if (this.mcpManager && this.mcpManager.listServers().length === 0) {
+        const mcpCandidate = extractMcpJsonCandidate(session.originalUserRequest || "");
+        if (mcpCandidate) {
+          try {
+            const added = this.mcpManager.importConfigJson(mcpCandidate);
+            await Promise.allSettled(
+              added.map((srv) =>
+                Promise.race([
+                  this.mcpManager!.connectServer(srv.id),
+                  new Promise((_, reject) =>
+                    setTimeout(() => reject(new Error("MCP connect timeout")), 10_000)
+                  ),
+                ])
+              )
+            );
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      // Repair any interrupted mid-tool snapshot cleanly without adding any user message
+      this.repairSnapshotForResume(session, input.reason);
+      session.status = "running";
+      session.stopReason = undefined;
+      session.lastRunConfig = {
+        mode,
+        providerId: effectiveConfig.providerId,
+        model: effectiveConfig.model,
+        locale,
+      };
+      this.sessionStore.update(session);
+      hooks.onSessionStateChanged?.();
+
+      hooks.emit({
+        ...base,
+        type: "run_started",
+        isResume: true,
+        resumeReason: input.reason,
+      });
+
+      hooks.emit({
+        ...base,
+        type: "focus_updated",
+        focus:
+          input.reason === "auto_restart"
+            ? isZh
+              ? "应用重启，正在从执行快照自动续跑..."
+              : "App restarted — resuming from saved snapshot..."
+            : isZh
+              ? "正在从执行快照继续..."
+              : "Resuming from saved snapshot...",
+      });
+
+      if (session.currentPlan.length > 0) {
+        hooks.emit({
+          ...base,
+          type: "steps_updated",
+          blockId: `${input.runId}-plan`,
+          steps: session.currentPlan,
+        });
+      }
+
+      const resumeNote =
+        input.reason === "auto_restart"
+          ? "## Snapshot Resume\nThe desktop process restarted while this task was running. Resume directly from the Current Plan and existing tool/working history without repeating completed steps."
+          : "## Snapshot Resume\nThe user resumed this paused task from its saved snapshot. Continue directly from the Current Plan and existing tool/working history without repeating completed steps.";
+
+      const finalText = await this.executeLoopForSession({
+        session,
+        config: effectiveConfig,
+        runId: input.runId,
+        mode,
+        isZh,
+        ctrl,
+        emitToUi: true,
+        hooks,
+        resumeNote,
+      });
+
+      session.lastOutput = finalText;
+      if (this.shuttingDown) {
+        session.status = "interrupted";
+        session.stopReason = "process_shutdown";
+      } else if (ctrl.signal.aborted) {
+        session.status = "paused";
+        session.stopReason = "user_paused";
+      } else {
+        session.status = "idle";
+        session.stopReason = "completed";
+      }
+      this.sessionStore.update(session);
+      hooks.onSessionStateChanged?.();
+
+      if (ctrl.signal.aborted) {
+        if (!this.shuttingDown) {
+          hooks.emit({ ...base, type: "run_cancelled" });
+        }
+      } else {
+        const finalConfig =
+          this.configStore.resolveLlmConfig({
+            providerId: session.lastRunConfig?.providerId,
+            modelId: session.lastRunConfig?.model,
+          }) ?? effectiveConfig;
+        const finalCompiled = this.contextManager.compile(
+          session,
+          finalConfig,
+          CORE_TOOL_SCHEMAS
+        );
+        hooks.emit({ ...base, type: "context_updated", breakdown: finalCompiled.breakdown });
+        hooks.emit({ ...base, type: "run_completed" });
+      }
+    } catch (err) {
+      const s = this.sessionStore.get(session.id);
+      if (s) {
+        if (this.shuttingDown) {
+          s.status = "interrupted";
+          s.stopReason = "process_shutdown";
+        } else if (ctrl.signal.aborted) {
+          s.status = "paused";
+          s.stopReason = "user_paused";
+        } else {
+          s.status = "failed";
+          s.stopReason = "error";
+        }
+        this.sessionStore.update(s);
+        hooks.onSessionStateChanged?.();
+      }
+      if (this.shuttingDown) {
+        // leave interrupted snapshot intact
+      } else if (ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+        hooks.emit({ ...base, type: "run_cancelled" });
+      } else {
+        hooks.emit({
+          ...base,
+          type: "run_error",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      this.activeControllers.delete(input.runId);
+      const setForSession = this.sessionControllers.get(session.id);
+      if (setForSession) {
+        setForSession.delete(ctrl);
+        if (setForSession.size === 0) {
+          this.sessionControllers.delete(session.id);
+        }
+      }
+      this.runningSessions.delete(session.id);
+    }
+  }
+
+  /**
+   * Spawns a scoped child subagent whose 5 never-compressed core modules
+   * are configured explicitly by the parent session.
+   */
+  private async spawnSubagentForParent(
+    parentSession: AgentSessionRecord,
+    parentConfig: ResolvedLlmConfig,
+    parentMode: string,
+    isZh: boolean,
+    parentSignal: AbortSignal,
+    hooks: AgentLoopHooks,
+    params: SpawnSubagentParams
+  ): Promise<SpawnSubagentResult> {
+    if (parentSession.depth >= MAX_SUBAGENT_DEPTH) {
+      return {
+        taskId: "",
+        subagentSessionId: "",
+        status: "failed",
+        error: `Max subagent nesting depth (${MAX_SUBAGENT_DEPTH}) exceeded`,
+      };
+    }
+
+    const subId = `sub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const taskId = `subtask-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+
+    // Prevent accidental unbounded recursion if parent didn't restrict tools at max depth-1
+    const effectiveOverrides = { ...params.pinnedOverrides };
+    if (parentSession.depth + 1 >= MAX_SUBAGENT_DEPTH && !effectiveOverrides.allowedTools) {
+      effectiveOverrides.allowedTools = CORE_TOOL_SCHEMAS.map((t) => t.name).filter(
+        (n) => n !== "subagent"
+      );
+    }
+
+    const subSession = this.sessionStore.createSubagentSession({
+      id: subId,
+      parentSessionId: parentSession.id,
+      depth: parentSession.depth + 1,
+      title: params.title,
+      workspacePath: parentSession.workspacePath,
+      originalUserRequest: params.task,
+      initialPlan: params.initialPlan,
+      pinnedOverrides: effectiveOverrides,
+    });
+
+    // Seed initial task message in subagent middle history
+    subSession.middleMessages.push({
+      role: "user",
+      content: params.task,
+      timestamp: Date.now(),
+    });
+    this.sessionStore.update(subSession);
+
+    const subCtrl = new AbortController();
+    const startTime = Date.now();
+    const subRunId = `${subId}-run`;
+
+    const subHooks: AgentLoopHooks = {
+      ...hooks,
+      emit: (ev) =>
+        hooks.emit({
+          ...ev,
+          isSubagentEvent: true,
+          parentConversationId: parentSession.id,
+          subagentSessionId: subSession.id,
+          subagentTitle: params.title,
+        }),
+    };
+
+    const taskHandle = this.taskManager.registerTask({
+      id: taskId,
+      kind: "subagent",
+      label: params.title,
+      callbackSessionId: parentSession.id,
+      subagentSessionId: subSession.id,
+      autoCallback: !params.blocking && params.autoCallback,
+      cancelFn: () => subCtrl.abort(),
+    });
+
+    // Notify UI immediately so the Right Side Pane shows the subagent live chat view right away
+    subHooks.emit({
+      runId: subRunId,
+      conversationId: subSession.id,
+      type: "subagent_spawned",
+      taskId,
+      title: params.title,
+      task: params.task,
+      hardConstraints: params.pinnedOverrides.hardConstraints,
+      allowedTools: params.pinnedOverrides.allowedTools,
+      skillDomains: params.pinnedOverrides.skillDomains,
+      initialPlan: params.initialPlan,
+    });
+    subHooks.emit({
+      runId: subRunId,
+      conversationId: subSession.id,
+      type: "run_started",
+    });
+    if (params.initialPlan.length > 0) {
+      subHooks.emit({
+        runId: subRunId,
+        conversationId: subSession.id,
+        type: "steps_updated",
+        blockId: `${subRunId}-plan`,
+        steps: params.initialPlan,
+      });
+    }
+
+    this.activeControllers.set(subRunId, subCtrl);
+    let subCtrls = this.sessionControllers.get(subSession.id);
+    if (!subCtrls) {
+      subCtrls = new Set();
+      this.sessionControllers.set(subSession.id, subCtrls);
+    }
+    subCtrls.add(subCtrl);
+
+    const runPromise = (async (): Promise<SpawnSubagentResult> => {
+      try {
+        const finalText = await this.executeLoopForSession({
+          session: subSession,
+          config: parentConfig,
+          runId: subRunId,
+          mode: parentMode,
+          isZh,
+          ctrl: subCtrl,
+          emitToUi: true, // Stream full live chat timeline directly to the Right Side Pane subagent viewer!
+          hooks: subHooks,
+        });
+
+        const status = subCtrl.signal.aborted ? "cancelled" : "completed";
+        subSession.status = status;
+        subSession.lastOutput = finalText;
+        this.sessionStore.update(subSession);
+
+        subHooks.emit({
+          runId: subRunId,
+          conversationId: subSession.id,
+          type: status === "cancelled" ? "run_cancelled" : "run_completed",
+        });
+
+        const resultObj: SpawnSubagentResult = {
+          taskId,
+          subagentSessionId: subSession.id,
+          status,
+          finalOutput: finalText,
+          finalPlan: subSession.currentPlan,
+          durationMs: Date.now() - startTime,
+        };
+        taskHandle.complete(status, resultObj as unknown as Record<string, unknown>);
+        return resultObj;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        subSession.status = subCtrl.signal.aborted ? "cancelled" : "failed";
+        subSession.lastOutput = msg;
+        this.sessionStore.update(subSession);
+
+        subHooks.emit({
+          runId: subRunId,
+          conversationId: subSession.id,
+          type: subSession.status === "cancelled" ? "run_cancelled" : "run_error",
+          message: msg,
+        });
+
+        const failObj: SpawnSubagentResult = {
+          taskId,
+          subagentSessionId: subSession.id,
+          status: subSession.status,
+          error: msg,
+          durationMs: Date.now() - startTime,
+        };
+        taskHandle.complete(subSession.status, failObj as unknown as Record<string, unknown>, msg);
+        return failObj;
+      } finally {
+        this.activeControllers.delete(subRunId);
+        const setForSub = this.sessionControllers.get(subSession.id);
+        if (setForSub) {
+          setForSub.delete(subCtrl);
+          if (setForSub.size === 0) this.sessionControllers.delete(subSession.id);
+        }
+      }
+    })();
+
+    if (!params.blocking) {
+      return {
+        taskId,
+        subagentSessionId: subSession.id,
+        status: "running",
+      };
+    }
+
+    // Blocking wait: propagate parent cancellation to subagent cleanly
+    const onParentAbort = () => subCtrl.abort();
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    try {
+      return await runPromise;
+    } finally {
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  /**
+   * Core iterative loop shared by BOTH primary sessions and subagent sessions.
+   */
+  private async executeLoopForSession(opts: {
+    session: AgentSessionRecord;
+    config: ResolvedLlmConfig;
+    runId: string;
+    mode: string;
+    isZh: boolean;
+    ctrl: AbortController;
+    emitToUi: boolean;
+    hooks: AgentLoopHooks;
+    resumeNote?: string;
+  }): Promise<string> {
+    const { session, config, runId, mode, isZh, ctrl, emitToUi, hooks, resumeNote } = opts;
+    const base = { runId, conversationId: session.id };
+    let lastAssistantText = "";
+
+    for (let iter = 0; !ctrl.signal.aborted; iter++) {
+      // Re-resolve ONLY THIS session's own model if it was explicitly changed for this session;
+      // changes in other sessions or global defaults NEVER mutate this running session.
+      const iterConfig: ResolvedLlmConfig =
+        session.role === "primary" &&
+        session.lastRunConfig?.providerId &&
+        session.lastRunConfig?.model
+          ? this.configStore.resolveLlmConfig({
+              providerId: session.lastRunConfig.providerId,
+              modelId: session.lastRunConfig.model,
+            }) ?? config
+          : config;
+
+      // Drain any async callbacks queued specifically for THIS session while it was running
+      const queuedCallbacks = this.sessionStore.drainCallbacks(session.id);
+      if (queuedCallbacks.length > 0) {
+        session.middleMessages.push({
+          role: "user",
+          content: formatCallbacksForContext(queuedCallbacks),
+          timestamp: Date.now(),
+        });
+        this.sessionStore.update(session);
+      }
+
+      // 1. Compile context (5 never-compressed core modules + conditional Skill authoring + middle history)
+      let compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS);
+      if (emitToUi) {
+        hooks.emit({ ...base, type: "context_updated", breakdown: compiled.breakdown });
+      }
+
+      // 2. Auto-compact middle history via LLM when crossing user-configured context budget
+      if (this.contextManager.needsCompaction(compiled, iterConfig)) {
+        const compactToolId = `${runId}-compact-${iter}`;
+        if (emitToUi) {
+          hooks.emit({
+            ...base,
+            type: "focus_updated",
+            focus: isZh
+              ? "上下文接近上限，正在压缩中间历史（保留 5 大核心模块）"
+              : "Compacting middle history via LLM (5 core modules pinned)",
+          });
+          hooks.emit({
+            ...base,
+            type: "tool_started",
+            toolCallId: compactToolId,
+            name: "context_compact",
+            category: "mcp",
+            summary: isZh
+              ? `压缩中间上下文（阈值 ${Math.round(iterConfig.compactionThreshold * 100)}%）`
+              : "Compact middle history",
+            input: {
+              beforeTokens: compiled.breakdown.totalTokens,
+              contextWindowTokens: iterConfig.contextWindowTokens,
+            },
+          });
+        }
+
+        const cStart = Date.now();
+        const cRes = await this.contextManager.compactMiddleHistory(
+          session,
+          iterConfig,
+          CORE_TOOL_SCHEMAS,
+          (sys, usr) => callLlmTextOnly(iterConfig, sys, usr, ctrl.signal),
+          { keepTailMessages: 2 }
+        );
+        this.sessionStore.update(session);
+
+        if (emitToUi) {
+          hooks.emit({
+            ...base,
+            type: "tool_completed",
+            toolCallId: compactToolId,
+            status: "success",
+            output: `${cRes.beforeTokens} -> ${cRes.afterTokens} tokens (summarized ${cRes.summarizedCount} middle messages; 5 pinned core modules preserved)`,
+            durationMs: Date.now() - cStart,
+          });
+        }
+
+        compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS);
+        if (emitToUi) {
+          hooks.emit({ ...base, type: "context_updated", breakdown: compiled.breakdown });
+        }
+      }
+
+      // 3. Stream LLM response
+      if (emitToUi) {
+        hooks.emit({
+          ...base,
+          type: "focus_updated",
+          focus:
+            iter === 0
+              ? isZh
+                ? "正在思考与规划..."
+                : "Reasoning..."
+              : isZh
+                ? `Agent Loop 第 ${iter + 1} 轮推理...`
+                : `Agent Loop iteration ${iter + 1}...`,
+        });
+      }
+
+      const thinkBlockId = `${runId}-think-${iter}`;
+      const textBlockId = `${runId}-text-${iter}`;
+      const thinkStart = Date.now();
+      let sawThinking = false;
+
+      const effectiveSystemPrompt =
+        iter === 0 && resumeNote
+          ? `${compiled.systemPrompt}\n\n${resumeNote}`
+          : compiled.systemPrompt;
+      // Ensure LLM APIs always receive at least one user/tool turn without polluting UI or middleMessages
+      const effectiveMessages =
+        compiled.messages.length > 0
+          ? compiled.messages
+          : [
+              {
+                role: "user" as const,
+                content: session.originalUserRequest || "Resume task from current plan.",
+                timestamp: session.createdAt,
+              },
+            ];
+
+      const response = await callLlm(
+        iterConfig,
+        effectiveSystemPrompt,
+        effectiveMessages,
+        compiled.tools,
+        ctrl.signal,
+        emitToUi
+          ? {
+              onThinkingDelta: (delta) => {
+                sawThinking = true;
+                hooks.emit({
+                  ...base,
+                  type: "thinking_delta",
+                  blockId: thinkBlockId,
+                  delta,
+                });
+              },
+              onTextDelta: (delta) => {
+                if (sawThinking) {
+                  sawThinking = false;
+                  hooks.emit({
+                    ...base,
+                    type: "thinking_done",
+                    blockId: thinkBlockId,
+                    durationMs: Date.now() - thinkStart,
+                  });
+                }
+                hooks.emit({
+                  ...base,
+                  type: "text_delta",
+                  blockId: textBlockId,
+                  delta,
+                });
+              },
+            }
+          : undefined
+      );
+
+      if (emitToUi && sawThinking) {
+        hooks.emit({
+          ...base,
+          type: "thinking_done",
+          blockId: thinkBlockId,
+          durationMs: Date.now() - thinkStart,
+        });
+      }
+
+      if (response.text) {
+        lastAssistantText = response.text;
+      }
+
+      session.middleMessages.push({
+        role: "assistant",
+        content: response.text,
+        thinking: response.thinking || undefined,
+        toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
+        timestamp: Date.now(),
+      });
+      this.sessionStore.update(session);
+
+      // 4. If no tool calls, check whether any callback arrived right as the LLM responded
+      if (response.toolCalls.length === 0) {
+        const lateCallbacks = this.sessionStore.drainCallbacks(session.id);
+        if (lateCallbacks.length > 0) {
+          session.middleMessages.push({
+            role: "user",
+            content: formatCallbacksForContext(lateCallbacks),
+            timestamp: Date.now(),
+          });
+          this.sessionStore.update(session);
+          continue;
+        }
+        return lastAssistantText;
+      }
+
+      // 5. Execute requested core tools
+      for (const tc of response.toolCalls) {
+        if (ctrl.signal.aborted) break;
+
+        const nativeMcpRef = this.mcpManager?.resolveNativeTool(tc.name) ?? null;
+        const uiToolId = `${runId}-tc-${iter}-${tc.id}`;
+        const initialCategory = nativeMcpRef
+          ? "mcp"
+          : tc.name === "browser"
+            ? "web"
+            : tc.name === "fs"
+              ? "file"
+              : tc.name === "exec" || tc.name === "computer"
+                ? "terminal"
+                : tc.name === "session"
+                  ? "search"
+                  : "mcp";
+
+        if (emitToUi) {
+          hooks.emit({
+            ...base,
+            type: "focus_updated",
+            focus: nativeMcpRef
+              ? isZh
+                ? `正在原生调用 MCP ${nativeMcpRef.serverName}/${nativeMcpRef.toolName}...`
+                : `Calling MCP ${nativeMcpRef.serverName}/${nativeMcpRef.toolName}...`
+              : isZh
+                ? `正在调用 ${tc.name}...`
+                : `Running ${tc.name}...`,
+          });
+          hooks.emit({
+            ...base,
+            type: "tool_started",
+            toolCallId: uiToolId,
+            name: nativeMcpRef ? `${nativeMcpRef.serverName}/${nativeMcpRef.toolName}` : tc.name,
+            category: initialCategory,
+            summary: nativeMcpRef
+              ? `MCP ${nativeMcpRef.serverName} / ${nativeMcpRef.toolName}`
+              : `${tc.name}${tc.args.action ? `.${String(tc.args.action)}` : ""}`,
+            input: tc.args,
+          });
+        }
+
+        const tStart = Date.now();
+        const toolPromise = executeCoreTool(tc.name, tc.args, {
+          session,
+          workspacePath: session.workspacePath,
+          mode,
+          autoApprove: iterConfig.autoApprove,
+          fullAccess: iterConfig.fullAccess,
+          signal: ctrl.signal,
+          browserEngine: this.browserEngine,
+          skillStore: this.skillStore,
+          sessionStore: this.sessionStore,
+          taskManager: this.taskManager,
+          mcpManager: this.mcpManager,
+          spawnSubagent: (spawnParams) =>
+            this.spawnSubagentForParent(
+              session,
+              iterConfig,
+              mode,
+              isZh,
+              ctrl.signal,
+              hooks,
+              spawnParams
+            ),
+          requestApproval: (info) =>
+            hooks.requestApproval({
+              runId,
+              conversationId: session.id,
+              ...info,
+            }),
+          onPlanUpdated: (steps: PlanStep[]) => {
+            if (emitToUi) {
+              hooks.emit({
+                ...base,
+                type: "steps_updated",
+                blockId: `${runId}-plan`,
+                steps,
+              });
+            }
+          },
+          onSkillsChanged: hooks.onSkillsChanged,
+          onOutputDelta: emitToUi
+            ? (liveOutput: string) => {
+                hooks.emit({
+                  ...base,
+                  type: "tool_output_delta",
+                  toolCallId: uiToolId,
+                  output: liveOutput,
+                });
+              }
+            : undefined,
+        });
+
+        // Race against abort signal so even non-abortable tools stop immediately on user Cancel
+        const execResult = await new Promise<Awaited<typeof toolPromise>>((resolve) => {
+          let done = false;
+          const onAbort = () => {
+            if (done) return;
+            done = true;
+            resolve({
+              ok: false,
+              category: initialCategory,
+              summary: isZh ? `已手动停止 ${tc.name}` : `Cancelled ${tc.name}`,
+              output: isZh ? "用户已手动停止当前任务。" : "Stopped by user.",
+            });
+          };
+          if (ctrl.signal.aborted) {
+            onAbort();
+            return;
+          }
+          ctrl.signal.addEventListener("abort", onAbort, { once: true });
+          void toolPromise.then((res) => {
+            if (done) return;
+            done = true;
+            ctrl.signal.removeEventListener("abort", onAbort);
+            resolve(res);
+          });
+        });
+
+        if (emitToUi) {
+          hooks.emit({
+            ...base,
+            type: "tool_completed",
+            toolCallId: uiToolId,
+            status: execResult.ok ? "success" : "error",
+            output: execResult.output,
+            durationMs: Date.now() - tStart,
+            diff: execResult.diff,
+          });
+        }
+
+        if (ctrl.signal.aborted) {
+          break;
+        }
+
+        session.middleMessages.push({
+          role: "tool",
+          toolCallId: tc.id,
+          toolName: tc.name,
+          content: execResult.output,
+          timestamp: Date.now(),
+        });
+        this.sessionStore.update(session);
+      }
+    }
+
+    return lastAssistantText;
+  }
+}

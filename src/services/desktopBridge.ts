@@ -1,0 +1,418 @@
+import type {
+  AgentConfig,
+  AgentEvent,
+  ConfiguredModel,
+  ContextBreakdown,
+  CoreToolInfo,
+  FetchModelsResult,
+  FileContent,
+  FileEntry,
+  LlmProvider,
+  McpServerStatus,
+  McpTransport,
+  ProviderConfig,
+  ResumableSessionInfo,
+  SessionSummaryRecord,
+  SkillsSnapshot,
+  SubagentSessionRecord,
+  TrackedTaskSnapshot,
+  WorkspaceInfo,
+} from "../types/agent";
+import type {
+  BrowserBounds,
+  BrowserEngineSnapshot,
+  BrowserSessionInfo,
+  BrowserTabMode,
+  BrowserToolDefinition,
+  BrowserToolResult,
+} from "../types/browser";
+
+export function isDesktopRuntime(): boolean {
+  return typeof window !== "undefined" && Boolean(window.zeroDesktop);
+}
+
+export function isMacDesktop(): boolean {
+  return isDesktopRuntime() && window.zeroDesktop?.platform === "darwin";
+}
+
+const FALLBACK_WORKSPACE: WorkspaceInfo = {
+  path: "~/zero-workspace",
+  name: "zero-workspace",
+};
+
+const WEB_CONFIG_STORAGE_KEY = "zero.web.agentConfig.v1";
+
+const DEFAULT_AGENT_CONFIG: AgentConfig = {
+  providers: [],
+  activeProviderId: null,
+  activeModelId: null,
+  contextWindowTokens: 64000,
+  compactionThreshold: 0.78,
+  maxOutputTokens: 4096,
+  temperature: 0.2,
+  maxIterations: 80,
+  thinkingEnabled: true,
+  thinkingEffort: "medium",
+  autoApprove: true,
+  fullAccess: true,
+  hardConstraints: [
+    "始终围绕用户原始问题推进，不偏离目标，不编造未执行过的工具结果或文件内容。",
+    "优先复用已有上下文与最小必要的工具调用，保持输出简洁、结构清晰。",
+    "遇到步骤变化时及时通过 plan 工具同步当前执行计划。",
+  ],
+};
+
+function readWebConfig(): AgentConfig {
+  if (typeof window === "undefined") return DEFAULT_AGENT_CONFIG;
+  try {
+    const raw = window.localStorage.getItem(WEB_CONFIG_STORAGE_KEY);
+    if (!raw) return DEFAULT_AGENT_CONFIG;
+    return { ...DEFAULT_AGENT_CONFIG, ...(JSON.parse(raw) as Partial<AgentConfig>) };
+  } catch {
+    return DEFAULT_AGENT_CONFIG;
+  }
+}
+
+function writeWebConfig(cfg: AgentConfig): AgentConfig {
+  if (typeof window !== "undefined") {
+    window.localStorage.setItem(WEB_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+  }
+  return cfg;
+}
+
+export const FALLBACK_CORE_TOOLS: CoreToolInfo[] = [
+  { name: "browser", description: "共享 Session 浏览器全操控（WebView + Headless）", parameters: {} },
+  { name: "fs", description: "工作区文件读写、编辑、检索与目录管理", parameters: {} },
+  { name: "computer", description: "本机系统信息、剪贴板、应用、通知与桌面截图", parameters: {} },
+  { name: "skill", description: "三层渐进式 Skill 列举、按需读取与提示词触发创建", parameters: {} },
+  { name: "exec", description: "工作区命令执行（阻塞等待或后台异步回调）", parameters: {} },
+  { name: "session", description: "跨 Session 列表、读取与检索（含父子链路）", parameters: {} },
+  { name: "plan", description: "动态维护并调整当前执行计划（set/update/add/remove）", parameters: {} },
+  { name: "subagent", description: "派发配置 5 大核心模块的子 Agent（阻塞或回调）", parameters: {} },
+  { name: "wait", description: "阻塞挂载等待运行中命令 / MCP / 子 Agent（支持 20 分钟巡检与重挂）", parameters: {} },
+  { name: "mcp", description: "连接并调用 MCP 服务（Streamable HTTP / SSE / Stdio 与 JSON 导入）", parameters: {} },
+];
+
+export async function getDefaultWorkspace(): Promise<WorkspaceInfo> {
+  if (!window.zeroDesktop) return FALLBACK_WORKSPACE;
+  try {
+    return await window.zeroDesktop.workspace.getDefault();
+  } catch {
+    return FALLBACK_WORKSPACE;
+  }
+}
+
+export async function pickWorkspaceFolder(
+  defaultPath?: string,
+  title = "选择工作区目录"
+): Promise<WorkspaceInfo | null> {
+  if (!window.zeroDesktop) return null;
+  return window.zeroDesktop.workspace.pickFolder(defaultPath, title);
+}
+
+export async function pickAttachmentFiles(
+  defaultPath?: string,
+  title = "选择上下文文件"
+): Promise<string[]> {
+  if (!window.zeroDesktop) return [];
+  return window.zeroDesktop.workspace.pickFiles(defaultPath, title);
+}
+
+export async function listWorkspaceDir(
+  root: string,
+  relPath?: string
+): Promise<FileEntry[]> {
+  if (!window.zeroDesktop) return [];
+  return window.zeroDesktop.workspace.listDir(root, relPath || null);
+}
+
+export async function readWorkspaceFile(
+  root: string,
+  relPath: string
+): Promise<FileContent> {
+  if (!window.zeroDesktop) {
+    throw new Error("请在 Electron 桌面端中访问本地文件（npm run electron:dev）");
+  }
+  return window.zeroDesktop.workspace.readFile(root, relPath);
+}
+
+export async function searchWorkspaceFiles(
+  root: string,
+  query: string,
+  limit = 20
+): Promise<FileEntry[]> {
+  if (!window.zeroDesktop) return [];
+  return window.zeroDesktop.workspace.searchFiles(root, query, limit);
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (window.zeroDesktop) {
+    await window.zeroDesktop.shell.openExternal(url);
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
+export const browserBridge = {
+  getState: async (): Promise<BrowserEngineSnapshot | null> =>
+    window.zeroDesktop ? window.zeroDesktop.browser.getState() : null,
+  getSessionInfo: async (): Promise<BrowserSessionInfo | null> =>
+    window.zeroDesktop ? window.zeroDesktop.browser.getSessionInfo() : null,
+  listTools: async (): Promise<BrowserToolDefinition[]> =>
+    window.zeroDesktop ? window.zeroDesktop.browser.listTools() : [],
+  attachView: async (bounds: BrowserBounds) => {
+    if (window.zeroDesktop) await window.zeroDesktop.browser.attachView(bounds);
+  },
+  setBounds: async (bounds: BrowserBounds) => {
+    if (window.zeroDesktop) await window.zeroDesktop.browser.setBounds(bounds);
+  },
+  detachView: async () => {
+    if (window.zeroDesktop) await window.zeroDesktop.browser.detachView();
+  },
+  createTab: async (mode: BrowserTabMode, url?: string) =>
+    window.zeroDesktop ? window.zeroDesktop.browser.createTab(mode, url) : null,
+  closeTab: async (tabId: string) =>
+    window.zeroDesktop ? window.zeroDesktop.browser.closeTab(tabId) : false,
+  switchTab: async (tabId: string) =>
+    window.zeroDesktop ? window.zeroDesktop.browser.switchTab(tabId) : false,
+  navigate: async (url: string, tabId?: string, mode?: BrowserTabMode) =>
+    window.zeroDesktop ? window.zeroDesktop.browser.navigate(url, tabId, mode) : null,
+  goBack: async (tabId?: string) =>
+    window.zeroDesktop ? window.zeroDesktop.browser.goBack(tabId) : null,
+  goForward: async (tabId?: string) =>
+    window.zeroDesktop ? window.zeroDesktop.browser.goForward(tabId) : null,
+  reload: async (tabId?: string) =>
+    window.zeroDesktop ? window.zeroDesktop.browser.reload(tabId) : null,
+  toggleDevTools: async (tabId?: string) => {
+    if (window.zeroDesktop) await window.zeroDesktop.browser.toggleDevTools(tabId);
+  },
+  executeTool: async (
+    name: string,
+    args?: Record<string, unknown>
+  ): Promise<BrowserToolResult> => {
+    if (!window.zeroDesktop) {
+      return {
+        ok: false,
+        tool: name,
+        error: "请在 Electron 桌面端中运行内置浏览器引擎（npm run electron:dev）。",
+        durationMs: 0,
+      };
+    }
+    return window.zeroDesktop.browser.executeTool(name, args);
+  },
+  clearSession: async (options: { cookies?: boolean; cache?: boolean }) =>
+    window.zeroDesktop ? window.zeroDesktop.browser.clearSession(options) : null,
+  onStateChange: (listener: (state: BrowserEngineSnapshot) => void) =>
+    window.zeroDesktop ? window.zeroDesktop.browser.onStateChange(listener) : () => {},
+};
+
+export const agentDesktopBridge = {
+  getConfig: async (): Promise<AgentConfig> => {
+    if (!window.zeroDesktop) return readWebConfig();
+    return (await window.zeroDesktop.agent.getConfig()) ?? DEFAULT_AGENT_CONFIG;
+  },
+  updateConfig: async (patch: Partial<AgentConfig>): Promise<AgentConfig> => {
+    if (!window.zeroDesktop) {
+      return writeWebConfig({ ...readWebConfig(), ...patch });
+    }
+    return (await window.zeroDesktop.agent.updateConfig(patch)) ?? DEFAULT_AGENT_CONFIG;
+  },
+  upsertProvider: async (provider: ProviderConfig): Promise<AgentConfig> => {
+    if (!window.zeroDesktop) {
+      const cur = readWebConfig();
+      const exists = cur.providers.some((p) => p.id === provider.id);
+      const providers = exists
+        ? cur.providers.map((p) => (p.id === provider.id ? provider : p))
+        : [...cur.providers, provider];
+      const firstEnabled = provider.enabled ? provider.models.find((m) => m.enabled) : undefined;
+      return writeWebConfig({
+        ...cur,
+        providers,
+        activeProviderId: cur.activeProviderId ?? (firstEnabled ? provider.id : null),
+        activeModelId: cur.activeModelId ?? (firstEnabled ? firstEnabled.id : null),
+      });
+    }
+    return (await window.zeroDesktop.agent.upsertProvider(provider)) ?? DEFAULT_AGENT_CONFIG;
+  },
+  deleteProvider: async (providerId: string): Promise<AgentConfig> => {
+    if (!window.zeroDesktop) {
+      const cur = readWebConfig();
+      const providers = cur.providers.filter((p) => p.id !== providerId);
+      return writeWebConfig({
+        ...cur,
+        providers,
+        activeProviderId: cur.activeProviderId === providerId ? null : cur.activeProviderId,
+        activeModelId: cur.activeProviderId === providerId ? null : cur.activeModelId,
+      });
+    }
+    return (await window.zeroDesktop.agent.deleteProvider(providerId)) ?? DEFAULT_AGENT_CONFIG;
+  },
+  setActiveModel: async (providerId: string, modelId: string): Promise<AgentConfig> => {
+    if (!window.zeroDesktop) {
+      return writeWebConfig({
+        ...readWebConfig(),
+        activeProviderId: providerId,
+        activeModelId: modelId,
+      });
+    }
+    return (
+      (await window.zeroDesktop.agent.setActiveModel(providerId, modelId)) ??
+      DEFAULT_AGENT_CONFIG
+    );
+  },
+  setSessionModel: async (
+    conversationId: string,
+    providerId: string,
+    modelId: string
+  ): Promise<boolean> => {
+    if (!window.zeroDesktop) return true;
+    return window.zeroDesktop.agent.setSessionModel(conversationId, providerId, modelId);
+  },
+  listSessions: async (limit = 150): Promise<SessionSummaryRecord[]> => {
+    if (!window.zeroDesktop) return [];
+    return window.zeroDesktop.agent.listSessions(limit);
+  },
+  fetchProviderModels: async (params: {
+    providerId?: string;
+    protocol: LlmProvider;
+    baseUrl: string;
+    apiKey: string;
+    existingModels?: ConfiguredModel[];
+  }): Promise<FetchModelsResult> => {
+    if (!window.zeroDesktop) {
+      return {
+        ok: false,
+        models: params.existingModels || [],
+        latencyMs: 0,
+        error: "拉取远程模型列表需要 Electron 主进程（绕过浏览器 CORS 限制），请运行 `npm run electron:dev` 启动桌面端。",
+      };
+    }
+    return (
+      (await window.zeroDesktop.agent.fetchProviderModels(params)) ?? {
+        ok: false,
+        models: params.existingModels || [],
+        latencyMs: 0,
+        error: "IPC unavailable",
+      }
+    );
+  },
+  listCoreTools: async (): Promise<CoreToolInfo[]> => {
+    if (!window.zeroDesktop) return FALLBACK_CORE_TOOLS;
+    const tools = await window.zeroDesktop.agent.listCoreTools();
+    return tools.length > 0 ? tools : FALLBACK_CORE_TOOLS;
+  },
+  getSkills: async (): Promise<SkillsSnapshot> => {
+    if (!window.zeroDesktop) {
+      return { skills: [], domains: [], total: 0, threshold: 30, activeDisclosureLayer: 2 };
+    }
+    return (
+      (await window.zeroDesktop.agent.getSkills()) ?? {
+        skills: [],
+        domains: [],
+        total: 0,
+        threshold: 30,
+        activeDisclosureLayer: 2,
+      }
+    );
+  },
+  deleteSkill: async (id: string): Promise<boolean> => {
+    if (!window.zeroDesktop) return false;
+    return window.zeroDesktop.agent.deleteSkill(id);
+  },
+  getContextSnapshot: async (conversationId: string): Promise<ContextBreakdown | null> => {
+    if (!window.zeroDesktop) return null;
+    return window.zeroDesktop.agent.getContextSnapshot(conversationId);
+  },
+  compactSession: async (conversationId: string) => {
+    if (!window.zeroDesktop) return null;
+    return window.zeroDesktop.agent.compactSession(conversationId);
+  },
+  listMcpServers: async (): Promise<McpServerStatus[]> => {
+    if (!window.zeroDesktop) return [];
+    return window.zeroDesktop.agent.listMcpServers();
+  },
+  upsertMcpServer: async (server: {
+    id?: string;
+    name: string;
+    description?: string;
+    transport?: McpTransport;
+    url?: string;
+    headers?: Record<string, string>;
+    command?: string;
+    args?: string[];
+    env?: Record<string, string>;
+    enabled?: boolean;
+  }): Promise<McpServerStatus[]> => {
+    if (!window.zeroDesktop) return [];
+    return window.zeroDesktop.agent.upsertMcpServer(server);
+  },
+  importMcpJson: async (rawJson: string) => {
+    if (!window.zeroDesktop) {
+      throw new Error("导入并连接 MCP 服务需要 Electron 桌面端运行时。");
+    }
+    return window.zeroDesktop.agent.importMcpJson(rawJson);
+  },
+  connectMcpServer: async (idOrName: string): Promise<McpServerStatus | null> => {
+    if (!window.zeroDesktop) return null;
+    return window.zeroDesktop.agent.connectMcpServer(idOrName);
+  },
+  disconnectMcpServer: async (idOrName: string): Promise<McpServerStatus[]> => {
+    if (!window.zeroDesktop) return [];
+    return window.zeroDesktop.agent.disconnectMcpServer(idOrName);
+  },
+  removeMcpServer: async (idOrName: string): Promise<McpServerStatus[]> => {
+    if (!window.zeroDesktop) return [];
+    return window.zeroDesktop.agent.removeMcpServer(idOrName);
+  },
+  listTasks: async (conversationId?: string): Promise<TrackedTaskSnapshot[]> => {
+    if (!window.zeroDesktop) return [];
+    return window.zeroDesktop.agent.listTasks(conversationId);
+  },
+  listSubagentSessions: async (
+    parentConversationId?: string
+  ): Promise<SubagentSessionRecord[]> => {
+    if (!window.zeroDesktop) return [];
+    return window.zeroDesktop.agent.listSubagentSessions(parentConversationId);
+  },
+  cancelTask: async (taskId: string): Promise<boolean> => {
+    if (!window.zeroDesktop) return false;
+    return window.zeroDesktop.agent.cancelTask(taskId);
+  },
+  cancelSession: async (conversationId: string, runId?: string) => {
+    if (!window.zeroDesktop) return;
+    await window.zeroDesktop.agent.cancelSession(conversationId, runId);
+  },
+  listResumableSessions: async (): Promise<ResumableSessionInfo[]> => {
+    if (!window.zeroDesktop) return [];
+    return window.zeroDesktop.agent.listResumableSessions();
+  },
+  triggerAutoResume: async (): Promise<{
+    autoResumedIds: string[];
+    resumable: ResumableSessionInfo[];
+  }> => {
+    if (!window.zeroDesktop) return { autoResumedIds: [], resumable: [] };
+    return window.zeroDesktop.agent.triggerAutoResume();
+  },
+  resumeSession: async (
+    conversationId: string,
+    overrides?: {
+      mode?: string;
+      providerId?: string;
+      model?: string;
+      locale?: "zh-CN" | "en-US";
+    }
+  ): Promise<{ started: boolean; runId?: string }> => {
+    if (!window.zeroDesktop) return { started: false };
+    return window.zeroDesktop.agent.resumeSession(conversationId, overrides);
+  },
+  onEvent: (listener: (event: AgentEvent) => void) =>
+    window.zeroDesktop ? window.zeroDesktop.agent.onEvent(listener) : () => {},
+  onSkillsChanged: (listener: (snapshot: SkillsSnapshot) => void) =>
+    window.zeroDesktop ? window.zeroDesktop.agent.onSkillsChanged(listener) : () => {},
+  onMcpChanged: (listener: (servers: McpServerStatus[]) => void) =>
+    window.zeroDesktop ? window.zeroDesktop.agent.onMcpChanged(listener) : () => {},
+  onTasksChanged: (listener: (tasks: TrackedTaskSnapshot[]) => void) =>
+    window.zeroDesktop ? window.zeroDesktop.agent.onTasksChanged(listener) : () => {},
+  onResumableChanged: (listener: (sessions: ResumableSessionInfo[]) => void) =>
+    window.zeroDesktop ? window.zeroDesktop.agent.onResumableChanged(listener) : () => {},
+};

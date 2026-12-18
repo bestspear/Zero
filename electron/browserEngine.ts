@@ -1,0 +1,1523 @@
+import {
+  app,
+  BrowserWindow,
+  session,
+  WebContentsView,
+  type Cookie,
+  type CookiesSetDetails,
+  type Session,
+  type WebContents,
+} from "electron";
+import path from "node:path";
+
+/**
+ * Single persistent Chromium partition shared by BOTH:
+ * - Visible right-pane embedded WebView tabs (`WebContentsView`)
+ * - Built-in background Headless tabs (`BrowserWindow({ show: false, offscreen: true })`)
+ *
+ * Because both attach to the exact same Electron `Session`, cookies, HTTP disk cache,
+ * LocalStorage, IndexedDB, and ServiceWorkers are 100% shared in real time with zero sync.
+ */
+export const SHARED_BROWSER_PARTITION = "persist:zero-browser";
+
+export type BrowserTabMode = "webview" | "headless";
+
+export interface BrowserBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BrowserConsoleEntry {
+  level: string;
+  text: string;
+  timestamp: number;
+}
+
+export interface BrowserNetworkEntry {
+  requestId: string;
+  url: string;
+  method: string;
+  status?: number;
+  resourceType?: string;
+  failed?: boolean;
+  errorText?: string;
+  timestamp: number;
+}
+
+export interface BrowserTabPublicState {
+  id: string;
+  mode: BrowserTabMode;
+  url: string;
+  title: string;
+  favicon?: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  lastScreenshot?: string;
+  createdAt: number;
+}
+
+export interface BrowserEngineSnapshot {
+  partition: string;
+  activeTabId: string | null;
+  activeHeadlessTabId: string | null;
+  viewAttached: boolean;
+  tabs: BrowserTabPublicState[];
+}
+
+export interface BrowserSessionInfo {
+  partition: string;
+  storagePath: string;
+  cookieCount: number;
+  cacheSizeBytes: number;
+  webviewTabCount: number;
+  headlessTabCount: number;
+}
+
+export interface BrowserToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface BrowserToolResult {
+  ok: boolean;
+  tool: string;
+  tabId?: string;
+  mode?: BrowserTabMode;
+  data?: unknown;
+  error?: string;
+  durationMs: number;
+}
+
+interface InternalTab {
+  id: string;
+  mode: BrowserTabMode;
+  view?: WebContentsView;
+  headlessWindow?: BrowserWindow;
+  webContents: WebContents;
+  url: string;
+  title: string;
+  favicon?: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  debuggerAttached: boolean;
+  consoleLogs: BrowserConsoleEntry[];
+  networkLogs: BrowserNetworkEntry[];
+  lastScreenshot?: string;
+  createdAt: number;
+}
+
+export const BROWSER_TOOL_DEFINITIONS: BrowserToolDefinition[] = [
+  {
+    name: "browser_navigate",
+    description:
+      "Navigate a browser tab (visible right-pane webview or built-in headless browser sharing the exact same cookies & cache) to a URL.",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Target URL to navigate to." },
+        tabId: { type: "string", description: "Optional target tab ID." },
+        mode: {
+          type: "string",
+          enum: ["webview", "headless"],
+          description: "Target browser mode when tabId is omitted.",
+        },
+        timeoutMs: { type: "number", description: "Navigation timeout in ms (default 20000)." },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "browser_new_tab",
+    description: "Open a new visible WebView tab or built-in Headless tab on the shared browser session.",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Optional initial URL." },
+        mode: { type: "string", enum: ["webview", "headless"], default: "webview" },
+      },
+    },
+  },
+  {
+    name: "browser_close_tab",
+    description: "Close an open WebView or Headless browser tab by tabId.",
+    parameters: {
+      type: "object",
+      properties: { tabId: { type: "string" } },
+      required: ["tabId"],
+    },
+  },
+  {
+    name: "browser_list_tabs",
+    description: "List all open WebView and Headless browser tabs with their URLs, titles, and modes.",
+    parameters: {
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: ["webview", "headless"] },
+      },
+    },
+  },
+  {
+    name: "browser_switch_tab",
+    description: "Switch the active browser tab.",
+    parameters: {
+      type: "object",
+      properties: { tabId: { type: "string" } },
+      required: ["tabId"],
+    },
+  },
+  {
+    name: "browser_back",
+    description: "Navigate back in browser history.",
+    parameters: { type: "object", properties: { tabId: { type: "string" } } },
+  },
+  {
+    name: "browser_forward",
+    description: "Navigate forward in browser history.",
+    parameters: { type: "object", properties: { tabId: { type: "string" } } },
+  },
+  {
+    name: "browser_reload",
+    description: "Reload the current page.",
+    parameters: { type: "object", properties: { tabId: { type: "string" } } },
+  },
+  {
+    name: "browser_snapshot",
+    description:
+      "Capture a structured DOM & interactive elements snapshot (with numbered refs like e1, e2) plus readable text for LLM perception.",
+    parameters: {
+      type: "object",
+      properties: {
+        tabId: { type: "string" },
+        mode: { type: "string", enum: ["webview", "headless"] },
+        maxElements: { type: "number", default: 120 },
+        maxTextLength: { type: "number", default: 5000 },
+      },
+    },
+  },
+  {
+    name: "browser_click",
+    description:
+      "Click an interactive element by snapshot ref (e.g. 'e1'), CSS selector, or viewport coordinates using trusted CDP input events.",
+    parameters: {
+      type: "object",
+      properties: {
+        ref: { type: "string", description: "Snapshot ref ID from browser_snapshot (e.g. e3)." },
+        selector: { type: "string", description: "CSS selector." },
+        x: { type: "number" },
+        y: { type: "number" },
+        button: { type: "string", enum: ["left", "right", "middle"], default: "left" },
+        clickCount: { type: "number", default: 1 },
+        tabId: { type: "string" },
+        mode: { type: "string", enum: ["webview", "headless"] },
+      },
+    },
+  },
+  {
+    name: "browser_type",
+    description:
+      "Focus an input element by ref or CSS selector and type text via native CDP input events (supports Unicode / Chinese & controlled frameworks).",
+    parameters: {
+      type: "object",
+      properties: {
+        ref: { type: "string" },
+        selector: { type: "string" },
+        text: { type: "string" },
+        clear: { type: "boolean", default: false },
+        pressEnter: { type: "boolean", default: false },
+        tabId: { type: "string" },
+        mode: { type: "string", enum: ["webview", "headless"] },
+      },
+      required: ["text"],
+    },
+  },
+  {
+    name: "browser_press_key",
+    description: "Dispatch a keyboard key press (Enter, Escape, Tab, ArrowDown, Backspace, etc.) via CDP.",
+    parameters: {
+      type: "object",
+      properties: {
+        key: { type: "string" },
+        tabId: { type: "string" },
+        mode: { type: "string", enum: ["webview", "headless"] },
+      },
+      required: ["key"],
+    },
+  },
+  {
+    name: "browser_scroll",
+    description: "Scroll the page or a matching container element.",
+    parameters: {
+      type: "object",
+      properties: {
+        direction: { type: "string", enum: ["down", "up", "left", "right"], default: "down" },
+        amount: { type: "number", default: 500 },
+        selector: { type: "string" },
+        tabId: { type: "string" },
+        mode: { type: "string", enum: ["webview", "headless"] },
+      },
+    },
+  },
+  {
+    name: "browser_wait",
+    description: "Wait for a CSS selector, text substring, or fixed millisecond delay.",
+    parameters: {
+      type: "object",
+      properties: {
+        selector: { type: "string" },
+        text: { type: "string" },
+        ms: { type: "number" },
+        timeoutMs: { type: "number", default: 10000 },
+        tabId: { type: "string" },
+        mode: { type: "string", enum: ["webview", "headless"] },
+      },
+    },
+  },
+  {
+    name: "browser_evaluate",
+    description: "Evaluate a JavaScript expression inside the target browser page via CDP Runtime.evaluate.",
+    parameters: {
+      type: "object",
+      properties: {
+        expression: { type: "string" },
+        awaitPromise: { type: "boolean", default: true },
+        tabId: { type: "string" },
+        mode: { type: "string", enum: ["webview", "headless"] },
+      },
+      required: ["expression"],
+    },
+  },
+  {
+    name: "browser_screenshot",
+    description: "Capture a PNG/JPEG screenshot of a visible WebView or built-in Headless tab via CDP.",
+    parameters: {
+      type: "object",
+      properties: {
+        fullPage: { type: "boolean", default: false },
+        format: { type: "string", enum: ["png", "jpeg"], default: "png" },
+        quality: { type: "number", default: 85 },
+        tabId: { type: "string" },
+        mode: { type: "string", enum: ["webview", "headless"] },
+      },
+    },
+  },
+  {
+    name: "browser_get_cookies",
+    description: "Read cookies from the shared browser session used by both right-pane WebView and Headless browser.",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string" },
+        domain: { type: "string" },
+        name: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "browser_set_cookie",
+    description: "Set a cookie in the shared browser session (immediately visible to both WebView and Headless tabs).",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string" },
+        name: { type: "string" },
+        value: { type: "string" },
+        domain: { type: "string" },
+        path: { type: "string" },
+        secure: { type: "boolean" },
+        httpOnly: { type: "boolean" },
+        sameSite: { type: "string", enum: ["unspecified", "no_restriction", "lax", "strict"] },
+        expirationDate: { type: "number" },
+      },
+      required: ["url", "name", "value"],
+    },
+  },
+  {
+    name: "browser_clear_cookies",
+    description: "Clear cookies (optionally scoped to a URL) or cache in the shared browser session.",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string" },
+        clearCache: { type: "boolean", default: false },
+      },
+    },
+  },
+  {
+    name: "browser_get_console_logs",
+    description: "Return recent browser console logs for a tab.",
+    parameters: {
+      type: "object",
+      properties: {
+        tabId: { type: "string" },
+        mode: { type: "string", enum: ["webview", "headless"] },
+        limit: { type: "number", default: 50 },
+      },
+    },
+  },
+  {
+    name: "browser_get_network_logs",
+    description: "Return recent HTTP/network requests captured via CDP for a tab.",
+    parameters: {
+      type: "object",
+      properties: {
+        tabId: { type: "string" },
+        mode: { type: "string", enum: ["webview", "headless"] },
+        limit: { type: "number", default: 50 },
+      },
+    },
+  },
+  {
+    name: "browser_get_session_info",
+    description: "Inspect shared browser session stats (partition, storage path, cookie count, cache size, active tabs).",
+    parameters: { type: "object", properties: {} },
+  },
+];
+
+const KEY_CODE_MAP: Record<string, { code: string; keyCode: number; text?: string }> = {
+  Enter: { code: "Enter", keyCode: 13, text: "\r" },
+  Tab: { code: "Tab", keyCode: 9 },
+  Escape: { code: "Escape", keyCode: 27 },
+  Backspace: { code: "Backspace", keyCode: 8 },
+  Delete: { code: "Delete", keyCode: 46 },
+  ArrowUp: { code: "ArrowUp", keyCode: 38 },
+  ArrowDown: { code: "ArrowDown", keyCode: 40 },
+  ArrowLeft: { code: "ArrowLeft", keyCode: 37 },
+  ArrowRight: { code: "ArrowRight", keyCode: 39 },
+  Space: { code: "Space", keyCode: 32, text: " " },
+};
+
+function normalizeUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "about:blank";
+  if (/^(https?|file|about|data):/i.test(trimmed)) return trimmed;
+  if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(trimmed)) {
+    return `http://${trimmed}`;
+  }
+  if (/^[\w-]+(\.[\w-]+)+([/?#].*)?$/.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
+}
+
+function makeTabId(mode: BrowserTabMode): string {
+  return `${mode === "headless" ? "hl" : "wv"}-${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 6)}`;
+}
+
+export class BrowserEngine {
+  private mainWindow: BrowserWindow;
+  private sharedSession: Session;
+  private tabs = new Map<string, InternalTab>();
+  private activeTabId: string | null = null;
+  private activeHeadlessTabId: string | null = null;
+  private mountedView: WebContentsView | null = null;
+  private viewVisible = false;
+  private lastBounds: BrowserBounds = { x: 0, y: 0, width: 0, height: 0 };
+  private stateListeners = new Set<(state: BrowserEngineSnapshot) => void>();
+
+  constructor(mainWindow: BrowserWindow) {
+    this.mainWindow = mainWindow;
+    this.sharedSession = session.fromPartition(SHARED_BROWSER_PARTITION, {
+      cache: true,
+    });
+
+    // Clean standard Chromium User-Agent so sites do not reject Electron UA strings
+    const rawUA = this.sharedSession.getUserAgent();
+    const cleanUA = rawUA
+      .replace(/\s+Electron\/[\d.]+/g, "")
+      .replace(/\s+zero-agent\/[\d.]+/gi, "");
+    this.sharedSession.setUserAgent(cleanUA);
+  }
+
+  onStateChange(listener: (state: BrowserEngineSnapshot) => void): () => void {
+    this.stateListeners.add(listener);
+    return () => this.stateListeners.delete(listener);
+  }
+
+  private emitState() {
+    const snapshot = this.getSnapshot();
+    for (const listener of this.stateListeners) {
+      listener(snapshot);
+    }
+  }
+
+  getToolDefinitions(): BrowserToolDefinition[] {
+    return BROWSER_TOOL_DEFINITIONS;
+  }
+
+  getSnapshot(): BrowserEngineSnapshot {
+    const tabs: BrowserTabPublicState[] = Array.from(this.tabs.values()).map((t) => ({
+      id: t.id,
+      mode: t.mode,
+      url: t.url,
+      title: t.title,
+      favicon: t.favicon,
+      loading: t.loading,
+      canGoBack: t.canGoBack,
+      canGoForward: t.canGoForward,
+      lastScreenshot: t.lastScreenshot,
+      createdAt: t.createdAt,
+    }));
+
+    return {
+      partition: SHARED_BROWSER_PARTITION,
+      activeTabId: this.activeTabId,
+      activeHeadlessTabId: this.activeHeadlessTabId,
+      viewAttached: this.viewVisible && this.mountedView !== null,
+      tabs,
+    };
+  }
+
+  async getSessionInfo(): Promise<BrowserSessionInfo> {
+    const cookies = await this.sharedSession.cookies.get({});
+    const cacheSizeBytes = await this.sharedSession.getCacheSize();
+    const storagePath =
+      this.sharedSession.getStoragePath() ||
+      path.join(app.getPath("userData"), "Partitions", "zero-browser");
+
+    let webviewTabCount = 0;
+    let headlessTabCount = 0;
+    for (const tab of this.tabs.values()) {
+      if (tab.mode === "webview") webviewTabCount += 1;
+      else headlessTabCount += 1;
+    }
+
+    return {
+      partition: SHARED_BROWSER_PARTITION,
+      storagePath,
+      cookieCount: cookies.length,
+      cacheSizeBytes,
+      webviewTabCount,
+      headlessTabCount,
+    };
+  }
+
+  createTab(mode: BrowserTabMode = "webview", initialUrl?: string): InternalTab {
+    const id = makeTabId(mode);
+    let view: WebContentsView | undefined;
+    let headlessWindow: BrowserWindow | undefined;
+    let wc: WebContents;
+
+    if (mode === "webview") {
+      view = new WebContentsView({
+        webPreferences: {
+          partition: SHARED_BROWSER_PARTITION,
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+          spellcheck: true,
+        },
+      });
+      wc = view.webContents;
+    } else {
+      headlessWindow = new BrowserWindow({
+        show: false,
+        width: 1280,
+        height: 800,
+        webPreferences: {
+          partition: SHARED_BROWSER_PARTITION,
+          offscreen: true,
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+          backgroundThrottling: false,
+        },
+      });
+      wc = headlessWindow.webContents;
+    }
+
+    const tab: InternalTab = {
+      id,
+      mode,
+      view,
+      headlessWindow,
+      webContents: wc,
+      url: initialUrl ? normalizeUrl(initialUrl) : "about:blank",
+      title: mode === "headless" ? "Headless Tab" : "New Tab",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+      debuggerAttached: false,
+      consoleLogs: [],
+      networkLogs: [],
+      createdAt: Date.now(),
+    };
+
+    // Route window.open / target="_blank" into a new tab of the same mode on the shared session
+    wc.setWindowOpenHandler(({ url }) => {
+      if (url && url !== "about:blank") {
+        const opened = this.createTab(mode, url);
+        if (mode === "webview") {
+          this.switchTab(opened.id);
+        }
+      }
+      return { action: "deny" };
+    });
+
+    const syncMeta = () => {
+      if (wc.isDestroyed()) return;
+      tab.url = wc.getURL() || tab.url;
+      tab.title = wc.getTitle() || tab.url || (mode === "headless" ? "Headless Tab" : "New Tab");
+      tab.canGoBack = wc.navigationHistory.canGoBack();
+      tab.canGoForward = wc.navigationHistory.canGoForward();
+      this.emitState();
+    };
+
+    wc.on("did-start-loading", () => {
+      tab.loading = true;
+      this.emitState();
+    });
+
+    wc.on("did-stop-loading", () => {
+      tab.loading = false;
+      syncMeta();
+    });
+
+    wc.on("did-navigate", syncMeta);
+    wc.on("did-navigate-in-page", syncMeta);
+    wc.on("page-title-updated", (_e, title) => {
+      tab.title = title;
+      this.emitState();
+    });
+    wc.on("page-favicon-updated", (_e, favicons) => {
+      tab.favicon = favicons[0];
+      this.emitState();
+    });
+    wc.on("console-message", (event) => {
+      tab.consoleLogs.push({
+        level: String(event.level),
+        text: event.message,
+        timestamp: Date.now(),
+      });
+      if (tab.consoleLogs.length > 200) {
+        tab.consoleLogs.splice(0, tab.consoleLogs.length - 200);
+      }
+    });
+
+    this.tabs.set(id, tab);
+
+    if (mode === "webview") {
+      this.activeTabId = id;
+      this.syncMountedView();
+    } else {
+      this.activeHeadlessTabId = id;
+      if (!this.activeTabId) {
+        this.activeTabId = id;
+      }
+    }
+
+    if (initialUrl && initialUrl !== "about:blank") {
+      void wc.loadURL(normalizeUrl(initialUrl)).catch(() => {});
+    }
+
+    this.emitState();
+    return tab;
+  }
+
+  closeTab(tabId: string): boolean {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return false;
+
+    if (tab.view && this.mountedView === tab.view) {
+      this.unmountCurrentView();
+    }
+
+    try {
+      if (!tab.webContents.isDestroyed()) {
+        if (tab.debuggerAttached) {
+          tab.webContents.debugger.detach();
+        }
+        if (tab.headlessWindow && !tab.headlessWindow.isDestroyed()) {
+          tab.headlessWindow.destroy();
+        } else {
+          tab.webContents.close();
+        }
+      }
+    } catch {
+      // Ignore already-destroyed webContents
+    }
+
+    this.tabs.delete(tabId);
+
+    if (this.activeTabId === tabId) {
+      const nextWebview = Array.from(this.tabs.values()).find((t) => t.mode === "webview");
+      const nextAny = Array.from(this.tabs.values())[0];
+      this.activeTabId = nextWebview?.id ?? nextAny?.id ?? null;
+    }
+
+    if (this.activeHeadlessTabId === tabId) {
+      const nextHeadless = Array.from(this.tabs.values()).find((t) => t.mode === "headless");
+      this.activeHeadlessTabId = nextHeadless?.id ?? null;
+    }
+
+    this.syncMountedView();
+    this.emitState();
+    return true;
+  }
+
+  switchTab(tabId: string): boolean {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return false;
+    this.activeTabId = tab.id;
+    if (tab.mode === "headless") {
+      this.activeHeadlessTabId = tab.id;
+    }
+    this.syncMountedView();
+    this.emitState();
+    return true;
+  }
+
+  attachView(bounds: BrowserBounds) {
+    this.viewVisible = true;
+    this.lastBounds = {
+      x: Math.round(bounds.x),
+      y: Math.round(bounds.y),
+      width: Math.max(0, Math.round(bounds.width)),
+      height: Math.max(0, Math.round(bounds.height)),
+    };
+
+    // Ensure at least one visible webview tab exists when user opens the browser pane
+    if (!this.activeTabId) {
+      this.createTab("webview", "https://example.com");
+    }
+
+    this.syncMountedView();
+    this.emitState();
+  }
+
+  setBounds(bounds: BrowserBounds) {
+    this.lastBounds = {
+      x: Math.round(bounds.x),
+      y: Math.round(bounds.y),
+      width: Math.max(0, Math.round(bounds.width)),
+      height: Math.max(0, Math.round(bounds.height)),
+    };
+    if (this.viewVisible && this.mountedView) {
+      if (this.lastBounds.width < 24 || this.lastBounds.height < 24) {
+        this.unmountCurrentView();
+      } else {
+        this.mountedView.setBounds(this.lastBounds);
+      }
+    } else if (this.viewVisible && this.lastBounds.width >= 24 && this.lastBounds.height >= 24) {
+      this.syncMountedView();
+    }
+  }
+
+  detachView() {
+    this.viewVisible = false;
+    this.unmountCurrentView();
+    this.emitState();
+  }
+
+  private unmountCurrentView() {
+    if (this.mountedView && !this.mainWindow.isDestroyed()) {
+      try {
+        this.mainWindow.contentView.removeChildView(this.mountedView);
+      } catch {
+        // Ignore if not currently attached
+      }
+    }
+    this.mountedView = null;
+  }
+
+  private syncMountedView() {
+    if (this.mainWindow.isDestroyed()) return;
+    if (!this.viewVisible || this.lastBounds.width < 24 || this.lastBounds.height < 24) {
+      this.unmountCurrentView();
+      return;
+    }
+
+    const active = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+    if (!active || active.mode !== "webview" || !active.view) {
+      this.unmountCurrentView();
+      return;
+    }
+
+    if (this.mountedView !== active.view) {
+      this.unmountCurrentView();
+      this.mainWindow.contentView.addChildView(active.view);
+      this.mountedView = active.view;
+    }
+    this.mountedView.setBounds(this.lastBounds);
+  }
+
+  toggleDevTools(tabId?: string) {
+    const tab = this.resolveTab(tabId);
+    if (!tab || tab.webContents.isDestroyed()) return;
+    if (tab.webContents.isDevToolsOpened()) {
+      tab.webContents.closeDevTools();
+    } else {
+      tab.webContents.openDevTools({ mode: "detach" });
+    }
+  }
+
+  private resolveTab(tabId?: string, preferredMode?: BrowserTabMode): InternalTab {
+    if (tabId) {
+      const exact = this.tabs.get(tabId);
+      if (exact) return exact;
+      throw new Error(`Browser tab not found: ${tabId}`);
+    }
+
+    if (preferredMode === "headless") {
+      if (this.activeHeadlessTabId && this.tabs.has(this.activeHeadlessTabId)) {
+        return this.tabs.get(this.activeHeadlessTabId)!;
+      }
+      const existing = Array.from(this.tabs.values()).find((t) => t.mode === "headless");
+      if (existing) return existing;
+      return this.createTab("headless");
+    }
+
+    if (preferredMode === "webview") {
+      const active = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+      if (active && active.mode === "webview") return active;
+      const existing = Array.from(this.tabs.values()).find((t) => t.mode === "webview");
+      if (existing) return existing;
+      return this.createTab("webview");
+    }
+
+    if (this.activeTabId && this.tabs.has(this.activeTabId)) {
+      return this.tabs.get(this.activeTabId)!;
+    }
+    return this.createTab("headless");
+  }
+
+  private async ensureDebugger(tab: InternalTab): Promise<void> {
+    if (tab.webContents.isDestroyed()) {
+      throw new Error("Target browser tab has been closed");
+    }
+    if (tab.debuggerAttached && tab.webContents.debugger.isAttached()) {
+      return;
+    }
+
+    const dbg = tab.webContents.debugger;
+    if (!dbg.isAttached()) {
+      dbg.attach("1.3");
+    }
+    tab.debuggerAttached = true;
+
+    dbg.removeAllListeners("detach");
+    dbg.removeAllListeners("message");
+
+    dbg.on("detach", () => {
+      tab.debuggerAttached = false;
+    });
+
+    dbg.on("message", (_event, method, params) => {
+      if (method === "Network.requestWillBeSent") {
+        tab.networkLogs.push({
+          requestId: String(params.requestId || ""),
+          url: String(params.request?.url || ""),
+          method: String(params.request?.method || "GET"),
+          resourceType: params.type ? String(params.type) : undefined,
+          timestamp: Date.now(),
+        });
+        if (tab.networkLogs.length > 200) {
+          tab.networkLogs.splice(0, tab.networkLogs.length - 200);
+        }
+      } else if (method === "Network.responseReceived") {
+        const reqId = String(params.requestId || "");
+        const item = [...tab.networkLogs].reverse().find((n) => n.requestId === reqId);
+        if (item) {
+          item.status = Number(params.response?.status ?? 0);
+        }
+      } else if (method === "Network.loadingFailed") {
+        const reqId = String(params.requestId || "");
+        const item = [...tab.networkLogs].reverse().find((n) => n.requestId === reqId);
+        if (item) {
+          item.failed = true;
+          item.errorText = String(params.errorText || "failed");
+        }
+      }
+    });
+
+    const withTimeout = <T,>(p: Promise<T>, ms: number): Promise<T | null> =>
+      Promise.race([
+        p.catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), ms)),
+      ]);
+
+    await withTimeout(dbg.sendCommand("Page.enable"), 2000);
+    await withTimeout(dbg.sendCommand("Runtime.enable"), 2000);
+    await withTimeout(dbg.sendCommand("Network.enable"), 2000);
+  }
+
+  private async sendCDP<T = Record<string, unknown>>(
+    tab: InternalTab,
+    method: string,
+    params?: Record<string, unknown>
+  ): Promise<T> {
+    await this.ensureDebugger(tab);
+    return (await tab.webContents.debugger.sendCommand(method, params || {})) as T;
+  }
+
+  private async evalInPage<T = unknown>(
+    tab: InternalTab,
+    expression: string,
+    awaitPromise = true
+  ): Promise<T> {
+    const res = await this.sendCDP<{
+      result?: { value?: T; description?: string; type?: string };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(tab, "Runtime.evaluate", {
+      expression,
+      returnByValue: true,
+      awaitPromise,
+      userGesture: true,
+    });
+
+    if (res.exceptionDetails) {
+      const msg =
+        res.exceptionDetails.exception?.description ||
+        res.exceptionDetails.text ||
+        "Evaluation error";
+      throw new Error(msg);
+    }
+    return res.result?.value as T;
+  }
+
+  async navigateTab(
+    url: string,
+    tabId?: string,
+    mode?: BrowserTabMode,
+    timeoutMs = 20000
+  ): Promise<{ tabId: string; mode: BrowserTabMode; url: string; title: string }> {
+    const tab = this.resolveTab(tabId, mode);
+    const normalized = normalizeUrl(url);
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          resolve(); // Return current partial state on slow pages rather than crashing
+        }
+      }, timeoutMs);
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+
+      const onFail = (_e: unknown, code: number, desc: string, _url: string, isMainFrame: boolean) => {
+        if (!isMainFrame || code === -3) return; // Ignore subframes & ERR_ABORTED redirects
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(`Navigation failed (${code}): ${desc}`));
+      };
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (!tab.webContents.isDestroyed()) {
+          tab.webContents.removeListener("did-finish-load", finish);
+          tab.webContents.removeListener("did-fail-load", onFail);
+        }
+      };
+
+      tab.webContents.once("did-finish-load", finish);
+      tab.webContents.on("did-fail-load", onFail);
+
+      tab.webContents.loadURL(normalized).catch((err) => {
+        if (String(err).includes("ERR_ABORTED")) return;
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      });
+    });
+
+    // Attach CDP debugger once the renderer process is live so network/DOM tools are ready
+    await this.ensureDebugger(tab).catch(() => {});
+
+    tab.url = tab.webContents.getURL() || normalized;
+    tab.title = tab.webContents.getTitle() || tab.url;
+    this.emitState();
+
+    return {
+      tabId: tab.id,
+      mode: tab.mode,
+      url: tab.url,
+      title: tab.title,
+    };
+  }
+
+  async captureScreenshot(
+    tab: InternalTab,
+    options?: { fullPage?: boolean; format?: "png" | "jpeg"; quality?: number }
+  ): Promise<{ dataUrl: string; format: string; byteLength: number }> {
+    const format = options?.format === "jpeg" ? "jpeg" : "png";
+    const quality = options?.quality ?? 85;
+
+    let buf: Buffer | null = null;
+    if (options?.fullPage) {
+      try {
+        const params: Record<string, unknown> = { format, captureBeyondViewport: true };
+        if (format === "jpeg") params.quality = quality;
+        const res = await Promise.race([
+          this.sendCDP<{ data: string }>(tab, "Page.captureScreenshot", params),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+        ]);
+        if (res?.data) {
+          buf = Buffer.from(res.data, "base64");
+        }
+      } catch {
+        // Fallback to native capturePage below
+      }
+    }
+
+    if (!buf) {
+      const image = await tab.webContents.capturePage();
+      buf = format === "jpeg" ? image.toJPEG(quality) : image.toPNG();
+    }
+
+    const dataUrl = `data:image/${format};base64,${buf.toString("base64")}`;
+    tab.lastScreenshot = dataUrl;
+    this.emitState();
+    return {
+      dataUrl,
+      format,
+      byteLength: buf.byteLength,
+    };
+  }
+
+  private async resolveElementCenter(
+    tab: InternalTab,
+    target: { ref?: string; selector?: string; x?: number; y?: number }
+  ): Promise<{ x: number; y: number; tag?: string; text?: string }> {
+    if (typeof target.x === "number" && typeof target.y === "number") {
+      return { x: target.x, y: target.y };
+    }
+
+    const selector = target.ref
+      ? `[data-zero-ref="${target.ref.replace(/"/g, '\\"')}"]`
+      : target.selector;
+    if (!selector) {
+      throw new Error("Provide ref, selector, or (x, y) coordinates");
+    }
+
+    const info = await this.evalInPage<{
+      found: boolean;
+      x: number;
+      y: number;
+      tag?: string;
+      text?: string;
+    }>(
+      tab,
+      `(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return { found: false, x: 0, y: 0 };
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        const rect = el.getBoundingClientRect();
+        return {
+          found: true,
+          x: Math.round(rect.left + rect.width / 2),
+          y: Math.round(rect.top + rect.height / 2),
+          tag: el.tagName.toLowerCase(),
+          text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 80)
+        };
+      })()`,
+      false
+    );
+
+    if (!info?.found) {
+      throw new Error(`Element not found for ${target.ref ? `ref "${target.ref}"` : `selector "${selector}"`}`);
+    }
+    return { x: info.x, y: info.y, tag: info.tag, text: info.text };
+  }
+
+  async executeTool(
+    name: string,
+    args: Record<string, unknown> = {}
+  ): Promise<BrowserToolResult> {
+    const start = Date.now();
+    const tabId = typeof args.tabId === "string" ? args.tabId : undefined;
+    const mode =
+      args.mode === "webview" || args.mode === "headless" ? args.mode : undefined;
+
+    try {
+      switch (name) {
+        case "browser_navigate": {
+          const url = String(args.url || "");
+          if (!url) throw new Error("url is required");
+          const res = await this.navigateTab(
+            url,
+            tabId,
+            mode,
+            typeof args.timeoutMs === "number" ? args.timeoutMs : 20000
+          );
+          return { ok: true, tool: name, tabId: res.tabId, mode: res.mode, data: res, durationMs: Date.now() - start };
+        }
+
+        case "browser_new_tab": {
+          const targetMode = mode ?? "webview";
+          const initialUrl = typeof args.url === "string" ? args.url : undefined;
+          const tab = this.createTab(targetMode);
+          if (initialUrl) {
+            await this.navigateTab(initialUrl, tab.id, targetMode);
+          }
+          return {
+            ok: true,
+            tool: name,
+            tabId: tab.id,
+            mode: tab.mode,
+            data: { tabId: tab.id, mode: tab.mode, url: tab.url, title: tab.title },
+            durationMs: Date.now() - start,
+          };
+        }
+
+        case "browser_close_tab": {
+          const target = String(args.tabId || "");
+          const closed = this.closeTab(target);
+          return { ok: closed, tool: name, tabId: target, data: { closed }, durationMs: Date.now() - start };
+        }
+
+        case "browser_list_tabs": {
+          const snap = this.getSnapshot();
+          const tabs = mode ? snap.tabs.filter((t) => t.mode === mode) : snap.tabs;
+          return {
+            ok: true,
+            tool: name,
+            data: {
+              partition: snap.partition,
+              activeTabId: snap.activeTabId,
+              activeHeadlessTabId: snap.activeHeadlessTabId,
+              tabs: tabs.map(({ lastScreenshot: _omit, ...rest }) => rest),
+            },
+            durationMs: Date.now() - start,
+          };
+        }
+
+        case "browser_switch_tab": {
+          const target = String(args.tabId || "");
+          const ok = this.switchTab(target);
+          return { ok, tool: name, tabId: target, data: { activeTabId: this.activeTabId }, durationMs: Date.now() - start };
+        }
+
+        case "browser_back": {
+          const tab = this.resolveTab(tabId, mode);
+          if (tab.webContents.navigationHistory.canGoBack()) {
+            tab.webContents.navigationHistory.goBack();
+          }
+          return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { url: tab.webContents.getURL() }, durationMs: Date.now() - start };
+        }
+
+        case "browser_forward": {
+          const tab = this.resolveTab(tabId, mode);
+          if (tab.webContents.navigationHistory.canGoForward()) {
+            tab.webContents.navigationHistory.goForward();
+          }
+          return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { url: tab.webContents.getURL() }, durationMs: Date.now() - start };
+        }
+
+        case "browser_reload": {
+          const tab = this.resolveTab(tabId, mode);
+          tab.webContents.reload();
+          return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { url: tab.webContents.getURL() }, durationMs: Date.now() - start };
+        }
+
+        case "browser_snapshot": {
+          const tab = this.resolveTab(tabId, mode);
+          const maxElements = typeof args.maxElements === "number" ? args.maxElements : 120;
+          const maxTextLength = typeof args.maxTextLength === "number" ? args.maxTextLength : 5000;
+
+          const data = await this.evalInPage(
+            tab,
+            `(() => {
+              const interactiveSelector = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="tab"], [role="menuitem"], [contenteditable="true"]';
+              document.querySelectorAll('[data-zero-ref]').forEach(el => el.removeAttribute('data-zero-ref'));
+              const nodes = Array.from(document.querySelectorAll(interactiveSelector));
+              const elements = [];
+              let idx = 1;
+              for (const el of nodes) {
+                if (elements.length >= ${maxElements}) break;
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+                const rect = el.getBoundingClientRect();
+                if (rect.width < 2 || rect.height < 2) continue;
+                const ref = 'e' + (idx++);
+                el.setAttribute('data-zero-ref', ref);
+                const tag = el.tagName.toLowerCase();
+                const type = el.getAttribute('type') || undefined;
+                const role = el.getAttribute('role') || undefined;
+                const label = (
+                  el.getAttribute('aria-label') ||
+                  el.getAttribute('placeholder') ||
+                  el.innerText ||
+                  el.getAttribute('title') ||
+                  ''
+                ).replace(/\\s+/g, ' ').trim().slice(0, 100);
+                const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 180) : undefined;
+                const value = ('value' in el && typeof el.value === 'string' && type !== 'password')
+                  ? el.value.slice(0, 80)
+                  : undefined;
+                elements.push({
+                  ref,
+                  tag,
+                  type,
+                  role,
+                  label,
+                  href,
+                  value,
+                  bounds: {
+                    x: Math.round(rect.left),
+                    y: Math.round(rect.top),
+                    w: Math.round(rect.width),
+                    h: Math.round(rect.height),
+                  }
+                });
+              }
+              const text = (document.body?.innerText || '')
+                .replace(/\\n{3,}/g, '\\n\\n')
+                .trim()
+                .slice(0, ${maxTextLength});
+              return {
+                url: location.href,
+                title: document.title,
+                viewport: { width: window.innerWidth, height: window.innerHeight },
+                elementCount: elements.length,
+                elements,
+                text,
+              };
+            })()`,
+            false
+          );
+
+          return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data, durationMs: Date.now() - start };
+        }
+
+        case "browser_click": {
+          const tab = this.resolveTab(tabId, mode);
+          const pos = await this.resolveElementCenter(tab, {
+            ref: typeof args.ref === "string" ? args.ref : undefined,
+            selector: typeof args.selector === "string" ? args.selector : undefined,
+            x: typeof args.x === "number" ? args.x : undefined,
+            y: typeof args.y === "number" ? args.y : undefined,
+          });
+          const button =
+            args.button === "right" || args.button === "middle" ? args.button : "left";
+          const clickCount = typeof args.clickCount === "number" ? args.clickCount : 1;
+
+          await this.sendCDP(tab, "Input.dispatchMouseEvent", {
+            type: "mouseMoved",
+            x: pos.x,
+            y: pos.y,
+          });
+          await this.sendCDP(tab, "Input.dispatchMouseEvent", {
+            type: "mousePressed",
+            x: pos.x,
+            y: pos.y,
+            button,
+            clickCount,
+          });
+          await this.sendCDP(tab, "Input.dispatchMouseEvent", {
+            type: "mouseReleased",
+            x: pos.x,
+            y: pos.y,
+            button,
+            clickCount,
+          });
+
+          return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: pos, durationMs: Date.now() - start };
+        }
+
+        case "browser_type": {
+          const tab = this.resolveTab(tabId, mode);
+          const text = String(args.text ?? "");
+          if (args.ref || args.selector) {
+            const pos = await this.resolveElementCenter(tab, {
+              ref: typeof args.ref === "string" ? args.ref : undefined,
+              selector: typeof args.selector === "string" ? args.selector : undefined,
+            });
+            await this.sendCDP(tab, "Input.dispatchMouseEvent", {
+              type: "mousePressed",
+              x: pos.x,
+              y: pos.y,
+              button: "left",
+              clickCount: 1,
+            });
+            await this.sendCDP(tab, "Input.dispatchMouseEvent", {
+              type: "mouseReleased",
+              x: pos.x,
+              y: pos.y,
+              button: "left",
+              clickCount: 1,
+            });
+          }
+
+          if (args.clear) {
+            await this.evalInPage(
+              tab,
+              `(() => {
+                const el = document.activeElement;
+                if (el && ('value' in el)) {
+                  el.value = '';
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+              })()`,
+              false
+            );
+          }
+
+          if (text.length > 0) {
+            await this.sendCDP(tab, "Input.insertText", { text });
+          }
+
+          if (args.pressEnter) {
+            await this.sendCDP(tab, "Input.dispatchKeyEvent", {
+              type: "keyDown",
+              key: "Enter",
+              code: "Enter",
+              windowsVirtualKeyCode: 13,
+              text: "\r",
+            });
+            await this.sendCDP(tab, "Input.dispatchKeyEvent", {
+              type: "keyUp",
+              key: "Enter",
+              code: "Enter",
+              windowsVirtualKeyCode: 13,
+            });
+          }
+
+          return {
+            ok: true,
+            tool: name,
+            tabId: tab.id,
+            mode: tab.mode,
+            data: { typedLength: text.length, pressEnter: Boolean(args.pressEnter) },
+            durationMs: Date.now() - start,
+          };
+        }
+
+        case "browser_press_key": {
+          const tab = this.resolveTab(tabId, mode);
+          const key = String(args.key || "Enter");
+          const mapped = KEY_CODE_MAP[key];
+          await this.sendCDP(tab, "Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key,
+            code: mapped?.code || key,
+            windowsVirtualKeyCode: mapped?.keyCode || 0,
+            text: mapped?.text || (key.length === 1 ? key : undefined),
+          });
+          await this.sendCDP(tab, "Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key,
+            code: mapped?.code || key,
+            windowsVirtualKeyCode: mapped?.keyCode || 0,
+          });
+          return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { key }, durationMs: Date.now() - start };
+        }
+
+        case "browser_scroll": {
+          const tab = this.resolveTab(tabId, mode);
+          const direction = String(args.direction || "down");
+          const amount = typeof args.amount === "number" ? args.amount : 500;
+          const dx = direction === "right" ? amount : direction === "left" ? -amount : 0;
+          const dy = direction === "down" ? amount : direction === "up" ? -amount : 0;
+          const selector = typeof args.selector === "string" ? args.selector : null;
+
+          const scrollState = await this.evalInPage(
+            tab,
+            `(() => {
+              const target = ${selector ? `document.querySelector(${JSON.stringify(selector)})` : "null"};
+              if (target) {
+                target.scrollBy(${dx}, ${dy});
+                return { scrollLeft: target.scrollLeft, scrollTop: target.scrollTop };
+              }
+              window.scrollBy(${dx}, ${dy});
+              return { scrollX: window.scrollX, scrollY: window.scrollY };
+            })()`,
+            false
+          );
+          return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: scrollState, durationMs: Date.now() - start };
+        }
+
+        case "browser_wait": {
+          const tab = this.resolveTab(tabId, mode);
+          if (typeof args.ms === "number" && !args.selector && !args.text) {
+            const capped = Math.min(30000, Math.max(0, args.ms));
+            await new Promise((r) => setTimeout(r, capped));
+            return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { waitedMs: capped }, durationMs: Date.now() - start };
+          }
+          const timeoutMs = typeof args.timeoutMs === "number" ? args.timeoutMs : 10000;
+          const selector = typeof args.selector === "string" ? args.selector : null;
+          const text = typeof args.text === "string" ? args.text : null;
+          const deadline = Date.now() + timeoutMs;
+
+          while (Date.now() < deadline) {
+            const matched = await this.evalInPage<boolean>(
+              tab,
+              `(() => {
+                if (${selector ? "true" : "false"} && !document.querySelector(${JSON.stringify(selector)})) return false;
+                if (${text ? "true" : "false"} && !(document.body?.innerText || '').includes(${JSON.stringify(text)})) return false;
+                return true;
+              })()`,
+              false
+            );
+            if (matched) {
+              return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { matched: true }, durationMs: Date.now() - start };
+            }
+            await new Promise((r) => setTimeout(r, 150));
+          }
+          throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+        }
+
+        case "browser_evaluate": {
+          const tab = this.resolveTab(tabId, mode);
+          const expression = String(args.expression || "");
+          const result = await this.evalInPage(tab, expression, args.awaitPromise !== false);
+          return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { result }, durationMs: Date.now() - start };
+        }
+
+        case "browser_screenshot": {
+          const tab = this.resolveTab(tabId, mode);
+          const shot = await this.captureScreenshot(tab, {
+            fullPage: Boolean(args.fullPage),
+            format: args.format === "jpeg" ? "jpeg" : "png",
+            quality: typeof args.quality === "number" ? args.quality : 85,
+          });
+          return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: shot, durationMs: Date.now() - start };
+        }
+
+        case "browser_get_cookies": {
+          const filter: Electron.CookiesGetFilter = {};
+          if (typeof args.url === "string" && args.url) filter.url = args.url;
+          if (typeof args.domain === "string" && args.domain) filter.domain = args.domain;
+          if (typeof args.name === "string" && args.name) filter.name = args.name;
+          const cookies: Cookie[] = await this.sharedSession.cookies.get(filter);
+          return {
+            ok: true,
+            tool: name,
+            data: { partition: SHARED_BROWSER_PARTITION, count: cookies.length, cookies },
+            durationMs: Date.now() - start,
+          };
+        }
+
+        case "browser_set_cookie": {
+          const details: CookiesSetDetails = {
+            url: String(args.url || ""),
+            name: String(args.name || ""),
+            value: String(args.value ?? ""),
+            domain: typeof args.domain === "string" ? args.domain : undefined,
+            path: typeof args.path === "string" ? args.path : "/",
+            secure: typeof args.secure === "boolean" ? args.secure : undefined,
+            httpOnly: typeof args.httpOnly === "boolean" ? args.httpOnly : undefined,
+            sameSite:
+              args.sameSite === "unspecified" ||
+              args.sameSite === "no_restriction" ||
+              args.sameSite === "lax" ||
+              args.sameSite === "strict"
+                ? args.sameSite
+                : undefined,
+            expirationDate:
+              typeof args.expirationDate === "number" ? args.expirationDate : undefined,
+          };
+          await this.sharedSession.cookies.set(details);
+          return {
+            ok: true,
+            tool: name,
+            data: { partition: SHARED_BROWSER_PARTITION, set: details.name, url: details.url },
+            durationMs: Date.now() - start,
+          };
+        }
+
+        case "browser_clear_cookies": {
+          if (typeof args.url === "string" && args.url) {
+            const cookies = await this.sharedSession.cookies.get({ url: args.url });
+            for (const c of cookies) {
+              await this.sharedSession.cookies.remove(args.url, c.name);
+            }
+          } else {
+            await this.sharedSession.clearStorageData({ storages: ["cookies"] });
+          }
+          if (args.clearCache) {
+            await this.sharedSession.clearCache();
+          }
+          return {
+            ok: true,
+            tool: name,
+            data: { partition: SHARED_BROWSER_PARTITION, cleared: true, clearCache: Boolean(args.clearCache) },
+            durationMs: Date.now() - start,
+          };
+        }
+
+        case "browser_get_console_logs": {
+          const tab = this.resolveTab(tabId, mode);
+          const limit = typeof args.limit === "number" ? args.limit : 50;
+          return {
+            ok: true,
+            tool: name,
+            tabId: tab.id,
+            mode: tab.mode,
+            data: { logs: tab.consoleLogs.slice(-limit) },
+            durationMs: Date.now() - start,
+          };
+        }
+
+        case "browser_get_network_logs": {
+          const tab = this.resolveTab(tabId, mode);
+          const limit = typeof args.limit === "number" ? args.limit : 50;
+          return {
+            ok: true,
+            tool: name,
+            tabId: tab.id,
+            mode: tab.mode,
+            data: { requests: tab.networkLogs.slice(-limit) },
+            durationMs: Date.now() - start,
+          };
+        }
+
+        case "browser_get_session_info": {
+          const info = await this.getSessionInfo();
+          return { ok: true, tool: name, data: info, durationMs: Date.now() - start };
+        }
+
+        default:
+          return {
+            ok: false,
+            tool: name,
+            error: `Unknown browser tool: ${name}`,
+            durationMs: Date.now() - start,
+          };
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        tool: name,
+        tabId,
+        mode,
+        error: error instanceof Error ? error.message : String(error),
+        durationMs: Date.now() - start,
+      };
+    }
+  }
+
+  async clearSharedSessionData(options: { cookies?: boolean; cache?: boolean }): Promise<BrowserSessionInfo> {
+    if (options.cookies) {
+      await this.sharedSession.clearStorageData({
+        storages: ["cookies", "localstorage", "indexdb", "serviceworkers", "cachestorage"],
+      });
+    }
+    if (options.cache) {
+      await this.sharedSession.clearCache();
+    }
+    return this.getSessionInfo();
+  }
+
+  dispose() {
+    this.unmountCurrentView();
+    for (const id of Array.from(this.tabs.keys())) {
+      this.closeTab(id);
+    }
+  }
+}

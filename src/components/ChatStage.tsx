@@ -1,0 +1,334 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowRight,
+  Check,
+  Copy,
+  FileCode2,
+  Folder,
+  Server,
+} from "lucide-react";
+import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
+import type { AssistantMessage, UserMessage } from "../types/agent";
+import { Composer } from "./Composer";
+import { ZeroLogo } from "./Sidebar";
+import { AssistantBlockRenderer } from "./TimelineBlocks";
+import { buildTurnNavItems, TurnNavigator } from "./TurnNavigator";
+
+const UserTurn: React.FC<{ msg: UserMessage }> = ({ msg }) => {
+  const t = useI18n();
+  const [copied, setCopied] = useState(false);
+  const openFileInPane = useAppStore((s) => s.openFileInPane);
+
+  const handleCopy = async () => {
+    await navigator.clipboard.writeText(msg.content).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1400);
+  };
+
+  return (
+    <div className="group flex min-w-0 flex-col items-end">
+      <div className="relative max-w-[85%] min-w-0 break-words [overflow-wrap:anywhere] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-3 text-[13.5px] leading-relaxed text-[var(--text-primary)]">
+        {msg.attachments.length > 0 && (
+          <div className="mb-2 flex flex-wrap gap-1.5">
+            {msg.attachments.map((att) => (
+              <button
+                key={att.id}
+                type="button"
+                onClick={() => void openFileInPane(att.path)}
+                className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              >
+                <FileCode2 className="h-3 w-3 shrink-0" />
+                <span className="truncate">{att.path}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{msg.content}</div>
+      </div>
+      <div className="mt-1 flex items-center gap-1 pr-1 opacity-0 transition group-hover:opacity-100">
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+          <span>{copied ? t.common.copied : t.common.copy}</span>
+        </button>
+      </div>
+    </div>
+  );
+};
+
+const AssistantTurn: React.FC<{
+  msg: AssistantMessage;
+  conversationId: string;
+}> = ({ msg, conversationId }) => {
+  const t = useI18n();
+  const [copied, setCopied] = useState(false);
+
+  const fullText = msg.blocks
+    .filter((b) => b.kind === "text")
+    .map((b) => b.content)
+    .join("\n\n");
+
+  const handleCopy = async () => {
+    if (!fullText) return;
+    await navigator.clipboard.writeText(fullText).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1400);
+  };
+
+  return (
+    <div className="group w-full min-w-0">
+      <div className="mb-1.5 flex items-center gap-1.5">
+        <ZeroLogo className="h-4 w-4 opacity-85" />
+      </div>
+      <div className="w-full min-w-0">
+        {msg.blocks.length === 0 && msg.status === "streaming" && (
+          <div className="flex items-center gap-2 py-1 text-[12.5px] text-[var(--text-muted)]">
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--text-secondary)]" />
+            <span className="thinking-shimmer">{t.chat.preparing}</span>
+          </div>
+        )}
+
+        {msg.blocks.map((block) => (
+          <AssistantBlockRenderer
+            key={block.id}
+            block={block}
+            conversationId={conversationId}
+          />
+        ))}
+
+        {msg.status === "cancelled" && (
+          <div className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)]">
+            {t.chat.stoppedByUser}
+          </div>
+        )}
+
+        {msg.status === "error" && (
+          <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-[12.5px] text-rose-300">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+            <span>{msg.errorMessage || t.chat.genericError}</span>
+          </div>
+        )}
+
+        {msg.status === "done" && fullText && (
+          <div className="mt-2 flex items-center gap-2 opacity-0 transition group-hover:opacity-100">
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              {copied ? (
+                <Check className="h-3 w-3 text-emerald-400" />
+              ) : (
+                <Copy className="h-3 w-3" />
+              )}
+              <span>{copied ? t.common.copied : t.chat.copyResponse}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const ChatStage: React.FC = () => {
+  const t = useI18n();
+  const locale = useAppStore((s) => s.locale);
+  const conversations = useAppStore((s) => s.conversations);
+  const activeConversationId = useAppStore((s) => s.activeConversationId);
+  const workspace = useAppStore((s) => s.workspace);
+  const agentConfig = useAppStore((s) => s.agentConfig);
+  const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
+  const density = useAppStore((s) => s.density);
+
+  const activeConv = conversations.find((c) => c.id === activeConversationId);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const messageNodeRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const [showJumpDown, setShowJumpDown] = useState(false);
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+
+  const messages = activeConv?.messages ?? [];
+  const isEmpty = messages.length === 0;
+  const isZh = locale === "zh-CN";
+
+  const turns = useMemo(() => buildTurnNavItems(messages, isZh), [messages, isZh]);
+
+  const updateActiveTurnFromScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || turns.length === 0) return;
+    // Near bottom -> highlight latest turn
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 60) {
+      setActiveTurnId(turns[turns.length - 1].id);
+      return;
+    }
+    const containerTop = el.getBoundingClientRect().top;
+    const anchorLine = containerTop + Math.min(180, el.clientHeight * 0.3);
+    let currentId = turns[0].id;
+    for (const turn of turns) {
+      const node = messageNodeRefs.current[turn.anchorMessageId];
+      if (!node) continue;
+      if (node.getBoundingClientRect().top <= anchorLine) {
+        currentId = turn.id;
+      } else {
+        break;
+      }
+    }
+    setActiveTurnId(currentId);
+  }, [turns]);
+
+  const jumpToTurn = useCallback((anchorMessageId: string) => {
+    const node = messageNodeRefs.current[anchorMessageId];
+    if (!node) return;
+    setActiveTurnId(anchorMessageId);
+    node.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, []);
+
+  const hasConfiguredModel = Boolean(resolveConversationModel(activeConv, agentConfig));
+
+  // Always jump straight to the very bottom whenever opening or switching a conversation
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || isEmpty) return;
+    el.scrollTop = el.scrollHeight;
+    setShowJumpDown(false);
+    if (turns.length > 0) {
+      setActiveTurnId(turns[turns.length - 1].id);
+    }
+    const raf1 = requestAnimationFrame(() => {
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      }
+    });
+    const raf2 = setTimeout(() => {
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      }
+    }, 60);
+    return () => {
+      cancelAnimationFrame(raf1);
+      clearTimeout(raf2);
+    };
+  }, [activeConversationId, isEmpty]);
+
+  // Stick to bottom during live streaming unless user intentionally scrolled up
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom < 160) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages, activeConv?.liveFocus]);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowJumpDown(dist > 180);
+    updateActiveTurnFromScroll();
+  };
+
+  const scrollToBottom = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  };
+
+  return (
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)]">
+      {isEmpty ? (
+        <div className="flex flex-1 flex-col items-center justify-center overflow-x-hidden overflow-y-auto px-6 py-10">
+          <div className="w-full max-w-[540px] text-center">
+            <h1 className="text-[22px] font-medium tracking-tight text-[var(--text-primary)]">
+              {t.chat.welcomeTitle}
+            </h1>
+            <p className="mt-2 inline-flex items-center gap-1.5 text-[12px] text-[var(--text-muted)]">
+              <Folder className="h-3.5 w-3.5" />
+              <span>{workspace.name}</span>
+              <span className="opacity-50">·</span>
+              <span className="max-w-[340px] truncate font-mono">{workspace.path}</span>
+            </p>
+
+            {!hasConfiguredModel && (
+              <div className="mt-6">
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 py-2.5 text-[12.5px] text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+                >
+                  <Server className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>
+                    {isZh
+                      ? "先添加模型供应商并加载模型"
+                      : "Add a model provider and load models"}
+                  </span>
+                  <ArrowRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {/* Left-edge Dot Timeline Navigator with Hover Preview & Edge Auto-Scroll */}
+          <TurnNavigator
+            turns={turns}
+            activeTurnId={activeTurnId ?? turns[turns.length - 1]?.id ?? null}
+            conversationId={activeConversationId}
+            onSelectTurn={jumpToTurn}
+          />
+
+          <div
+            ref={scrollRef}
+            onScroll={handleScroll}
+            className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-6 py-6 sm:px-8"
+          >
+            <div
+              className={`mx-auto w-full min-w-0 max-w-[760px] ${
+                density === "compact" ? "space-y-4" : "space-y-6"
+              }`}
+            >
+              {messages.map((msg) => (
+                <div
+                  key={msg.id}
+                  ref={(el) => {
+                    messageNodeRefs.current[msg.id] = el;
+                  }}
+                  className="min-w-0 scroll-mt-4"
+                >
+                  {msg.role === "user" ? (
+                    <UserTurn msg={msg} />
+                  ) : (
+                    <AssistantTurn
+                      msg={msg}
+                      conversationId={activeConversationId}
+                    />
+                  )}
+                </div>
+              ))}
+              <div className="h-4" />
+            </div>
+          </div>
+
+          {showJumpDown && (
+            <button
+              type="button"
+              onClick={scrollToBottom}
+              className="absolute right-1/2 bottom-3 z-20 translate-x-1/2 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-2 text-[var(--text-secondary)] shadow-md transition hover:text-[var(--text-primary)]"
+              title={t.chat.jumpToLatest}
+              aria-label={t.chat.jumpToLatest}
+            >
+              <ArrowDown className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
+      <Composer />
+    </div>
+  );
+};

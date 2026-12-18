@@ -1,0 +1,496 @@
+import { app, type BrowserWindow } from "electron";
+import path from "node:path";
+import { AgentLoopEngine, type AgentLoopRunInput } from "./agent/agentLoop";
+import { ConfigStore } from "./agent/configStore";
+import { CORE_TOOL_SCHEMAS } from "./agent/coreTools";
+import { McpManager, type McpServerRecord, type McpServerStatus } from "./agent/mcpManager";
+import { fetchProviderModels } from "./agent/providerFetcher";
+import { SessionStore } from "./agent/sessionStore";
+import { SKILL_LAYER1_THRESHOLD, SkillStore } from "./agent/skillStore";
+import { TaskManager } from "./agent/taskManager";
+import type {
+  AgentConfig,
+  CallbackEnvelope,
+  ConfiguredModel,
+  FetchModelsResult,
+  LlmProvider,
+  ProviderConfig,
+  SkillRecord,
+} from "./agent/types";
+import type { BrowserEngine } from "./browserEngine";
+
+export const AGENT_EVENT_CHANNEL = "agent://event";
+export const SKILLS_CHANGED_CHANNEL = "agent://skills-changed";
+export const MCP_CHANGED_CHANNEL = "agent://mcp-changed";
+export const TASKS_CHANGED_CHANNEL = "agent://tasks-changed";
+export const RESUMABLE_CHANGED_CHANNEL = "agent://resumable-changed";
+
+export type AgentRunRequest = AgentLoopRunInput;
+
+/**
+ * Electron Main Process Agent Bridge hosting:
+ * - Real AgentLoopEngine (with 5 pinned core modules & LLM compaction)
+ * - Progressive-disclosure 3-layer SkillStore
+ * - Cross-session SessionStore (primary + subagent hierarchy)
+ * - TaskManager with session-scoped async callbacks & blocking `wait`
+ */
+export class AgentBridge {
+  private mainWindow: BrowserWindow;
+  private configStore: ConfigStore;
+  private skillStore: SkillStore;
+  private sessionStore: SessionStore;
+  private taskManager: TaskManager;
+  private mcpManager: McpManager;
+  private loopEngine: AgentLoopEngine;
+  private autoResumeTriggered = false;
+  private pendingApprovals = new Map<
+    string,
+    { conversationId: string; resolve: (decision: "approved" | "rejected") => void }
+  >();
+
+  constructor(mainWindow: BrowserWindow, browserEngine: BrowserEngine) {
+    this.mainWindow = mainWindow;
+    const storageDir = path.join(app.getPath("userData"), "zero-agent-data");
+    this.configStore = new ConfigStore(storageDir);
+    this.skillStore = new SkillStore(storageDir);
+    this.sessionStore = new SessionStore(storageDir);
+    // Any session still marked `running` on cold boot came from an unexpected crash/kill -> mark `interrupted`
+    // (strictly leaving `paused` / `user_paused` sessions untouched!)
+    this.sessionStore.markRunningAsInterrupted();
+    this.taskManager = new TaskManager((envelope) => this.handleAsyncCallback(envelope));
+    this.taskManager.onChange(() => this.notifyTasksChanged());
+    this.mcpManager = new McpManager(storageDir);
+    this.mcpManager.onChange(() => this.notifyMcpChanged());
+    // Best-effort auto-connect enabled MCP servers in background so native tools are ready immediately
+    void this.mcpManager.connectAllEnabled();
+    this.loopEngine = new AgentLoopEngine({
+      configStore: this.configStore,
+      skillStore: this.skillStore,
+      sessionStore: this.sessionStore,
+      browserEngine,
+      taskManager: this.taskManager,
+      mcpManager: this.mcpManager,
+    });
+  }
+
+  prepareShutdown() {
+    this.loopEngine.prepareShutdown();
+  }
+
+  dispose() {
+    this.loopEngine.prepareShutdown();
+    this.taskManager.disposeAll();
+    this.mcpManager.disposeAll();
+  }
+
+  private emit(payload: Record<string, unknown>) {
+    if (this.mainWindow.isDestroyed()) return;
+    this.mainWindow.webContents.send(AGENT_EVENT_CHANNEL, {
+      timestamp: Date.now(),
+      ...payload,
+    });
+  }
+
+  private notifySkillsChanged() {
+    if (this.mainWindow.isDestroyed()) return;
+    this.mainWindow.webContents.send(SKILLS_CHANGED_CHANNEL, this.getSkillsSnapshot());
+  }
+
+  private notifyMcpChanged() {
+    if (this.mainWindow.isDestroyed()) return;
+    this.mainWindow.webContents.send(MCP_CHANGED_CHANNEL, this.mcpManager.listServers());
+  }
+
+  private notifyTasksChanged() {
+    if (this.mainWindow.isDestroyed()) return;
+    this.mainWindow.webContents.send(TASKS_CHANGED_CHANNEL, this.taskManager.listRunningTasks());
+  }
+
+  private notifyResumableChanged() {
+    if (this.mainWindow.isDestroyed()) return;
+    this.mainWindow.webContents.send(
+      RESUMABLE_CHANGED_CHANNEL,
+      this.sessionStore.listResumableSessions()
+    );
+  }
+
+  listResumableSessions() {
+    return this.sessionStore.listResumableSessions();
+  }
+
+  private createHooks() {
+    return {
+      emit: (ev: Record<string, unknown>) => this.emit(ev),
+      requestApproval: (info: {
+        runId: string;
+        conversationId: string;
+        title: string;
+        description: string;
+        command?: string;
+        risk: "low" | "medium" | "high";
+      }) => {
+        if (this.configStore.getConfig().autoApprove) {
+          return Promise.resolve<"approved">("approved");
+        }
+        return new Promise<"approved" | "rejected">((resolve) => {
+          const approvalId = `appr-${Date.now().toString(36)}-${Math.random()
+            .toString(36)
+            .slice(2, 6)}`;
+          this.pendingApprovals.set(approvalId, {
+            conversationId: info.conversationId,
+            resolve,
+          });
+          this.emit({
+            runId: info.runId,
+            conversationId: info.conversationId,
+            type: "approval_requested",
+            approvalId,
+            title: info.title,
+            description: info.description,
+            command: info.command,
+            risk: info.risk,
+          });
+        });
+      },
+      onSkillsChanged: () => this.notifySkillsChanged(),
+      onSessionStateChanged: () => this.notifyResumableChanged(),
+    };
+  }
+
+  resumeSession(
+    conversationId: string,
+    reason: "user_resume" | "auto_restart" = "user_resume",
+    overrides?: {
+      mode?: string;
+      providerId?: string;
+      model?: string;
+      locale?: "zh-CN" | "en-US";
+    }
+  ): { started: boolean; runId?: string } {
+    if (this.loopEngine.isSessionRunning(conversationId)) {
+      return { started: false };
+    }
+    const sess = this.sessionStore.get(conversationId);
+    if (!sess) return { started: false };
+    const runId = `run-res-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    void this.loopEngine.resumeFromSnapshot(
+      {
+        runId,
+        conversationId,
+        reason,
+        mode: overrides?.mode,
+        providerId: overrides?.providerId,
+        model: overrides?.model,
+        locale: overrides?.locale,
+      },
+      this.createHooks()
+    );
+    return { started: true, runId };
+  }
+
+  /**
+   * Called once by the renderer right after event listeners are attached.
+   * Automatically resumes ONLY sessions interrupted by process shutdown (`canAutoResume === true`).
+   * User-paused sessions (`stopReason === "user_paused"`) are NEVER auto-resumed.
+   */
+  triggerAutoResume(): {
+    autoResumedIds: string[];
+    resumable: ReturnType<SessionStore["listResumableSessions"]>;
+  } {
+    const resumable = this.sessionStore.listResumableSessions();
+    if (this.autoResumeTriggered) {
+      return { autoResumedIds: [], resumable };
+    }
+    this.autoResumeTriggered = true;
+
+    const autoResumedIds: string[] = [];
+    for (const s of resumable) {
+      if (!s.canAutoResume) continue; // Strict rule: NEVER auto-resume user_paused sessions!
+      const r = this.resumeSession(s.id, "auto_restart");
+      if (r.started) autoResumedIds.push(s.id);
+    }
+    return {
+      autoResumedIds,
+      resumable: this.sessionStore.listResumableSessions(),
+    };
+  }
+
+  listRunningTasks(conversationId?: string) {
+    return this.taskManager.listRunningTasks(conversationId);
+  }
+
+  cancelTask(taskId: string): boolean {
+    return this.taskManager.cancelTask(taskId);
+  }
+
+  cancelSession(conversationId: string, runId?: string) {
+    // Reject only approvals belonging to this conversation
+    for (const [id, item] of this.pendingApprovals.entries()) {
+      if (item.conversationId === conversationId) {
+        item.resolve("rejected");
+        this.pendingApprovals.delete(id);
+      }
+    }
+    const res = this.loopEngine.cancelSession(conversationId, runId);
+    this.notifyTasksChanged();
+    this.notifyResumableChanged();
+    return res;
+  }
+
+  /**
+   * Routes an unconsumed background command / subagent completion callback
+   * back to the EXACT `targetSessionId` that spawned it:
+   * - If that session is currently running, enqueues into `pendingCallbacks` (picked up on next loop step).
+   * - If that session is idle, wakes up that exact session with a dedicated callback run!
+   */
+  private handleAsyncCallback(envelope: CallbackEnvelope) {
+    const target = this.sessionStore.get(envelope.targetSessionId);
+    if (!target) return;
+
+    // Emit callback notification event onto the target conversation timeline
+    this.emit({
+      runId: `cb-ev-${envelope.id}`,
+      conversationId: envelope.targetSessionId,
+      type: "callback_received",
+      callback: envelope,
+    });
+
+    if (this.loopEngine.isSessionRunning(envelope.targetSessionId)) {
+      this.sessionStore.enqueueCallback(envelope.targetSessionId, envelope);
+      return;
+    }
+
+    // Target session is idle -> wake it up cleanly with the callback payload
+    const runId = `run-cb-${Date.now().toString(36)}`;
+    const kindLabel =
+      envelope.kind === "subagent" ? "子Agent" : envelope.kind === "mcp" ? "MCP任务" : "后台命令";
+    const wakeupPrompt =
+      envelope.status === "checkpoint"
+        ? `[20分钟执行巡检回调 | taskId=${envelope.taskId} | 类型=${kindLabel} | 状态=仍在运行]\n摘要：${envelope.summary}\n实时快照（含已运行耗时、距上次输出空闲时间 idleMs 及 stdout/stderr 尾部）：\n${JSON.stringify(
+            envelope.payload,
+            null,
+            2
+          ).slice(0, 4500)}\n\n请检查该任务是否在正常推进还是已经卡死：\n1. 若仍在正常推进：可调用 \`wait({ taskIds: ["${envelope.taskId}"] })\` 继续挂载等待下一个 20 分钟周期，或回复继续后台等待最终完成回调；\n2. 若确认已卡死/死锁：请调用 \`${
+            envelope.kind === "mcp"
+              ? `mcp({ action: "cancel", taskId: "${envelope.taskId}" })`
+              : `exec({ action: "kill", taskId: "${envelope.taskId}" })`
+          }\` 终止并调整方案。`
+        : `[异步回调到达 | taskId=${envelope.taskId} | 类型=${kindLabel} | 状态=${envelope.status}]\n摘要：${envelope.summary}\n结果详情：${JSON.stringify(
+            envelope.payload
+          ).slice(0, 4000)}\n\n请基于该回调结果更新当前计划并继续处理任务。`;
+
+    this.startRun({
+      runId,
+      conversationId: envelope.targetSessionId,
+      workspacePath: target.workspacePath,
+      prompt: wakeupPrompt,
+      mode: target.lastRunConfig?.mode || "auto",
+      providerId: target.lastRunConfig?.providerId,
+      model: target.lastRunConfig?.model,
+      locale: target.lastRunConfig?.locale,
+      isCallbackWakeup: true,
+    });
+  }
+
+  getRuntimeInfo() {
+    const resolved = this.configStore.resolveLlmConfig();
+    const cfg = this.configStore.getConfig();
+    return {
+      id: "electron-ipc-bridge",
+      name: "Zero Agent Loop",
+      connected: true,
+      protocolVersion: "1.0.0",
+      provider: resolved?.provider ?? null,
+      providerName: resolved?.providerName ?? null,
+      model: resolved?.model ?? null,
+      contextWindowTokens: resolved?.contextWindowTokens ?? cfg.contextWindowTokens,
+      coreToolCount: CORE_TOOL_SCHEMAS.length,
+      skillCount: this.skillStore.count(),
+    };
+  }
+
+  getConfig(): AgentConfig {
+    return this.configStore.getConfig();
+  }
+
+  updateConfig(patch: Partial<AgentConfig>): AgentConfig {
+    return this.configStore.updateConfig(patch);
+  }
+
+  upsertProvider(provider: ProviderConfig): AgentConfig {
+    return this.configStore.upsertProvider(provider);
+  }
+
+  deleteProvider(providerId: string): AgentConfig {
+    return this.configStore.deleteProvider(providerId);
+  }
+
+  setActiveModel(providerId: string, modelId: string): AgentConfig {
+    return this.configStore.setActiveModel(providerId, modelId);
+  }
+
+  setSessionModel(conversationId: string, providerId: string, modelId: string): boolean {
+    return this.sessionStore.setSessionModel(conversationId, providerId, modelId);
+  }
+
+  async fetchModelsForProvider(params: {
+    providerId?: string;
+    protocol: LlmProvider;
+    baseUrl: string;
+    apiKey: string;
+    existingModels?: ConfiguredModel[];
+  }): Promise<FetchModelsResult & { config?: AgentConfig }> {
+    const result = await fetchProviderModels(params);
+    if (result.ok && params.providerId) {
+      const existing = this.configStore
+        .getConfig()
+        .providers.find((p) => p.id === params.providerId);
+      if (existing) {
+        const config = this.configStore.upsertProvider({
+          ...existing,
+          protocol: params.protocol,
+          baseUrl: params.baseUrl,
+          apiKey: params.apiKey,
+          models: result.models,
+          lastFetchedAt: Date.now(),
+        });
+        return { ...result, config };
+      }
+    }
+    return result;
+  }
+
+  listCoreTools() {
+    return CORE_TOOL_SCHEMAS;
+  }
+
+  getSkillsSnapshot(): {
+    skills: SkillRecord[];
+    domains: Array<{ domain: string; count: number }>;
+    total: number;
+    threshold: number;
+    activeDisclosureLayer: 1 | 2;
+  } {
+    const skills = this.skillStore.getAll();
+    const total = skills.length;
+    return {
+      skills,
+      domains: this.skillStore.listDomains(),
+      total,
+      threshold: SKILL_LAYER1_THRESHOLD,
+      activeDisclosureLayer: total > SKILL_LAYER1_THRESHOLD ? 1 : 2,
+    };
+  }
+
+  deleteSkill(id: string): boolean {
+    const ok = this.skillStore.deleteSkill(id);
+    if (ok) this.notifySkillsChanged();
+    return ok;
+  }
+
+  getContextSnapshot(conversationId: string) {
+    return this.loopEngine.getContextSnapshot(conversationId);
+  }
+
+  compactSession(conversationId: string) {
+    return this.loopEngine.manualCompact(conversationId);
+  }
+
+  listSessions(limit = 30) {
+    return this.sessionStore.listSessions(limit);
+  }
+
+  listSubagentSessions(parentConversationId?: string) {
+    return this.sessionStore.listSubagentSessions(parentConversationId).map((s) => {
+      const runningTask = this.taskManager
+        .listRunningTasks(s.parentSessionId)
+        .find((t) => t.subagentSessionId === s.id);
+      return {
+        ...s,
+        taskId: runningTask?.id,
+      };
+    });
+  }
+
+  // --- MCP Management ---
+  listMcpServers(): McpServerStatus[] {
+    return this.mcpManager.listServers();
+  }
+
+  upsertMcpServer(server: Partial<McpServerRecord> & { name: string }): McpServerStatus[] {
+    this.mcpManager.upsertServer(server);
+    return this.mcpManager.listServers();
+  }
+
+  async importMcpJson(rawJson: string): Promise<{
+    servers: McpServerStatus[];
+    imported: string[];
+    errors: Array<{ id: string; error: string }>;
+  }> {
+    const added = this.mcpManager.importConfigJson(rawJson);
+    const errors: Array<{ id: string; error: string }> = [];
+    for (const s of added) {
+      if (!s.enabled) continue;
+      try {
+        await this.mcpManager.connectServer(s.id);
+      } catch (err) {
+        errors.push({ id: s.id, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return {
+      servers: this.mcpManager.listServers(),
+      imported: added.map((s) => s.name),
+      errors,
+    };
+  }
+
+  async connectMcpServer(idOrName: string): Promise<McpServerStatus> {
+    return this.mcpManager.connectServer(idOrName);
+  }
+
+  disconnectMcpServer(idOrName: string): McpServerStatus[] {
+    this.mcpManager.disconnectServer(idOrName);
+    return this.mcpManager.listServers();
+  }
+
+  removeMcpServer(idOrName: string): McpServerStatus[] {
+    this.mcpManager.removeServer(idOrName);
+    return this.mcpManager.listServers();
+  }
+
+  startRun(request: AgentRunRequest): void {
+    void this.loopEngine.run(request, this.createHooks());
+  }
+
+  cancelRun(runId: string, conversationId?: string) {
+    if (conversationId) {
+      this.cancelSession(conversationId, runId);
+      return;
+    }
+    this.loopEngine.cancel(runId);
+    for (const [id, item] of this.pendingApprovals.entries()) {
+      item.resolve("rejected");
+      this.pendingApprovals.delete(id);
+    }
+  }
+
+  resolveApproval(
+    runId: string,
+    conversationId: string,
+    approvalId: string,
+    decision: "approved" | "rejected"
+  ) {
+    const item = this.pendingApprovals.get(approvalId);
+    if (item) {
+      this.pendingApprovals.delete(approvalId);
+      item.resolve(decision);
+    }
+    this.emit({
+      runId,
+      conversationId,
+      type: "approval_resolved",
+      approvalId,
+      decision,
+    });
+  }
+}

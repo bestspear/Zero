@@ -1,0 +1,1807 @@
+import { execFile, spawn } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import type { BrowserEngine } from "../browserEngine";
+import {
+  listWorkspaceDir,
+  readWorkspaceFile,
+  searchWorkspaceFiles,
+} from "../workspaceService";
+import type { McpManager, NativeMcpToolRef } from "./mcpManager";
+import type { SessionStore } from "./sessionStore";
+import type { SkillStore } from "./skillStore";
+import {
+  DEFAULT_CHECKPOINT_INTERVAL_MS,
+  type TaskManager,
+} from "./taskManager";
+import type {
+  AgentSessionRecord,
+  CoreToolSchema,
+  PinnedCoreOverrides,
+  PlanStep,
+} from "./types";
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Ultra-lean 9-tool core set designed to stay minimal in context (~850 tokens total):
+ * browser, fs, computer, skill, exec, session, plan, subagent, wait.
+ */
+export const CORE_TOOL_SCHEMAS: CoreToolSchema[] = [
+  {
+    name: "browser",
+    description:
+      "Control built-in Chromium (shared cookies/cache across right-pane webview & headless). Actions: navigate, snapshot, click, type, press_key, scroll, wait, evaluate, screenshot, tabs, new_tab, close_tab, switch_tab, cookies, set_cookie, console, network, session.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string" },
+        mode: { type: "string", enum: ["webview", "headless"] },
+        tabId: { type: "string" },
+        url: { type: "string" },
+        ref: { type: "string" },
+        selector: { type: "string" },
+        text: { type: "string" },
+        key: { type: "string" },
+        expression: { type: "string" },
+        direction: { type: "string", enum: ["down", "up", "left", "right"] },
+        amount: { type: "number" },
+        clear: { type: "boolean" },
+        pressEnter: { type: "boolean" },
+        cookie: { type: "object" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "fs",
+    description:
+      "Workspace file ops. Actions: list, read, write, edit(target->replacement), search, mkdir, delete.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "read", "write", "edit", "search", "mkdir", "delete"],
+        },
+        path: { type: "string" },
+        content: { type: "string" },
+        target: { type: "string" },
+        replacement: { type: "string" },
+        query: { type: "string" },
+        startLine: { type: "number" },
+        endLine: { type: "number" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "computer",
+    description:
+      "Local OS ops. Actions: info, clipboard_read, clipboard_write, active_app, open_app, notify, screenshot, keystroke.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: [
+            "info",
+            "clipboard_read",
+            "clipboard_write",
+            "active_app",
+            "open_app",
+            "notify",
+            "screenshot",
+            "keystroke",
+          ],
+        },
+        target: { type: "string" },
+        text: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "skill",
+    description:
+      "Progressive 3-layer Skill tool. Actions: list(domain?), read(id), begin_create(loads authoring protocol into this session), save(id,domain,summary,content), delete(id).",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "read", "begin_create", "save", "delete"],
+        },
+        id: { type: "string" },
+        domain: { type: "string" },
+        summary: { type: "string" },
+        content: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "exec",
+    description:
+      "Run a workspace shell command (tracked by taskId with 20-min checkpoint & re-attach). Default waits up to 20 min (or timeoutMs); if still running, keeps alive and returns live stdoutTail/idleMs so you can re-attach via `wait` or `kill`. Set background=true for async callbacks (20-min checkpoint + completion). Actions: run, status, kill.",
+    parameters: {
+      type: "object",
+      properties: {
+        command: { type: "string" },
+        cwd: { type: "string" },
+        timeoutMs: { type: "number" },
+        checkpointMs: { type: "number" },
+        killOnTimeout: { type: "boolean" },
+        background: { type: "boolean" },
+        autoCallback: { type: "boolean" },
+        taskId: { type: "string" },
+        action: { type: "string", enum: ["run", "status", "kill"] },
+      },
+    },
+  },
+  {
+    name: "session",
+    description:
+      "Inspect other primary/subagent sessions. Actions: list, read(sessionId), search(query).",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "read", "search"] },
+        sessionId: { type: "string" },
+        query: { type: "string" },
+        limit: { type: "number" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "plan",
+    description:
+      "Dynamically adjust the pinned current execution plan. Actions: set(steps), update(stepId,status?,title?), add(title,afterStepId?,status?), remove(stepId), clear.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["set", "update", "add", "remove", "clear"],
+        },
+        steps: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              title: { type: "string" },
+              status: {
+                type: "string",
+                enum: ["pending", "in_progress", "done", "skipped", "failed"],
+              },
+            },
+            required: ["id", "title", "status"],
+          },
+        },
+        stepId: { type: "string" },
+        title: { type: "string" },
+        status: {
+          type: "string",
+          enum: ["pending", "in_progress", "done", "skipped", "failed"],
+        },
+        afterStepId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "subagent",
+    description:
+      "Spawn/manage a scoped child agent by configuring its 5 pinned core modules (task, hardConstraints, initialPlan, allowedTools, skillDomains). Supports blocking=true or async callback to this session. Actions: spawn, list, cancel.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["spawn", "list", "cancel"] },
+        title: { type: "string" },
+        task: { type: "string", description: "Subagent Module 1: original task/request." },
+        hardConstraints: {
+          type: "array",
+          items: { type: "string" },
+          description: "Subagent Module 2: explicit hard constraints.",
+        },
+        initialPlan: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              title: { type: "string" },
+              status: { type: "string" },
+            },
+          },
+          description: "Subagent Module 3: initial plan steps.",
+        },
+        allowedTools: {
+          type: "array",
+          items: { type: "string" },
+          description: "Subagent Module 4: subset of core tool names.",
+        },
+        skillDomains: {
+          type: "array",
+          items: { type: "string" },
+          description: "Subagent Module 5: optional Layer-1 skill domain filter.",
+        },
+        blocking: { type: "boolean", description: "true = wait until done; false = background with callback." },
+        autoCallback: { type: "boolean", description: "Auto wake parent session if not waited on." },
+        taskId: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "wait",
+    description:
+      "Blockingly attach/wait for one or more running commands, MCP tasks, or subagents (default 20-min window). If still running at checkpoint, keeps tasks alive and returns live output/idleMs so you can re-attach or kill.",
+    parameters: {
+      type: "object",
+      properties: {
+        taskIds: { type: "array", items: { type: "string" } },
+        mode: { type: "string", enum: ["all", "any"] },
+        timeoutMs: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "mcp",
+    description:
+      "Manage MCP servers (Streamable HTTP, SSE, Stdio). Connected servers auto-mount native `mcp__<server>__<tool>` tools; use this tool to import `{mcpServers:{...}}` JSON, connect, list, or call/cancel. Actions: servers, import_json(configJson), add(name,description?,transport?,url?,headers?,command?,args?), connect(server), list_tools(server?), call(server,tool,arguments?,background?,timeoutMs?), cancel(taskId), remove(server).",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["servers", "import_json", "add", "connect", "list_tools", "call", "cancel", "remove"],
+        },
+        server: { type: "string" },
+        name: { type: "string" },
+        description: { type: "string" },
+        transport: { type: "string", enum: ["http", "sse", "stdio"] },
+        url: { type: "string" },
+        headers: { type: "object" },
+        command: { type: "string" },
+        args: { type: "array", items: { type: "string" } },
+        env: { type: "object" },
+        configJson: { type: "string" },
+        tool: { type: "string" },
+        arguments: { type: "object" },
+        background: { type: "boolean" },
+        timeoutMs: { type: "number" },
+        checkpointMs: { type: "number" },
+        taskId: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
+];
+
+export interface SpawnSubagentParams {
+  title: string;
+  task: string;
+  initialPlan: PlanStep[];
+  pinnedOverrides: PinnedCoreOverrides;
+  blocking: boolean;
+  autoCallback: boolean;
+}
+
+export interface SpawnSubagentResult {
+  taskId: string;
+  subagentSessionId: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  finalOutput?: string;
+  finalPlan?: PlanStep[];
+  durationMs?: number;
+  error?: string;
+}
+
+export interface ToolExecutionContext {
+  session: AgentSessionRecord;
+  workspacePath: string;
+  mode: string;
+  autoApprove?: boolean;
+  fullAccess?: boolean;
+  signal: AbortSignal;
+  browserEngine: BrowserEngine;
+  skillStore: SkillStore;
+  sessionStore: SessionStore;
+  taskManager: TaskManager;
+  mcpManager?: McpManager;
+  spawnSubagent: (params: SpawnSubagentParams) => Promise<SpawnSubagentResult>;
+  requestApproval: (info: {
+    title: string;
+    description: string;
+    command?: string;
+    risk: "low" | "medium" | "high";
+  }) => Promise<"approved" | "rejected">;
+  onPlanUpdated: (steps: PlanStep[]) => void;
+  onSkillsChanged: () => void;
+  onOutputDelta?: (liveOutput: string) => void;
+}
+
+export interface ToolExecutionOutput {
+  ok: boolean;
+  output: string;
+  category: "file" | "search" | "terminal" | "edit" | "mcp" | "web";
+  summary: string;
+  diff?: {
+    filePath: string;
+    additions: number;
+    deletions: number;
+    patch: string;
+  };
+}
+
+const BROWSER_ACTION_MAP: Record<string, string> = {
+  navigate: "browser_navigate",
+  snapshot: "browser_snapshot",
+  click: "browser_click",
+  type: "browser_type",
+  press_key: "browser_press_key",
+  scroll: "browser_scroll",
+  wait: "browser_wait",
+  evaluate: "browser_evaluate",
+  screenshot: "browser_screenshot",
+  tabs: "browser_list_tabs",
+  list_tabs: "browser_list_tabs",
+  new_tab: "browser_new_tab",
+  close_tab: "browser_close_tab",
+  switch_tab: "browser_switch_tab",
+  back: "browser_back",
+  forward: "browser_forward",
+  reload: "browser_reload",
+  cookies: "browser_get_cookies",
+  get_cookies: "browser_get_cookies",
+  set_cookie: "browser_set_cookie",
+  clear_cookies: "browser_clear_cookies",
+  console: "browser_get_console_logs",
+  network: "browser_get_network_logs",
+  session: "browser_get_session_info",
+};
+
+function expandTilde(p: string): string {
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+async function resolveSafeWritePath(
+  root: string,
+  relPath: string,
+  fullAccess = false
+): Promise<string> {
+  const rootCanon = await fsp.realpath(root);
+  const rootResolved = path.resolve(root);
+  const trimmed = expandTilde(relPath.trim());
+  if (!trimmed) throw new Error("path is required");
+
+  let candidate: string;
+  if (path.isAbsolute(trimmed)) {
+    const absResolved = path.resolve(trimmed);
+    const rawPrefix = rootResolved.endsWith(path.sep) ? rootResolved : rootResolved + path.sep;
+    if (absResolved === rootResolved) {
+      candidate = rootCanon;
+    } else if (absResolved.startsWith(rawPrefix)) {
+      candidate = path.join(rootCanon, absResolved.slice(rawPrefix.length));
+    } else {
+      candidate = absResolved;
+    }
+  } else {
+    candidate = path.resolve(rootCanon, trimmed);
+  }
+
+  if (!fullAccess) {
+    const prefix = rootCanon.endsWith(path.sep) ? rootCanon : rootCanon + path.sep;
+    if (candidate !== rootCanon && !candidate.startsWith(prefix)) {
+      throw new Error("Path escapes workspace root");
+    }
+  }
+  return candidate;
+}
+
+async function resolveSafeCwd(
+  workspacePath: string,
+  cwdArg?: string,
+  fullAccess = false
+): Promise<string> {
+  const rootCanon = await fsp.realpath(workspacePath);
+  const trimmed = typeof cwdArg === "string" ? expandTilde(cwdArg.trim()) : "";
+  let targetDir = rootCanon;
+  if (trimmed && trimmed !== "." && trimmed !== "./") {
+    targetDir = await resolveSafeWritePath(workspacePath, trimmed, fullAccess);
+  }
+  let stat;
+  try {
+    stat = await fsp.stat(targetDir);
+  } catch {
+    throw new Error(`Working directory does not exist: ${targetDir}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`Working directory is not a directory: ${targetDir}`);
+  }
+  const realTarget = await fsp.realpath(targetDir);
+  if (!fullAccess) {
+    const prefix = rootCanon.endsWith(path.sep) ? rootCanon : rootCanon + path.sep;
+    if (realTarget !== rootCanon && !realTarget.startsWith(prefix)) {
+      throw new Error("Working directory escapes workspace root");
+    }
+  }
+  return realTarget;
+}
+
+function buildExecEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (process.platform !== "win32") {
+    const currentPath = env.PATH || "";
+    const parts = currentPath.split(":").filter(Boolean);
+    const extras = [
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+      "/usr/bin",
+      "/bin",
+      "/usr/sbin",
+      "/sbin",
+    ];
+    for (const p of extras) {
+      if (!parts.includes(p)) parts.push(p);
+    }
+    env.PATH = parts.join(":");
+  }
+  return env;
+}
+
+function resolveShellOption(): string | boolean {
+  if (process.platform === "win32") return true;
+  const candidates = [
+    process.env.SHELL && path.isAbsolute(process.env.SHELL) ? process.env.SHELL : null,
+    "/bin/zsh",
+    "/bin/bash",
+    "/bin/sh",
+  ].filter((p): p is string => Boolean(p));
+  for (const sh of candidates) {
+    if (fs.existsSync(sh)) return sh;
+  }
+  return true;
+}
+
+function killProcessTree(child: ReturnType<typeof spawn>): void {
+  const pid = child.pid;
+  if (!pid) {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+    }
+    const hardKill = setTimeout(() => {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }, 1500);
+    hardKill.unref?.();
+  } else {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function appendRollingBuffer(current: string, chunk: string, maxChars = 24 * 1024): string {
+  const next = current + chunk;
+  if (next.length <= maxChars) return next;
+  return next.slice(next.length - maxChars);
+}
+
+function makeSimpleDiff(
+  filePath: string,
+  before: string,
+  after: string
+): { filePath: string; additions: number; deletions: number; patch: string } {
+  const oldLines = before ? before.split("\n") : [];
+  const newLines = after ? after.split("\n") : [];
+  const maxShow = 60;
+  const delPart = oldLines.slice(0, maxShow).map((l) => `-${l}`);
+  const addPart = newLines.slice(0, maxShow).map((l) => `+${l}`);
+  return {
+    filePath,
+    additions: newLines.length,
+    deletions: oldLines.length,
+    patch: [`@@ -1,${oldLines.length} +1,${newLines.length} @@`, ...delPart, ...addPart].join("\n"),
+  };
+}
+
+function truncateText(text: string, maxChars = 12000): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars]`;
+}
+
+function normalizeSteps(raw: unknown): PlanStep[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
+    .map((s, idx) => ({
+      id: String(s.id || `s-${idx + 1}`),
+      title: String(s.title || `Step ${idx + 1}`),
+      status: (
+        ["pending", "in_progress", "done", "skipped", "failed"].includes(String(s.status))
+          ? String(s.status)
+          : "pending"
+      ) as PlanStep["status"],
+    }));
+}
+
+async function executeTrackedMcpToolCall(
+  params: {
+    server: string;
+    tool: string;
+    callArgs: Record<string, unknown>;
+    background?: boolean;
+    waitBudgetMs?: number;
+    checkpointIntervalMs?: number;
+  },
+  ctx: ToolExecutionContext
+): Promise<ToolExecutionOutput> {
+  const mcpMgr = ctx.mcpManager;
+  if (!mcpMgr) {
+    return {
+      ok: false,
+      category: "mcp",
+      summary: `MCP ${params.server}/${params.tool}`,
+      output: "McpManager is not available in this runtime.",
+    };
+  }
+
+  const waitBudgetMs = params.waitBudgetMs ?? DEFAULT_CHECKPOINT_INTERVAL_MS;
+  const checkpointIntervalMs = params.checkpointIntervalMs ?? DEFAULT_CHECKPOINT_INTERVAL_MS;
+  const taskId = `mcp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const callCtrl = new AbortController();
+  const startedAt = Date.now();
+
+  const handle = ctx.taskManager.registerTask({
+    id: taskId,
+    kind: "mcp",
+    label: `${params.server}/${params.tool}`,
+    callbackSessionId: ctx.session.id,
+    autoCallback: true,
+    checkpointIntervalMs,
+    getLiveState: () => ({
+      server: params.server,
+      tool: params.tool,
+      elapsedMs: Date.now() - startedAt,
+    }),
+    cancelFn: () => {
+      callCtrl.abort();
+      handle.complete("cancelled", { server: params.server, tool: params.tool }, "Cancelled by user or agent");
+    },
+  });
+
+  void (async () => {
+    try {
+      const rpcResult = await mcpMgr.callTool({
+        server: params.server,
+        tool: params.tool,
+        arguments: params.callArgs,
+        timeoutMs: Math.max(waitBudgetMs, 60 * 60 * 1000),
+        signal: callCtrl.signal,
+      });
+      handle.complete("completed", { server: params.server, tool: params.tool, result: rpcResult });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      handle.complete("failed", { server: params.server, tool: params.tool }, msg);
+    }
+  })();
+
+  if (params.background) {
+    return {
+      ok: true,
+      category: "mcp",
+      summary: `后台调用 MCP ${params.server}/${params.tool}`,
+      output: JSON.stringify(
+        {
+          taskId,
+          status: "running",
+          server: params.server,
+          tool: params.tool,
+          checkpointIntervalMs,
+          hint: "Call `wait({ taskIds: [taskId] })` to attach/wait, or let 20-min checkpoint & completion callbacks wake this session.",
+        },
+        null,
+        2
+      ),
+    };
+  }
+
+  const waitRes = await ctx.taskManager.waitForTasks({
+    taskIds: [taskId],
+    callbackSessionId: ctx.session.id,
+    mode: "all",
+    timeoutMs: waitBudgetMs,
+    signal: ctx.signal,
+  });
+
+  if (waitRes.aborted) {
+    ctx.taskManager.cancelTask(taskId);
+    return {
+      ok: false,
+      category: "mcp",
+      summary: `已中止 MCP ${params.server}/${params.tool}`,
+      output: "Aborted by user stop signal.",
+    };
+  }
+
+  const doneSnap = waitRes.completed[0];
+  if (doneSnap) {
+    if (doneSnap.status === "completed") {
+      const rawRes = doneSnap.result?.result;
+      const formatted =
+        typeof rawRes === "string" ? rawRes : JSON.stringify(rawRes, null, 2);
+      return {
+        ok: true,
+        category: "mcp",
+        summary: `MCP ${params.server}/${params.tool}`,
+        output: truncateText(formatted || "(empty result)", 16000),
+      };
+    }
+    return {
+      ok: false,
+      category: "mcp",
+      summary: `MCP ${params.server}/${params.tool} 失败`,
+      output: doneSnap.error || "MCP call failed",
+    };
+  }
+
+  const liveSnap = waitRes.stillRunning[0] || handle.snapshot();
+  return {
+    ok: true,
+    category: "mcp",
+    summary: `MCP ${params.server}/${params.tool} 仍在运行（巡检 ${taskId}）`,
+    output: JSON.stringify(
+      {
+        status: "running_checkpoint",
+        taskId,
+        server: params.server,
+        tool: params.tool,
+        elapsedMs: liveSnap.durationMs,
+        liveState: liveSnap.liveState,
+        nextActions: [
+          `Re-attach and keep waiting: call wait({ taskIds: ["${taskId}"] })`,
+          `Cancel if hung: call mcp({ action: "cancel", taskId: "${taskId}" })`,
+        ],
+      },
+      null,
+      2
+    ),
+  };
+}
+
+export async function executeCoreTool(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: ToolExecutionContext
+): Promise<ToolExecutionOutput> {
+  try {
+    // 1. Native MCP tool dispatch (`mcp__<server>__<tool>`)
+    const nativeMcpRef: NativeMcpToolRef | null = ctx.mcpManager?.resolveNativeTool(name) ?? null;
+    if (nativeMcpRef) {
+      return await executeTrackedMcpToolCall(
+        {
+          server: nativeMcpRef.serverId,
+          tool: nativeMcpRef.toolName,
+          callArgs: args || {},
+        },
+        ctx
+      );
+    }
+
+    switch (name) {
+      case "browser": {
+        const action = String(args.action || "").trim();
+        const mapped = BROWSER_ACTION_MAP[action] || (action.startsWith("browser_") ? action : "");
+        if (!mapped) {
+          return {
+            ok: false,
+            category: "web",
+            summary: `browser.${action || "unknown"}`,
+            output: `Unknown browser action "${action}". Supported: ${Object.keys(BROWSER_ACTION_MAP).join(", ")}`,
+          };
+        }
+        const toolArgs: Record<string, unknown> = { ...args };
+        delete toolArgs.action;
+        if (action === "set_cookie" && typeof args.cookie === "object" && args.cookie) {
+          Object.assign(toolArgs, args.cookie as Record<string, unknown>);
+          delete toolArgs.cookie;
+        }
+        if (
+          !toolArgs.tabId &&
+          !toolArgs.mode &&
+          (mapped === "browser_navigate" || mapped === "browser_new_tab")
+        ) {
+          toolArgs.mode = "headless";
+        }
+
+        const res = await ctx.browserEngine.executeTool(mapped, toolArgs);
+        const formatted = JSON.stringify(
+          res.ok ? res.data : { error: res.error },
+          (k, v) =>
+            k === "dataUrl" && typeof v === "string"
+              ? `${v.slice(0, 64)}... (${v.length} chars)`
+              : v,
+          2
+        );
+        return {
+          ok: res.ok,
+          category: "web",
+          summary: `browser.${action}${args.url ? ` ${String(args.url).slice(0, 48)}` : ""}`,
+          output: truncateText(formatted, 10000),
+        };
+      }
+
+      case "fs": {
+        const action = String(args.action || "");
+        const rel = typeof args.path === "string" ? args.path : "";
+        if (action === "list") {
+          const entries = await listWorkspaceDir(ctx.workspacePath, rel || null, Boolean(ctx.fullAccess));
+          const lines = entries.map((e) => `${e.isDir ? "[dir]" : "[file]"} ${e.path}`);
+          return {
+            ok: true,
+            category: "file",
+            summary: `列出目录 ${rel || "/"}`,
+            output: truncateText(lines.join("\n") || "(empty directory)"),
+          };
+        }
+
+        if (action === "search") {
+          const q = String(args.query || "");
+          const searchRoot =
+            rel && ctx.fullAccess
+              ? await resolveSafeCwd(ctx.workspacePath, rel, true)
+              : ctx.workspacePath;
+          const hits = await searchWorkspaceFiles(searchRoot, q, 40);
+          return {
+            ok: true,
+            category: "search",
+            summary: `检索文件 "${q}"`,
+            output: hits.map((h) => h.path).join("\n") || "(no matching files)",
+          };
+        }
+
+        if (action === "read") {
+          const file = await readWorkspaceFile(ctx.workspacePath, rel, Boolean(ctx.fullAccess));
+          if (file.isBinary) {
+            return {
+              ok: true,
+              category: "file",
+              summary: `读取文件 ${rel}`,
+              output: `Binary file (${file.size} bytes)`,
+            };
+          }
+          const lines = file.content.split("\n");
+          const start = Math.max(1, Number(args.startLine) || 1);
+          const end = Math.min(lines.length, Number(args.endLine) || lines.length);
+          const numbered = lines
+            .slice(start - 1, end)
+            .map((line, i) => `${start + i}: ${line}`)
+            .join("\n");
+          return {
+            ok: true,
+            category: "file",
+            summary: `读取 ${rel} (${start}-${end})`,
+            output: truncateText(numbered, 12000),
+          };
+        }
+
+        if (action === "write") {
+          const full = await resolveSafeWritePath(ctx.workspacePath, rel, Boolean(ctx.fullAccess));
+          const content = String(args.content ?? "");
+          let before = "";
+          try {
+            before = await fsp.readFile(full, "utf8");
+          } catch {
+            // New file
+          }
+          await fsp.mkdir(path.dirname(full), { recursive: true });
+          await fsp.writeFile(full, content, "utf8");
+          return {
+            ok: true,
+            category: "edit",
+            summary: `写入文件 ${rel}`,
+            output: `Wrote ${content.length} chars to ${rel}`,
+            diff: makeSimpleDiff(rel, before, content),
+          };
+        }
+
+        if (action === "edit") {
+          const full = await resolveSafeWritePath(ctx.workspacePath, rel, Boolean(ctx.fullAccess));
+          const target = String(args.target ?? "");
+          const replacement = String(args.replacement ?? "");
+          if (!target) throw new Error("target is required for fs.edit");
+          const before = await fsp.readFile(full, "utf8");
+          if (!before.includes(target)) {
+            return {
+              ok: false,
+              category: "edit",
+              summary: `编辑文件 ${rel}`,
+              output: `Target snippet not found in ${rel}`,
+            };
+          }
+          const after = before.replace(target, replacement);
+          await fsp.writeFile(full, after, "utf8");
+          return {
+            ok: true,
+            category: "edit",
+            summary: `编辑文件 ${rel}`,
+            output: `Updated ${rel}`,
+            diff: makeSimpleDiff(rel, target, replacement),
+          };
+        }
+
+        if (action === "mkdir") {
+          const full = await resolveSafeWritePath(ctx.workspacePath, rel, Boolean(ctx.fullAccess));
+          await fsp.mkdir(full, { recursive: true });
+          return {
+            ok: true,
+            category: "file",
+            summary: `创建目录 ${rel}`,
+            output: `Created directory ${rel}`,
+          };
+        }
+
+        if (action === "delete") {
+          if (!ctx.autoApprove && ctx.mode === "planning" && ctx.session.role === "primary") {
+            const decision = await ctx.requestApproval({
+              title: `删除路径 ${rel}`,
+              description: "删除文件/目录不可逆，请确认是否继续。",
+              command: `rm -rf ${rel}`,
+              risk: "high",
+            });
+            if (decision !== "approved") {
+              return { ok: false, category: "edit", summary: `删除 ${rel}`, output: "Rejected by user" };
+            }
+          }
+          const full = await resolveSafeWritePath(ctx.workspacePath, rel, Boolean(ctx.fullAccess));
+          await fsp.rm(full, { recursive: true, force: true });
+          return { ok: true, category: "edit", summary: `删除 ${rel}`, output: `Deleted ${rel}` };
+        }
+
+        return { ok: false, category: "file", summary: `fs.${action}`, output: `Unsupported fs action: ${action}` };
+      }
+
+      case "computer": {
+        const action = String(args.action || "");
+        const isMac = process.platform === "darwin";
+
+        if (action === "info") {
+          return {
+            ok: true,
+            category: "terminal",
+            summary: "读取本机系统信息",
+            output: JSON.stringify(
+              {
+                platform: process.platform,
+                arch: process.arch,
+                release: os.release(),
+                hostname: os.hostname(),
+                cpus: os.cpus().length,
+                freeMemMB: Math.round(os.freemem() / (1024 * 1024)),
+                totalMemMB: Math.round(os.totalmem() / (1024 * 1024)),
+              },
+              null,
+              2
+            ),
+          };
+        }
+
+        if (action === "clipboard_read" && isMac) {
+          const { stdout } = await execFileAsync("pbpaste", [], { timeout: 3000 });
+          return { ok: true, category: "terminal", summary: "读取剪贴板", output: truncateText(stdout, 4000) };
+        }
+
+        if (action === "clipboard_write" && isMac) {
+          const text = String(args.text ?? "");
+          await new Promise<void>((resolve, reject) => {
+            const p = spawn("pbcopy");
+            p.on("error", reject);
+            p.on("close", () => resolve());
+            p.stdin.end(text);
+          });
+          return { ok: true, category: "terminal", summary: "写入剪贴板", output: `Copied ${text.length} chars` };
+        }
+
+        if (action === "active_app" && isMac) {
+          const { stdout } = await execFileAsync("osascript", [
+            "-e",
+            'tell application "System Events" to get name of first application process whose frontmost is true',
+          ]);
+          return { ok: true, category: "terminal", summary: "获取前台应用", output: stdout.trim() };
+        }
+
+        if (action === "notify" && isMac) {
+          const text = String(args.text ?? "").replace(/"/g, '\\"');
+          const title = String(args.target || "Zero").replace(/"/g, '\\"');
+          await execFileAsync("osascript", [
+            "-e",
+            `display notification "${text}" with title "${title}"`,
+          ]);
+          return { ok: true, category: "terminal", summary: "发送系统通知", output: "Notification sent" };
+        }
+
+        if (action === "open_app" && isMac) {
+          const target = String(args.target || "").trim();
+          if (!target) throw new Error("target app name is required");
+          if (!ctx.autoApprove && ctx.mode === "planning" && ctx.session.role === "primary") {
+            const decision = await ctx.requestApproval({
+              title: `打开应用：${target}`,
+              description: "允许 Agent 打开本机应用程序？",
+              command: `open -a "${target}"`,
+              risk: "medium",
+            });
+            if (decision !== "approved") {
+              return { ok: false, category: "terminal", summary: `打开 ${target}`, output: "Rejected by user" };
+            }
+          }
+          await execFileAsync("open", ["-a", target]);
+          return { ok: true, category: "terminal", summary: `打开应用 ${target}`, output: `Opened ${target}` };
+        }
+
+        if (action === "screenshot" && isMac) {
+          const outPath = path.join(os.tmpdir(), `zero-screen-${Date.now()}.png`);
+          await execFileAsync("screencapture", ["-x", outPath], { timeout: 5000 });
+          const stat = await fsp.stat(outPath);
+          return {
+            ok: true,
+            category: "terminal",
+            summary: "截取桌面屏幕",
+            output: JSON.stringify({ path: outPath, bytes: stat.size }),
+          };
+        }
+
+        if (action === "keystroke" && isMac) {
+          const text = String(args.text ?? "").replace(/"/g, '\\"');
+          if (!ctx.autoApprove) {
+            const decision = await ctx.requestApproval({
+              title: "模拟桌面按键输入",
+              description: "该操作将向当前前台应用发送键盘按键。",
+              command: `keystroke "${text}"`,
+              risk: "high",
+            });
+            if (decision !== "approved") {
+              return { ok: false, category: "terminal", summary: "模拟按键", output: "Rejected by user" };
+            }
+          }
+          await execFileAsync("osascript", [
+            "-e",
+            `tell application "System Events" to keystroke "${text}"`,
+          ]);
+          return { ok: true, category: "terminal", summary: "模拟按键输入", output: `Sent keystroke (${text.length} chars)` };
+        }
+
+        return {
+          ok: false,
+          category: "terminal",
+          summary: `computer.${action}`,
+          output: `Unsupported computer action "${action}" on ${process.platform}`,
+        };
+      }
+
+      case "skill": {
+        const action = String(args.action || "");
+        if (action === "list") {
+          const domain = typeof args.domain === "string" ? args.domain : undefined;
+          const items = ctx.skillStore.listSummaries(domain);
+          return {
+            ok: true,
+            category: "mcp",
+            summary: domain ? `列举领域 ${domain} 的 Skill` : "列举 Skill 摘要",
+            output: JSON.stringify(
+              {
+                total: ctx.skillStore.count(),
+                domains: ctx.skillStore.listDomains(),
+                skills: items,
+              },
+              null,
+              2
+            ),
+          };
+        }
+
+        if (action === "read") {
+          const id = String(args.id || "");
+          const skill = ctx.skillStore.getSkill(id);
+          if (!skill) {
+            return { ok: false, category: "mcp", summary: `读取 Skill ${id}`, output: `Skill "${id}" not found` };
+          }
+          return {
+            ok: true,
+            category: "mcp",
+            summary: `加载 Skill 第三层正文：${skill.id}`,
+            output: JSON.stringify(skill, null, 2),
+          };
+        }
+
+        if (action === "begin_create") {
+          ctx.session.skillAuthoringActive = true;
+          ctx.sessionStore.update(ctx.session);
+          return {
+            ok: true,
+            category: "mcp",
+            summary: "触发 Skill 创建流程（已加载三层总结规范）",
+            output:
+              "Skill authoring protocol is now active in this session context. Summarize into Layer 1 (domain), Layer 2 (ultra-short summary), and Layer 3 (full content), then call `skill(action=\"save\", ...)`.",
+          };
+        }
+
+        if (action === "save") {
+          const saved = ctx.skillStore.saveSkill({
+            id: typeof args.id === "string" ? args.id : undefined,
+            domain: String(args.domain || "general"),
+            summary: String(args.summary || ""),
+            content: String(args.content || ""),
+          });
+          ctx.session.skillAuthoringActive = false;
+          ctx.sessionStore.update(ctx.session);
+          ctx.onSkillsChanged();
+          return {
+            ok: true,
+            category: "mcp",
+            summary: `保存 Skill：${saved.id} [${saved.domain}]`,
+            output: JSON.stringify(
+              {
+                saved: {
+                  id: saved.id,
+                  domain: saved.domain,
+                  summary: saved.summary,
+                  contentLength: saved.content.length,
+                },
+                totalSkills: ctx.skillStore.count(),
+              },
+              null,
+              2
+            ),
+          };
+        }
+
+        if (action === "delete") {
+          const id = String(args.id || "");
+          const deleted = ctx.skillStore.deleteSkill(id);
+          if (deleted) ctx.onSkillsChanged();
+          return {
+            ok: deleted,
+            category: "mcp",
+            summary: `删除 Skill：${id}`,
+            output: deleted ? `Deleted skill "${id}"` : `Skill "${id}" not found`,
+          };
+        }
+
+        return { ok: false, category: "mcp", summary: `skill.${action}`, output: `Unsupported skill action: ${action}` };
+      }
+
+      case "exec": {
+        const execAction = String(args.action || "run");
+        if (execAction === "status") {
+          const tid = String(args.taskId || "");
+          const snap = tid
+            ? ctx.taskManager.getTask(tid)
+            : ctx.taskManager.listTasks(ctx.session.id, "command");
+          return {
+            ok: true,
+            category: "terminal",
+            summary: tid ? `查看命令任务 ${tid}` : "查看后台命令列表",
+            output: JSON.stringify(snap, null, 2),
+          };
+        }
+        if (execAction === "kill") {
+          const tid = String(args.taskId || "");
+          const ok = ctx.taskManager.cancelTask(tid);
+          return {
+            ok,
+            category: "terminal",
+            summary: `终止后台命令 ${tid}`,
+            output: ok ? `Cancelled command task ${tid}` : `Task ${tid} not running`,
+          };
+        }
+
+        const command = String(args.command || "").trim();
+        if (!command) throw new Error("command is required");
+        const cwd = await resolveSafeCwd(
+          ctx.workspacePath,
+          typeof args.cwd === "string" ? args.cwd : undefined,
+          Boolean(ctx.fullAccess)
+        );
+        const execEnv = buildExecEnv();
+        const shellOpt = resolveShellOption();
+        const waitBudgetMs =
+          typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs)
+            ? Math.min(60 * 60 * 1000, Math.max(200, args.timeoutMs))
+            : DEFAULT_CHECKPOINT_INTERVAL_MS;
+        const checkpointIntervalMs =
+          typeof args.checkpointMs === "number" && Number.isFinite(args.checkpointMs)
+            ? Math.max(0, Math.min(60 * 60 * 1000, args.checkpointMs))
+            : DEFAULT_CHECKPOINT_INTERVAL_MS;
+        const killOnTimeout = Boolean(args.killOnTimeout);
+        const background = Boolean(args.background);
+        const autoCallback = args.autoCallback !== false;
+
+        if (!ctx.autoApprove && ctx.mode === "planning" && ctx.session.role === "primary") {
+          const decision = await ctx.requestApproval({
+            title: background ? "启动后台终端命令" : "执行终端命令",
+            description: `在目录 ${cwd} 中执行以下命令：`,
+            command,
+            risk: /\b(rm|sudo|mv|chmod|dd|kill)\b/.test(command) ? "high" : "medium",
+          });
+          if (decision !== "approved") {
+            return { ok: false, category: "terminal", summary: `执行 ${command.slice(0, 42)}`, output: "Rejected by user" };
+          }
+        }
+
+        // Unified tracked process execution (process-group isolated + stdio ignore on stdin + 20-min watchdog)
+        const taskId = `cmd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        let child: ReturnType<typeof spawn>;
+        try {
+          child = spawn(command, {
+            cwd,
+            shell: shellOpt,
+            env: execEnv,
+            detached: process.platform !== "win32",
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            ok: false,
+            category: "terminal",
+            summary: `启动命令失败 ${command.slice(0, 40)}`,
+            output: `SPAWN ERROR: ${msg}`,
+          };
+        }
+
+        const startedAt = Date.now();
+        let lastOutputAt = startedAt;
+        let stdout = "";
+        let stderr = "";
+        let killed = false;
+        let finished = false;
+        let exitGraceTimer: ReturnType<typeof setTimeout> | undefined;
+
+        const handle = ctx.taskManager.registerTask({
+          id: taskId,
+          kind: "command",
+          label: command.slice(0, 64),
+          callbackSessionId: ctx.session.id,
+          autoCallback,
+          checkpointIntervalMs,
+          getLiveState: () => {
+            const now = Date.now();
+            return {
+              pid: child.pid ?? null,
+              command,
+              cwd,
+              elapsedMs: now - startedAt,
+              idleMs: now - lastOutputAt,
+              stdoutTail: stdout.slice(-4000),
+              stderrTail: stderr.slice(-4000),
+            };
+          },
+          cancelFn: () => {
+            killed = true;
+            killProcessTree(child);
+            if (!finished) {
+              finished = true;
+              if (exitGraceTimer) clearTimeout(exitGraceTimer);
+              handle.complete(
+                "cancelled",
+                { command, cwd, pid: child.pid ?? null, exitCode: -1, stdout, stderr },
+                "Cancelled by user or agent"
+              );
+            }
+          },
+        });
+
+        const finalize = (code: number | null, spawnError?: string) => {
+          if (finished) return;
+          finished = true;
+          if (exitGraceTimer) {
+            clearTimeout(exitGraceTimer);
+            exitGraceTimer = undefined;
+          }
+          const ok = code === 0 && !killed && !spawnError;
+          handle.complete(
+            killed ? "cancelled" : ok ? "completed" : "failed",
+            {
+              command,
+              cwd,
+              pid: child.pid ?? null,
+              exitCode: code ?? -1,
+              stdout,
+              stderr: spawnError ? (stderr ? `${stderr}\n${spawnError}` : spawnError) : stderr,
+              spawnError,
+            },
+            ok ? undefined : spawnError || (killed ? "Cancelled" : `Exit code ${code ?? -1}`)
+          );
+        };
+
+        let lastLiveEmit = 0;
+        const emitLiveTail = () => {
+          if (!ctx.onOutputDelta) return;
+          const now = Date.now();
+          if (now - lastLiveEmit < 350) return;
+          lastLiveEmit = now;
+          const preview = [
+            stdout ? stdout.slice(-4000) : "",
+            stderr ? `--- stderr ---\n${stderr.slice(-2000)}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n");
+          if (preview) ctx.onOutputDelta(preview);
+        };
+
+        child.stdout?.on("data", (chunk: Buffer) => {
+          lastOutputAt = Date.now();
+          stdout = appendRollingBuffer(stdout, chunk.toString("utf8"));
+          emitLiveTail();
+        });
+        child.stderr?.on("data", (chunk: Buffer) => {
+          lastOutputAt = Date.now();
+          stderr = appendRollingBuffer(stderr, chunk.toString("utf8"));
+          emitLiveTail();
+        });
+        child.on("error", (err) => {
+          finalize(-1, err.message);
+        });
+        // Guard against grandchildren keeping stdout/stderr FDs open after shell exits
+        child.on("exit", (code) => {
+          if (finished) return;
+          exitGraceTimer = setTimeout(() => {
+            finalize(code);
+          }, 500);
+          exitGraceTimer.unref?.();
+        });
+        child.on("close", (code) => {
+          finalize(code);
+        });
+
+        // Background mode: immediately return taskId; watchdog fires every 20 min + completion callback
+        if (background) {
+          return {
+            ok: true,
+            category: "terminal",
+            summary: `后台启动命令 ${command.slice(0, 42)}`,
+            output: JSON.stringify(
+              {
+                taskId,
+                pid: child.pid ?? null,
+                status: "running",
+                callbackSessionId: ctx.session.id,
+                autoCallback,
+                checkpointIntervalMs,
+                hint:
+                  "Call `wait({ taskIds: [taskId] })` to attach/block (20-min window), `exec({ action: \"status\", taskId })` to inspect live output, or finish turn to receive 20-min checkpoint & completion callbacks in this session.",
+              },
+              null,
+              2
+            ),
+          };
+        }
+
+        // Foreground mode: block via TaskManager up to `waitBudgetMs` (default 20 min)
+        const waitRes = await ctx.taskManager.waitForTasks({
+          taskIds: [taskId],
+          callbackSessionId: ctx.session.id,
+          mode: "all",
+          timeoutMs: waitBudgetMs,
+          signal: ctx.signal,
+        });
+
+        if (waitRes.aborted) {
+          ctx.taskManager.cancelTask(taskId);
+          return {
+            ok: false,
+            category: "terminal",
+            summary: `已中止命令 ${command.slice(0, 44)}`,
+            output: "Aborted by user stop signal.",
+          };
+        }
+
+        const doneSnap = waitRes.completed[0];
+        if (doneSnap) {
+          const r = (doneSnap.result || {}) as {
+            exitCode?: number;
+            stdout?: string;
+            stderr?: string;
+            spawnError?: string;
+          };
+          const combined = [
+            `exitCode: ${r.exitCode ?? -1}${r.spawnError ? ` (SPAWN ERROR: ${r.spawnError})` : ""}`,
+            r.stdout ? `--- stdout ---\n${r.stdout}` : "",
+            r.stderr ? `--- stderr ---\n${r.stderr}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n");
+
+          return {
+            ok: doneSnap.status === "completed",
+            category: "terminal",
+            summary: `执行命令 ${command.slice(0, 48)}`,
+            output: truncateText(combined, 12000),
+          };
+        }
+
+        // Still running at checkpoint (default 20 min): keep alive unless `killOnTimeout` was requested!
+        if (killOnTimeout) {
+          ctx.taskManager.cancelTask(taskId);
+          return {
+            ok: false,
+            category: "terminal",
+            summary: `命令超时已终止 ${command.slice(0, 42)}`,
+            output: truncateText(
+              `TIMED OUT after ${waitBudgetMs}ms (killed).\n--- stdoutTail ---\n${stdout.slice(-4000)}\n--- stderrTail ---\n${stderr.slice(-4000)}`,
+              12000
+            ),
+          };
+        }
+
+        const liveSnap = waitRes.stillRunning[0] || handle.snapshot();
+        return {
+          ok: true,
+          category: "terminal",
+          summary: `命令仍在运行（已触发巡检 ${taskId}）`,
+          output: truncateText(
+            JSON.stringify(
+              {
+                status: "running_checkpoint",
+                taskId,
+                pid: child.pid ?? null,
+                elapsedMs: liveSnap.durationMs,
+                checkpointIntervalMs,
+                liveState: liveSnap.liveState,
+                nextActions: [
+                  `Re-attach and keep waiting: call wait({ taskIds: ["${taskId}"] })`,
+                  `Keep running in background (auto 20-min checkpoint + completion callback to this session): no kill needed`,
+                  `Terminate if stuck/deadlocked: call exec({ action: "kill", taskId: "${taskId}" })`,
+                ],
+              },
+              null,
+              2
+            ),
+            12000
+          ),
+        };
+      }
+
+      case "session": {
+        const action = String(args.action || "");
+        if (action === "list") {
+          const limit = Number(args.limit) || 20;
+          return {
+            ok: true,
+            category: "search",
+            summary: "查看会话列表",
+            output: JSON.stringify(ctx.sessionStore.listSessions(limit), null, 2),
+          };
+        }
+        if (action === "read") {
+          const targetId = String(args.sessionId || "");
+          const data = ctx.sessionStore.readSession(targetId, Number(args.limit) || 12);
+          if (!data) {
+            return {
+              ok: false,
+              category: "search",
+              summary: `查看会话 ${targetId}`,
+              output: `Session "${targetId}" not found`,
+            };
+          }
+          return {
+            ok: true,
+            category: "search",
+            summary: `读取会话：${data.title}`,
+            output: truncateText(JSON.stringify(data, null, 2), 10000),
+          };
+        }
+        if (action === "search") {
+          const q = String(args.query || "");
+          const hits = ctx.sessionStore.searchSessions(q, Number(args.limit) || 15);
+          return {
+            ok: true,
+            category: "search",
+            summary: `跨会话检索 "${q}"`,
+            output: JSON.stringify(hits, null, 2),
+          };
+        }
+        return { ok: false, category: "search", summary: `session.${action}`, output: `Unsupported session action: ${action}` };
+      }
+
+      case "plan": {
+        // Supports full replacement (`set`) AND surgical runtime adjustment (`update` / `add` / `remove` / `clear`)
+        const action = String(args.action || (Array.isArray(args.steps) ? "set" : "update"));
+        let steps = [...ctx.session.currentPlan];
+
+        if (action === "set") {
+          steps = normalizeSteps(args.steps);
+        } else if (action === "clear") {
+          steps = [];
+        } else if (action === "update") {
+          const sid = String(args.stepId || "");
+          const idx = steps.findIndex((s) => s.id === sid);
+          if (idx === -1) {
+            return { ok: false, category: "mcp", summary: `更新步骤 ${sid}`, output: `Step "${sid}" not found in current plan` };
+          }
+          const validStatus =
+            args.status && ["pending", "in_progress", "done", "skipped", "failed"].includes(String(args.status))
+              ? (String(args.status) as PlanStep["status"])
+              : steps[idx].status;
+          steps[idx] = {
+            ...steps[idx],
+            title: typeof args.title === "string" && args.title.trim() ? args.title.trim() : steps[idx].title,
+            status: validStatus,
+          };
+        } else if (action === "add") {
+          const title = String(args.title || "").trim();
+          if (!title) throw new Error("title is required for plan.add");
+          const newStep: PlanStep = {
+            id: typeof args.stepId === "string" && args.stepId.trim() ? args.stepId.trim() : `s-${steps.length + 1}`,
+            title,
+            status: (
+              args.status && ["pending", "in_progress", "done", "skipped", "failed"].includes(String(args.status))
+                ? String(args.status)
+                : "pending"
+            ) as PlanStep["status"],
+          };
+          const afterId = typeof args.afterStepId === "string" ? args.afterStepId : "";
+          const afterIdx = afterId ? steps.findIndex((s) => s.id === afterId) : -1;
+          if (afterIdx >= 0) {
+            steps.splice(afterIdx + 1, 0, newStep);
+          } else {
+            steps.push(newStep);
+          }
+        } else if (action === "remove") {
+          const sid = String(args.stepId || "");
+          steps = steps.filter((s) => s.id !== sid);
+        } else {
+          return { ok: false, category: "mcp", summary: `plan.${action}`, output: `Unsupported plan action: ${action}` };
+        }
+
+        ctx.session.currentPlan = steps;
+        ctx.sessionStore.setPlan(ctx.session.id, steps);
+        ctx.onPlanUpdated(steps);
+        return {
+          ok: true,
+          category: "mcp",
+          summary: `调整执行计划（${steps.filter((s) => s.status === "done").length}/${steps.length}）`,
+          output: JSON.stringify({ action, steps }, null, 2),
+        };
+      }
+
+      case "subagent": {
+        const action = String(args.action || "spawn");
+        if (action === "list") {
+          return {
+            ok: true,
+            category: "mcp",
+            summary: "查看子 Agent 任务列表",
+            output: JSON.stringify(ctx.taskManager.listTasks(ctx.session.id, "subagent"), null, 2),
+          };
+        }
+        if (action === "cancel") {
+          const tid = String(args.taskId || "");
+          const ok = ctx.taskManager.cancelTask(tid);
+          return {
+            ok,
+            category: "mcp",
+            summary: `取消子 Agent ${tid}`,
+            output: ok ? `Cancelled subagent task ${tid}` : `Subagent task ${tid} not running`,
+          };
+        }
+        if (action === "spawn") {
+          const task = String(args.task || "").trim();
+          if (!task) throw new Error("subagent.spawn requires `task` (Module 1: original request)");
+
+          const title = String(args.title || task.slice(0, 36)).trim();
+          const initialPlan = normalizeSteps(args.initialPlan);
+          const pinnedOverrides: PinnedCoreOverrides = {
+            hardConstraints: Array.isArray(args.hardConstraints)
+              ? args.hardConstraints.map((x) => String(x).trim()).filter(Boolean)
+              : undefined,
+            allowedTools: Array.isArray(args.allowedTools)
+              ? args.allowedTools.map((x) => String(x).trim()).filter(Boolean)
+              : undefined,
+            skillDomains: Array.isArray(args.skillDomains)
+              ? args.skillDomains.map((x) => String(x).trim()).filter(Boolean)
+              : undefined,
+          };
+          const blocking = args.blocking !== false; // default blocking=true for direct parent wait
+          const autoCallback = args.autoCallback !== false;
+
+          const res = await ctx.spawnSubagent({
+            title,
+            task,
+            initialPlan,
+            pinnedOverrides,
+            blocking,
+            autoCallback,
+          });
+
+          return {
+            ok: res.status === "completed" || res.status === "running",
+            category: "mcp",
+            summary: blocking
+              ? `子 Agent「${title}」完成`
+              : `已后台派发子 Agent「${title}」`,
+            output: truncateText(JSON.stringify(res, null, 2), 12000),
+          };
+        }
+        return { ok: false, category: "mcp", summary: `subagent.${action}`, output: `Unsupported subagent action: ${action}` };
+      }
+
+      case "wait": {
+        const taskIds = Array.isArray(args.taskIds)
+          ? args.taskIds.map((x) => String(x).trim()).filter(Boolean)
+          : [];
+        const mode = args.mode === "any" ? "any" : "all";
+        const timeoutMs =
+          typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs)
+            ? args.timeoutMs
+            : DEFAULT_CHECKPOINT_INTERVAL_MS;
+
+        const waitRes = await ctx.taskManager.waitForTasks({
+          taskIds,
+          callbackSessionId: ctx.session.id,
+          mode,
+          timeoutMs,
+          signal: ctx.signal,
+        });
+
+        const isCheckpoint = waitRes.timedOut && waitRes.stillRunning.length > 0;
+        const payload = isCheckpoint
+          ? {
+              ...waitRes,
+              checkpoint: true,
+              hint:
+                "Task(s) are still running at checkpoint (NOT killed). Inspect `stillRunning[*].liveState` (elapsedMs, idleMs, stdoutTail, stderrTail) to judge progress vs deadlock: call `wait({ taskIds })` again to re-attach, leave running for async 20-min checkpoint/completion callbacks, or call `exec({ action: \"kill\", taskId })` to terminate.",
+            }
+          : waitRes;
+
+        return {
+          ok: !waitRes.aborted,
+          category: "mcp",
+          summary: isCheckpoint
+            ? `巡检回调（已完成 ${waitRes.completed.length}，仍在运行 ${waitRes.stillRunning.length}）`
+            : `阻塞等待任务（完成 ${waitRes.completed.length} 项）`,
+          output: truncateText(JSON.stringify(payload, null, 2), 12000),
+        };
+      }
+
+      case "mcp": {
+        if (!ctx.mcpManager) {
+          return {
+            ok: false,
+            category: "mcp",
+            summary: "MCP 管理器未初始化",
+            output: "McpManager is not available in this runtime.",
+          };
+        }
+        const action = String(args.action || "servers");
+
+        if (action === "servers") {
+          const list = ctx.mcpManager.listServers().map((s) => ({
+            id: s.id,
+            name: s.name,
+            transport: s.transport,
+            url: s.url,
+            command: s.command,
+            status: s.status,
+            toolsCount: s.toolsCount,
+            tools: s.tools.map((t) => t.name),
+            error: s.error,
+          }));
+          return {
+            ok: true,
+            category: "mcp",
+            summary: `查看 MCP 服务（${list.length} 个）`,
+            output: JSON.stringify(list, null, 2),
+          };
+        }
+
+        if (action === "import_json") {
+          const rawJson =
+            typeof args.configJson === "string"
+              ? args.configJson
+              : args.configJson && typeof args.configJson === "object"
+                ? JSON.stringify(args.configJson)
+                : args.mcpServers
+                  ? JSON.stringify({ mcpServers: args.mcpServers })
+                  : "";
+          if (!rawJson.trim()) {
+            throw new Error("configJson is required for mcp.import_json");
+          }
+          const added = ctx.mcpManager.importConfigJson(rawJson);
+          const connectedResults: Array<Record<string, unknown>> = [];
+          for (const srv of added) {
+            try {
+              const st = await ctx.mcpManager.connectServer(srv.id);
+              connectedResults.push({
+                id: st.id,
+                name: st.name,
+                transport: st.transport,
+                status: st.status,
+                toolsCount: st.toolsCount,
+                tools: st.tools,
+              });
+            } catch (err) {
+              connectedResults.push({
+                id: srv.id,
+                name: srv.name,
+                transport: srv.transport,
+                status: "error",
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+          const anyOk = connectedResults.some((r) => r.status === "connected");
+          return {
+            ok: anyOk,
+            category: "mcp",
+            summary: `导入并连接 ${added.length} 个 MCP 服务`,
+            output: truncateText(JSON.stringify(connectedResults, null, 2), 14000),
+          };
+        }
+
+        if (action === "add") {
+          const name = String(args.name || args.server || "").trim();
+          if (!name) throw new Error("name is required for mcp.add");
+          const srv = ctx.mcpManager.upsertServer({
+            name,
+            description: typeof args.description === "string" ? args.description : undefined,
+            transport:
+              args.transport === "http" || args.transport === "sse" || args.transport === "stdio"
+                ? args.transport
+                : undefined,
+            url: typeof args.url === "string" ? args.url : undefined,
+            headers:
+              args.headers && typeof args.headers === "object"
+                ? (args.headers as Record<string, string>)
+                : undefined,
+            command: typeof args.command === "string" ? args.command : undefined,
+            args: Array.isArray(args.args) ? args.args.map(String) : undefined,
+            env:
+              args.env && typeof args.env === "object"
+                ? (args.env as Record<string, string>)
+                : undefined,
+            enabled: true,
+          });
+          const status = await ctx.mcpManager.connectServer(srv.id);
+          return {
+            ok: status.status === "connected",
+            category: "mcp",
+            summary: `添加并连接 MCP：${status.name}（${status.toolsCount} 工具）`,
+            output: truncateText(JSON.stringify(status, null, 2), 14000),
+          };
+        }
+
+        if (action === "connect") {
+          const target = String(args.server || args.name || "").trim();
+          if (!target) throw new Error("server is required for mcp.connect");
+          const status = await ctx.mcpManager.connectServer(target);
+          return {
+            ok: status.status === "connected",
+            category: "mcp",
+            summary: `连接 MCP：${status.name}（${status.toolsCount} 工具）`,
+            output: truncateText(JSON.stringify(status, null, 2), 14000),
+          };
+        }
+
+        if (action === "list_tools") {
+          const target = typeof args.server === "string" ? args.server.trim() : undefined;
+          const listed = await ctx.mcpManager.listTools(target || undefined);
+          return {
+            ok: true,
+            category: "mcp",
+            summary: target ? `列出 MCP 工具：${target}` : "列出全部 MCP 工具",
+            output: truncateText(JSON.stringify(listed, null, 2), 16000),
+          };
+        }
+
+        if (action === "cancel") {
+          const tid = String(args.taskId || "");
+          const ok = ctx.taskManager.cancelTask(tid);
+          return {
+            ok,
+            category: "mcp",
+            summary: `取消 MCP 任务 ${tid}`,
+            output: ok ? `Cancelled MCP task ${tid}` : `MCP task ${tid} not running`,
+          };
+        }
+
+        if (action === "remove") {
+          const target = String(args.server || args.name || "").trim();
+          const ok = ctx.mcpManager.removeServer(target);
+          return {
+            ok,
+            category: "mcp",
+            summary: `移除 MCP：${target}`,
+            output: ok ? `Removed MCP server "${target}"` : `MCP server "${target}" not found`,
+          };
+        }
+
+        if (action === "call") {
+          const server = String(args.server || args.name || "").trim();
+          const tool = String(args.tool || "").trim();
+          if (!server || !tool) {
+            throw new Error("server and tool are required for mcp.call");
+          }
+          const callArgs =
+            args.arguments && typeof args.arguments === "object"
+              ? (args.arguments as Record<string, unknown>)
+              : {};
+          const background = Boolean(args.background);
+          const waitBudgetMs =
+            typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs)
+              ? Math.min(60 * 60 * 1000, Math.max(500, args.timeoutMs))
+              : DEFAULT_CHECKPOINT_INTERVAL_MS;
+          const checkpointIntervalMs =
+            typeof args.checkpointMs === "number" && Number.isFinite(args.checkpointMs)
+              ? Math.max(0, Math.min(60 * 60 * 1000, args.checkpointMs))
+              : DEFAULT_CHECKPOINT_INTERVAL_MS;
+
+          return await executeTrackedMcpToolCall(
+            {
+              server,
+              tool,
+              callArgs,
+              background,
+              waitBudgetMs,
+              checkpointIntervalMs,
+            },
+            ctx
+          );
+        }
+
+        return {
+          ok: false,
+          category: "mcp",
+          summary: `mcp.${action}`,
+          output: `Unsupported mcp action: ${action}`,
+        };
+      }
+
+      default:
+        return {
+          ok: false,
+          category: "mcp",
+          summary: `${name}`,
+          output: `Unknown core tool: ${name}`,
+        };
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      category: "mcp",
+      summary: `${name}`,
+      output: error instanceof Error ? error.message : String(error),
+    };
+  }
+}

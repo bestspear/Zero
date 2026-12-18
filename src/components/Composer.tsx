@@ -1,0 +1,928 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowUp,
+  Brain,
+  ChevronDown,
+  Compass,
+  FileCode2,
+  Paperclip,
+  Play,
+  Plus,
+  ShieldCheck,
+  SlidersHorizontal,
+  Square,
+  Terminal,
+  X,
+  Zap,
+} from "lucide-react";
+import {
+  isDesktopRuntime,
+  pickAttachmentFiles,
+  searchWorkspaceFiles,
+} from "../services/desktopBridge";
+import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
+import type { AgentMode, FileEntry, ThinkingEffort } from "../types/agent";
+
+const MODE_ICONS: Record<AgentMode, React.FC<{ className?: string }>> = {
+  planning: SlidersHorizontal,
+  fast: Zap,
+  auto: Compass,
+};
+
+export const Composer: React.FC = () => {
+  const t = useI18n();
+  const locale = useAppStore((s) => s.locale);
+  const composerDraft = useAppStore((s) => s.composerDraft);
+  const setComposerDraft = useAppStore((s) => s.setComposerDraft);
+  const attachments = useAppStore((s) => s.composerAttachments);
+  const addAttachment = useAppStore((s) => s.addAttachment);
+  const removeAttachment = useAppStore((s) => s.removeAttachment);
+  const agentMode = useAppStore((s) => s.agentMode);
+  const setAgentMode = useAppStore((s) => s.setAgentMode);
+  const agentConfig = useAppStore((s) => s.agentConfig);
+  const updateAgentConfig = useAppStore((s) => s.updateAgentConfig);
+  const setConversationModel = useAppStore((s) => s.setConversationModel);
+  const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
+  const workspace = useAppStore((s) => s.workspace);
+  const sendPrompt = useAppStore((s) => s.sendPrompt);
+  const cancelActiveRun = useAppStore((s) => s.cancelActiveRun);
+  const resumeActiveSession = useAppStore((s) => s.resumeActiveSession);
+  const cancelTask = useAppStore((s) => s.cancelTask);
+  const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
+  const runningTasks = useAppStore((s) => s.runningTasks);
+  const resumableSessions = useAppStore((s) => s.resumableSessions);
+  const conversations = useAppStore((s) => s.conversations);
+  const activeConversationId = useAppStore((s) => s.activeConversationId);
+
+  const activeConv = conversations.find((c) => c.id === activeConversationId);
+  const isBusy =
+    activeConv?.status === "running" || activeConv?.status === "waiting_approval";
+  const resumableInfo = activeConversationId
+    ? resumableSessions[activeConversationId]
+    : undefined;
+  const sessionTasks = useMemo(
+    () =>
+      runningTasks.filter(
+        (task) => task.callbackSessionId === activeConversationId && task.status === "running"
+      ),
+    [runningTasks, activeConversationId]
+  );
+  const isZh = locale === "zh-CN";
+
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [focused, setFocused] = useState(false);
+  const [openMenu, setOpenMenu] = useState<"mode" | "permission" | "thinking" | "model" | null>(
+    null
+  );
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (sessionTasks.length === 0) return;
+    setNowTick(Date.now());
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [sessionTasks.length]);
+
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionResults, setMentionResults] = useState<FileEntry[]>([]);
+  const [mentionIndex, setMentionIndex] = useState(0);
+
+  const slashCommands = useMemo(
+    () => [
+      { cmd: "/plan", title: t.composer.slash.plan.title, desc: t.composer.slash.plan.desc },
+      {
+        cmd: "/skill",
+        title: isZh ? "创建 Skill" : "Create Skill",
+        desc: isZh
+          ? "通过提示词让模型总结三层并注册新 Skill"
+          : "Create and register a 3-layer Skill via prompt",
+      },
+      {
+        cmd: "/compact",
+        title: isZh ? "压缩中间上下文" : "Compact Context",
+        desc: isZh
+          ? "摘要中间历史，完整保留 5 大核心模块"
+          : "Summarize middle history while pinning all 5 core modules",
+      },
+      { cmd: "/clear", title: t.composer.slash.clear.title, desc: t.composer.slash.clear.desc },
+    ],
+    [isZh, t]
+  );
+
+  // Real providers & enabled models configured by the user
+  const enabledProviderGroups = useMemo(() => {
+    const provs = agentConfig?.providers ?? [];
+    return provs
+      .filter((p) => p.enabled)
+      .map((p) => ({
+        provider: p,
+        models: p.models.filter((m) => m.enabled),
+      }))
+      .filter((g) => g.models.length > 0);
+  }, [agentConfig?.providers]);
+
+  const activeModelDisplay = useMemo(
+    () => resolveConversationModel(activeConv, agentConfig),
+    [activeConv, agentConfig]
+  );
+
+  const slashMatch = composerDraft.match(/^\/([a-zA-Z0-9-]*)$/);
+  const filteredSlash = slashMatch
+    ? slashCommands.filter((c) =>
+        c.cmd.toLowerCase().includes(slashMatch[0].toLowerCase())
+      )
+    : [];
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
+  }, [composerDraft]);
+
+  useEffect(() => {
+    const match = composerDraft.match(/(?:^|\s)@([^\s@]*)$/);
+    if (match) {
+      setMentionQuery(match[1]);
+      setMentionIndex(0);
+    } else {
+      setMentionQuery(null);
+      setMentionResults([]);
+    }
+  }, [composerDraft]);
+
+  useEffect(() => {
+    if (mentionQuery === null) return;
+    let cancelled = false;
+    searchWorkspaceFiles(workspace.path, mentionQuery, 8).then((res) => {
+      if (!cancelled) setMentionResults(res);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mentionQuery, workspace.path]);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const close = () => setOpenMenu(null);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [openMenu]);
+
+  const applySlash = (cmd: string) => {
+    if (cmd === "/clear") {
+      setComposerDraft("");
+      void sendPrompt("/clear");
+      return;
+    }
+    if (cmd === "/compact") {
+      setComposerDraft("");
+      void sendPrompt("/compact");
+      return;
+    }
+    setComposerDraft(`${cmd} `);
+    textareaRef.current?.focus();
+  };
+
+  const applyMention = (entry: FileEntry) => {
+    addAttachment({
+      id: `att-${entry.path}`,
+      name: entry.name,
+      path: entry.path,
+      kind: entry.isDir ? "folder" : "file",
+    });
+    const replaced = composerDraft.replace(/(?:^|\s)@[^\s@]*$/, (m) =>
+      m.startsWith(" ") ? " " : ""
+    );
+    setComposerDraft(replaced);
+    setMentionQuery(null);
+    textareaRef.current?.focus();
+  };
+
+  const handleAttachClick = async () => {
+    if (isDesktopRuntime()) {
+      const files = await pickAttachmentFiles(
+        workspace.path,
+        isZh ? "选择上下文文件" : "Attach Files to Context"
+      );
+      for (const fullPath of files) {
+        const rel = fullPath.startsWith(workspace.path)
+          ? fullPath.slice(workspace.path.length).replace(/^\/+/, "")
+          : fullPath;
+        const name = rel.split("/").pop() || rel;
+        addAttachment({
+          id: `att-${rel}`,
+          name,
+          path: rel,
+          kind: "file",
+        });
+      }
+      return;
+    }
+    setComposerDraft(composerDraft ? `${composerDraft} @` : "@");
+    textareaRef.current?.focus();
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+
+    if (filteredSlash.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashIndex((i) => (i + 1) % filteredSlash.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashIndex((i) => (i - 1 + filteredSlash.length) % filteredSlash.length);
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        applySlash(filteredSlash[slashIndex]?.cmd || filteredSlash[0].cmd);
+        return;
+      }
+    }
+
+    if (mentionQuery !== null && mentionResults.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setMentionIndex((i) => (i + 1) % mentionResults.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setMentionIndex(
+          (i) => (i - 1 + mentionResults.length) % mentionResults.length
+        );
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        applyMention(mentionResults[mentionIndex] || mentionResults[0]);
+        return;
+      }
+      if (e.key === "Escape") {
+        setMentionQuery(null);
+        return;
+      }
+    }
+
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (!isBusy && composerDraft.trim()) {
+        void sendPrompt();
+      }
+    }
+  };
+
+  const activeModeMeta = t.composer.modes[agentMode];
+  const ModeIcon = MODE_ICONS[agentMode];
+
+  return (
+    <div className="w-full min-w-0 shrink-0 px-6 pb-4 sm:px-8">
+      <div className="relative mx-auto w-full max-w-[760px]">
+      {/* Slash Command Menu */}
+      {filteredSlash.length > 0 && (
+        <div
+          style={{ boxShadow: "var(--shadow-popover)" }}
+          className="absolute right-0 bottom-full left-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5"
+        >
+          <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+            {t.composer.commandsHeader}
+          </div>
+          {filteredSlash.map((item, idx) => (
+            <button
+              key={item.cmd}
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                applySlash(item.cmd);
+              }}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-[12.5px] transition ${
+                idx === slashIndex
+                  ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <Terminal className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <span className="font-mono font-medium text-[var(--text-primary)]">
+                  {item.cmd}
+                </span>
+                <span className="text-[var(--text-muted)]">· {item.title}</span>
+              </div>
+              <span className="hidden text-[11.5px] text-[var(--text-muted)] sm:inline">
+                {item.desc}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* @ File Mention Menu */}
+      {mentionQuery !== null && (
+        <div
+          style={{ boxShadow: "var(--shadow-popover)" }}
+          className="absolute right-0 bottom-full left-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5"
+        >
+          <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+            {t.composer.mentionHeader} {mentionQuery ? `— "${mentionQuery}"` : ""}
+          </div>
+          {mentionResults.length > 0 ? (
+            mentionResults.map((entry, idx) => (
+              <button
+                key={entry.path}
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  applyMention(entry);
+                }}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition ${
+                  idx === mentionIndex
+                    ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                }`}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                  <span className="truncate font-medium text-[var(--text-primary)]">
+                    {entry.name}
+                  </span>
+                </div>
+                <span className="ml-3 truncate font-mono text-[11px] text-[var(--text-muted)]">
+                  {entry.path}
+                </span>
+              </button>
+            ))
+          ) : (
+            <div className="px-2.5 py-2 text-[12px] text-[var(--text-muted)]">
+              {t.composer.noMatchingFiles}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Resumable Snapshot Bar (shown when paused by user or interrupted; resumes silently without sending a chat message) */}
+      {!isBusy && resumableInfo && (
+        <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px]">
+          <span className="truncate text-[var(--text-secondary)]">
+            {resumableInfo.stopReason === "user_paused"
+              ? isZh
+                ? "任务已手动暂停（已保存执行快照）"
+                : "Task paused by user (snapshot saved)"
+              : isZh
+                ? "任务因进程关闭中断（可从快照恢复）"
+                : "Task interrupted by shutdown (snapshot available)"}
+            {resumableInfo.planProgress !== "none" && (
+              <span className="ml-1.5 font-mono text-[11px] text-[var(--text-muted)]">
+                · {resumableInfo.planProgress}
+              </span>
+            )}
+          </span>
+          <button
+            type="button"
+            onClick={() => void resumeActiveSession()}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-fg)] transition hover:opacity-90"
+          >
+            <Play className="h-3 w-3 fill-current" />
+            <span>{isZh ? "继续执行" : "Resume"}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Running Tasks Tray (only visible when active commands / MCP / subagents are running) */}
+      {sessionTasks.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px]">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            {sessionTasks.map((task) => {
+              const kindLabel =
+                task.kind === "subagent"
+                  ? isZh
+                    ? "子 Agent"
+                    : "Subagent"
+                  : task.kind === "mcp"
+                    ? "MCP"
+                    : isZh
+                      ? "命令"
+                      : "Cmd";
+              return (
+                <div
+                  key={task.id}
+                  className="inline-flex max-w-[340px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[var(--text-secondary)]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (task.kind === "subagent" && task.subagentSessionId) {
+                        openSubagentInSidePane(task.subagentSessionId);
+                      }
+                    }}
+                    title={
+                      task.kind === "subagent"
+                        ? isZh
+                          ? "点击在右侧查看子 Agent 对话详情"
+                          : "Click to inspect subagent conversation in right pane"
+                        : task.label
+                    }
+                    className={`flex min-w-0 items-center gap-1.5 text-left ${
+                      task.kind === "subagent" && task.subagentSessionId
+                        ? "cursor-pointer hover:text-[var(--text-primary)]"
+                        : "cursor-default"
+                    }`}
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" />
+                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
+                      {kindLabel}
+                    </span>
+                    <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
+                      {task.label}
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                      {(() => {
+                        const sec = Math.max(0, Math.floor((nowTick - task.startedAt) / 1000));
+                        const m = Math.floor(sec / 60);
+                        const s = sec % 60;
+                        return m > 0 ? `${m}:${String(s).padStart(2, "0")}` : `${sec}s`;
+                      })()}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void cancelTask(task.id)}
+                    title={isZh ? "停止该任务" : "Stop this task"}
+                    className="ml-0.5 inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" />
+                    <span>{isZh ? "停止" : "Stop"}</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          {sessionTasks.length > 1 && (
+            <button
+              type="button"
+              onClick={() => void cancelActiveRun()}
+              className="shrink-0 rounded-md px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
+            >
+              {isZh ? "全部停止" : "Stop all"}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Main Composer Box */}
+      <div
+        style={{ boxShadow: "var(--shadow-composer)" }}
+        className={`rounded-2xl border bg-[var(--bg-elevated)] transition-colors ${
+          focused
+            ? "border-[var(--border-focus)]"
+            : "border-[var(--border-subtle)]"
+        }`}
+      >
+        {attachments.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-2.5">
+            {attachments.map((att) => (
+              <span
+                key={att.id}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11.5px] text-[var(--text-primary)]"
+              >
+                <FileCode2 className="h-3 w-3 text-[var(--text-muted)]" />
+                <span className="max-w-[180px] truncate font-mono">{att.path}</span>
+                <button
+                  type="button"
+                  onClick={() => removeAttachment(att.id)}
+                  className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+
+        <textarea
+          ref={textareaRef}
+          rows={1}
+          value={composerDraft}
+          onChange={(e) => {
+            setComposerDraft(e.target.value);
+            setSlashIndex(0);
+          }}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+          onKeyDown={handleKeyDown}
+          placeholder={t.composer.placeholder}
+          className="w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+        />
+
+        <div className="flex items-center justify-between gap-2 px-2.5 pt-0.5 pb-2.5">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={handleAttachClick}
+              title={t.composer.attachTitle}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Paperclip className="h-3.5 w-3.5" />
+            </button>
+
+            {/* Mode Selector */}
+            <div className="relative" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                onClick={() => setOpenMenu(openMenu === "mode" ? null : "mode")}
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <ModeIcon className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <span>{activeModeMeta.label}</span>
+                <ChevronDown className="h-3 w-3 opacity-50" />
+              </button>
+
+              {openMenu === "mode" && (
+                <div
+                  style={{ boxShadow: "var(--shadow-popover)" }}
+                  className="absolute bottom-full left-0 z-30 mb-1.5 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
+                >
+                  {(["planning", "fast", "auto"] as AgentMode[]).map((m) => {
+                    const meta = t.composer.modes[m];
+                    const Icon = MODE_ICONS[m];
+                    const active = m === agentMode;
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => {
+                          setAgentMode(m);
+                          setOpenMenu(null);
+                        }}
+                        className={`flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition ${
+                          active
+                            ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                            : "hover:bg-[var(--bg-hover)]"
+                        }`}
+                      >
+                        <Icon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+                        <div>
+                          <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                            {meta.label}
+                          </div>
+                          <div className="text-[11px] text-[var(--text-muted)]">
+                            {meta.desc}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Permission Mode Selector (Full Access / Auto Approve / Manual) */}
+            <div className="relative" onClick={(e) => e.stopPropagation()}>
+              {(() => {
+                const autoApprove = agentConfig?.autoApprove ?? true;
+                const fullAccess = agentConfig?.fullAccess ?? true;
+                const permKey =
+                  autoApprove && fullAccess
+                    ? "full"
+                    : autoApprove
+                      ? "auto"
+                      : "manual";
+                const permLabel = isZh
+                  ? permKey === "full"
+                    ? "完整权限"
+                    : permKey === "auto"
+                      ? "自动审批"
+                      : "手动审批"
+                  : permKey === "full"
+                    ? "Full Access"
+                    : permKey === "auto"
+                      ? "Auto Approve"
+                      : "Ask First";
+                return (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setOpenMenu(openMenu === "permission" ? null : "permission")}
+                      title={isZh ? "执行权限与审批策略" : "Execution permissions & approval policy"}
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] transition ${
+                        permKey === "full"
+                          ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5 opacity-80" />
+                      <span>{permLabel}</span>
+                    </button>
+
+                    {openMenu === "permission" && (
+                      <div
+                        style={{ boxShadow: "var(--shadow-popover)" }}
+                        className="absolute bottom-full left-0 z-30 mb-1.5 w-64 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
+                      >
+                        {(
+                          [
+                            {
+                              key: "full",
+                              autoApprove: true,
+                              fullAccess: true,
+                              label: isZh ? "完整权限 · 全自动审批" : "Full Access + Auto Approve",
+                              desc: isZh
+                                ? "零审批弹窗，允许读写本机任意路径与执行命令"
+                                : "Zero prompts; unrestricted local paths & commands",
+                            },
+                            {
+                              key: "auto",
+                              autoApprove: true,
+                              fullAccess: false,
+                              label: isZh ? "工作区自动审批" : "Workspace Auto Approve",
+                              desc: isZh
+                                ? "零审批弹窗，文件与命令限定在当前项目目录内"
+                                : "Zero prompts; confined to project workspace",
+                            },
+                            {
+                              key: "manual",
+                              autoApprove: false,
+                              fullAccess: false,
+                              label: isZh ? "手动审批（安全模式）" : "Manual Approval",
+                              desc: isZh
+                                ? "执行命令、删除文件、打开应用前弹出确认"
+                                : "Ask before running commands or destructive ops",
+                            },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            onClick={() => {
+                              void updateAgentConfig({
+                                autoApprove: opt.autoApprove,
+                                fullAccess: opt.fullAccess,
+                              });
+                              setOpenMenu(null);
+                            }}
+                            className={`flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left transition ${
+                              permKey === opt.key
+                                ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                            }`}
+                          >
+                            <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                              {opt.label}
+                            </span>
+                            <span className="text-[10.5px] text-[var(--text-muted)]">
+                              {opt.desc}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+
+            {/* Thinking Mode Selector */}
+            <div className="relative" onClick={(e) => e.stopPropagation()}>
+              {(() => {
+                const thinkingOn = agentConfig?.thinkingEnabled ?? true;
+                const effort: ThinkingEffort = agentConfig?.thinkingEffort ?? "medium";
+                const effortLabel = isZh
+                  ? effort === "low"
+                    ? "低"
+                    : effort === "high"
+                      ? "高"
+                      : "中"
+                  : effort === "low"
+                    ? "Low"
+                    : effort === "high"
+                      ? "High"
+                      : "Med";
+                return (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setOpenMenu(openMenu === "thinking" ? null : "thinking")}
+                      title={isZh ? "思考模式（深度推理）" : "Thinking mode"}
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] transition ${
+                        thinkingOn
+                          ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                          : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      <Brain className="h-3.5 w-3.5 opacity-80" />
+                      <span>
+                        {thinkingOn
+                          ? isZh
+                            ? `思考 · ${effortLabel}`
+                            : `Think · ${effortLabel}`
+                          : isZh
+                            ? "思考关"
+                            : "Think off"}
+                      </span>
+                    </button>
+
+                    {openMenu === "thinking" && (
+                      <div
+                        style={{ boxShadow: "var(--shadow-popover)" }}
+                        className="absolute bottom-full left-0 z-30 mb-1.5 w-52 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
+                      >
+                        {(
+                          [
+                            {
+                              key: "off",
+                              enabled: false,
+                              effort: effort,
+                              label: isZh ? "关闭思考" : "Off",
+                              desc: isZh ? "直接输出，响应更快" : "Direct output, faster",
+                            },
+                            {
+                              key: "low",
+                              enabled: true,
+                              effort: "low" as ThinkingEffort,
+                              label: isZh ? "思考 · 低" : "Low",
+                              desc: isZh ? "轻度推理（2K 预算）" : "Light reasoning (2K)",
+                            },
+                            {
+                              key: "medium",
+                              enabled: true,
+                              effort: "medium" as ThinkingEffort,
+                              label: isZh ? "思考 · 中（推荐）" : "Medium",
+                              desc: isZh ? "均衡推理（6K 预算）" : "Balanced reasoning (6K)",
+                            },
+                            {
+                              key: "high",
+                              enabled: true,
+                              effort: "high" as ThinkingEffort,
+                              label: isZh ? "思考 · 高" : "High",
+                              desc: isZh ? "深度推理（12K 预算）" : "Deep reasoning (12K)",
+                            },
+                          ] as const
+                        ).map((opt) => {
+                          const active = opt.enabled
+                            ? thinkingOn && effort === opt.effort
+                            : !thinkingOn;
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() => {
+                                void updateAgentConfig({
+                                  thinkingEnabled: opt.enabled,
+                                  thinkingEffort: opt.effort,
+                                });
+                                setOpenMenu(null);
+                              }}
+                              className={`flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left transition ${
+                                active
+                                  ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                              }`}
+                            >
+                              <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                                {opt.label}
+                              </span>
+                              <span className="text-[10.5px] text-[var(--text-muted)]">
+                                {opt.desc}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+
+            {/* Real User-Loaded Model Selector */}
+            <div className="relative" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                onClick={() => setOpenMenu(openMenu === "model" ? null : "model")}
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span className="max-w-[200px] truncate font-mono text-[11.5px]">
+                  {activeModelDisplay
+                    ? activeModelDisplay.modelId
+                    : isZh
+                      ? "未加载模型"
+                      : "Select model"}
+                </span>
+                <ChevronDown className="h-3 w-3 opacity-50" />
+              </button>
+
+              {openMenu === "model" && (
+                <div
+                  style={{ boxShadow: "var(--shadow-popover)" }}
+                  className="absolute bottom-full left-0 z-30 mb-1.5 w-72 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
+                >
+                  <div className="max-h-72 overflow-y-auto p-1">
+                    {enabledProviderGroups.length === 0 ? (
+                      <div className="px-3 py-4 text-center text-[12px] text-[var(--text-muted)]">
+                        {isZh
+                          ? "尚未加载任何模型，请先添加模型供应商"
+                          : "No models loaded yet. Add a provider first."}
+                      </div>
+                    ) : (
+                      enabledProviderGroups.map(({ provider, models }) => (
+                        <div key={provider.id} className="mb-1 last:mb-0">
+                          <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+                            {provider.name}
+                          </div>
+                          {models.map((m) => {
+                            const selected =
+                              activeModelDisplay?.providerId === provider.id &&
+                              activeModelDisplay?.modelId === m.id;
+                            return (
+                              <button
+                                key={`${provider.id}:${m.id}`}
+                                type="button"
+                                onClick={() => {
+                                  if (activeConversationId) {
+                                    void setConversationModel(
+                                      activeConversationId,
+                                      provider.id,
+                                      m.id
+                                    );
+                                  }
+                                  setOpenMenu(null);
+                                }}
+                                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition ${
+                                  selected
+                                    ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                                }`}
+                              >
+                                <span className="truncate font-mono">{m.id}</span>
+                                {m.contextWindowTokens && (
+                                  <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                                    {m.contextWindowTokens >= 1_000_000
+                                      ? `${
+                                          Number.isInteger(m.contextWindowTokens / 1_000_000)
+                                            ? m.contextWindowTokens / 1_000_000
+                                            : (m.contextWindowTokens / 1_000_000).toFixed(1)
+                                        }M`
+                                      : `${Math.round(m.contextWindowTokens / 1000)}K`}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="border-t border-[var(--border-subtle)] p-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        setSettingsOpen(true);
+                      }}
+                      className="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>{isZh ? "管理供应商与加载模型" : "Manage Providers & Models"}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {isBusy ? (
+              <button
+                type="button"
+                onClick={() => void cancelActiveRun()}
+                title={t.composer.stopRun}
+                aria-label={t.composer.stopRun}
+                className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-2.5 text-[11.5px] font-medium text-[var(--accent-fg)] transition hover:opacity-85"
+              >
+                <Square className="h-2.5 w-2.5 fill-current" />
+                <span>{isZh ? "停止" : "Stop"}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!composerDraft.trim()}
+                onClick={() => void sendPrompt()}
+                title={t.composer.sendMessage}
+                aria-label={t.composer.sendMessage}
+                className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-fg)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-25"
+              >
+                <ArrowUp className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+      </div>
+    </div>
+  );
+};

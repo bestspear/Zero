@@ -1,0 +1,318 @@
+@import "tailwindcss";
+
+:root {
+  --bg-app: #f7f7f8;
+  --bg-sidebar: #f2f2f3;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #ededef;
+  --bg-hover: rgba(0, 0, 0, 0.045);
+  --bg-active: rgba(0, 0, 0, 0.07);
+
+  --border-subtle: rgba(0, 0, 0, 0.075);
+  --border-strong: rgba(0, 0, 0, 0.14);
+  --border-focus: rgba(0, 0, 0, 0.28);
+
+  --text-primary: #18181b;
+  --text-secondary: #52525b;
+  --text-muted: #8a8a93;
+
+  --accent: #18181b;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(0, 0, 0, 0.055);
+  --accent-text: #27272a;
+  --link: #2563eb;
+
+  --shadow-composer: 0 4px 20px -4px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.04);
+  --shadow-popover: 0 14px 36px -10px rgba(0, 0, 0, 0.14);
+}
+
+.dark {
+  --bg-app: #19191b;
+  --bg-sidebar: #151516;
+  --bg-surface: #1b1b1d;
+  --bg-elevated: #222224;
+  --bg-subtle: #2a2a2d;
+  --bg-hover: rgba(255, 255, 255, 0.05);
+  --bg-active: rgba(255, 255, 255, 0.085);
+
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --border-focus: rgba(255, 255, 255, 0.26);
+
+  --text-primary: #ebebea;
+  --text-secondary: #a1a19e;
+  --text-muted: #70706e;
+
+  --accent: #e8e8e6;
+  --accent-fg: #141415;
+  --accent-soft: rgba(255, 255, 255, 0.065);
+  --accent-text: #d6d6d2;
+  --link: #7ca8f8;
+
+  --shadow-composer: 0 8px 28px -8px rgba(0, 0, 0, 0.45);
+  --shadow-popover: 0 18px 44px -12px rgba(0, 0, 0, 0.68);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family:
+    -apple-system,
+    BlinkMacSystemFont,
+    "SF Pro Text",
+    "Inter",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Microsoft YaHei",
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+code,
+pre,
+.font-mono {
+  font-family:
+    "SF Mono",
+    "JetBrains Mono",
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    monospace;
+}
+
+/* Native macOS Tauri drag region */
+[data-tauri-drag-region] {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+[data-tauri-drag-region] button,
+[data-tauri-drag-region] input,
+[data-tauri-drag-region] a,
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Minimal scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 9999px;
+}
+
+*:hover::-webkit-scrollbar-thumb {
+  background: rgba(140, 140, 140, 0.24);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(140, 140, 140, 0.4);
+}
+
+/* Restrained thinking shimmer */
+@keyframes shimmer-text {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.thinking-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--text-muted) 0%,
+    var(--text-primary) 45%,
+    var(--text-muted) 90%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shimmer-text 2.4s linear infinite;
+}
+
+@keyframes pulse-ring {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.7;
+  }
+  70% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+}
+
+.animate-pulse-ring {
+  animation: pulse-ring 1.8s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+}
+
+/* Markdown Prose Styling */
+.zero-markdown {
+  min-width: 0;
+  max-width: 100%;
+  font-size: 14px;
+  line-height: 1.68;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.zero-markdown > *:first-child {
+  margin-top: 0;
+}
+
+.zero-markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.zero-markdown h1,
+.zero-markdown h2,
+.zero-markdown h3,
+.zero-markdown h4 {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  margin-top: 1.35em;
+  margin-bottom: 0.55em;
+  line-height: 1.35;
+}
+
+.zero-markdown h1 {
+  font-size: 1.28rem;
+}
+
+.zero-markdown h2 {
+  font-size: 1.06rem;
+  padding-bottom: 0.3rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.zero-markdown h3 {
+  font-size: 0.95rem;
+}
+
+.zero-markdown p {
+  margin: 0.65em 0;
+}
+
+.zero-markdown ul,
+.zero-markdown ol {
+  margin: 0.6em 0;
+  padding-left: 1.35rem;
+}
+
+.zero-markdown ul {
+  list-style-type: disc;
+}
+
+.zero-markdown ol {
+  list-style-type: decimal;
+}
+
+.zero-markdown li {
+  margin: 0.3em 0;
+}
+
+.zero-markdown li::marker {
+  color: var(--text-muted);
+}
+
+.zero-markdown strong {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.zero-markdown blockquote {
+  margin: 0.85em 0;
+  padding: 0.6rem 0.9rem;
+  border-left: 2px solid var(--border-strong);
+  background: var(--bg-subtle);
+  border-radius: 0 6px 6px 0;
+  color: var(--text-secondary);
+}
+
+.zero-markdown blockquote p {
+  margin: 0.25em 0;
+}
+
+.zero-markdown a {
+  color: var(--link);
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
+  transition: border-color 140ms ease;
+}
+
+.zero-markdown a:hover {
+  border-bottom-color: var(--link);
+}
+
+.zero-markdown :not(pre) > code {
+  font-size: 0.84em;
+  padding: 0.14em 0.42em;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.zero-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.zero-markdown th,
+.zero-markdown td {
+  padding: 0.5rem 0.72rem;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: top;
+}
+
+.zero-markdown th {
+  background: var(--bg-subtle);
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.zero-markdown tr:last-child td {
+  border-bottom: none;
+}
+
+.zero-markdown hr {
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  margin: 1.2em 0;
+}
