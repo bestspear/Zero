@@ -173,6 +173,8 @@ export interface Conversation {
   providerId?: string;
   /** Per-session selected model ID (isolated from other sessions & global default) */
   modelId?: string;
+  /** Latest execution plan / goals pinned at the bottom of this session */
+  currentPlan?: StepItem[];
 }
 
 export interface SessionSummaryRecord {
@@ -184,6 +186,7 @@ export interface SessionSummaryRecord {
   workspacePath: string;
   originalUserRequest: string;
   planProgress: string;
+  currentPlan?: StepItem[];
   messageCount: number;
   compactionCount: number;
   providerId?: string;

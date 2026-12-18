@@ -117,6 +117,29 @@ function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string {
     .join("\n\n");
 }
 
+function isPlanAllCompleted(plan: PlanStep[]): boolean {
+  return plan.length > 0 && plan.every((s) => s.status === "done" || s.status === "skipped");
+}
+
+/**
+ * Returns true if the session's currentPlan is already 100% finished AND
+ * a newer user turn arrived after the last `plan` tool call (meaning the
+ * completed plan belonged to a prior turn and is stale for the current turn).
+ */
+function hasUserTurnAfterLastPlan(session: AgentSessionRecord): boolean {
+  let lastPlanIdx = -1;
+  let lastUserIdx = -1;
+  for (let i = 0; i < session.middleMessages.length; i++) {
+    const m = session.middleMessages[i];
+    if (m.role === "user" && !m.content.startsWith("[Callback Received")) {
+      lastUserIdx = i;
+    } else if (m.role === "assistant" && m.toolCalls?.some((tc) => tc.name === "plan")) {
+      lastPlanIdx = i;
+    }
+  }
+  return lastUserIdx > lastPlanIdx;
+}
+
 export class AgentLoopEngine {
   private configStore: ConfigStore;
   private skillStore: SkillStore;
@@ -462,6 +485,14 @@ export class AgentLoopEngine {
         }
       }
 
+      // For a new user turn (not an async callback wakeup), if the previous turn's plan
+      // was already 100% completed, clear that stale completed plan so each turn starts clean:
+      // the model will set a fresh plan if the new turn is multi-step, or leave empty if not.
+      // (Unfinished plans remain intact so follow-up instructions can seamlessly continue/adjust them.)
+      if (!input.isCallbackWakeup && isPlanAllCompleted(session.currentPlan)) {
+        session.currentPlan = [];
+      }
+
       // Append user input (or callback wakeup prompt) to middle history
       session.middleMessages.push({
         role: "user",
@@ -470,14 +501,12 @@ export class AgentLoopEngine {
       });
       this.sessionStore.update(session);
 
-      if (session.currentPlan.length > 0) {
-        hooks.emit({
-          ...base,
-          type: "steps_updated",
-          blockId: `${input.runId}-plan`,
-          steps: session.currentPlan,
-        });
-      }
+      hooks.emit({
+        ...base,
+        type: "steps_updated",
+        blockId: `${input.runId}-plan`,
+        steps: session.currentPlan,
+      });
 
       const finalText = await this.executeLoopForSession({
         session,
@@ -631,6 +660,11 @@ export class AgentLoopEngine {
 
       // Repair any interrupted mid-tool snapshot cleanly without adding any user message
       this.repairSnapshotForResume(session, input.reason);
+      // If a previous turn's plan was already 100% completed before a newer user turn started,
+      // clear the stale completed plan so the resumed turn establishes its own real plan (or stays empty).
+      if (isPlanAllCompleted(session.currentPlan) && hasUserTurnAfterLastPlan(session)) {
+        session.currentPlan = [];
+      }
       session.status = "running";
       session.stopReason = undefined;
       session.lastRunConfig = {
@@ -662,14 +696,12 @@ export class AgentLoopEngine {
               : "Resuming from saved snapshot...",
       });
 
-      if (session.currentPlan.length > 0) {
-        hooks.emit({
-          ...base,
-          type: "steps_updated",
-          blockId: `${input.runId}-plan`,
-          steps: session.currentPlan,
-        });
-      }
+      hooks.emit({
+        ...base,
+        type: "steps_updated",
+        blockId: `${input.runId}-plan`,
+        steps: session.currentPlan,
+      });
 
       const resumeNote =
         input.reason === "auto_restart"
@@ -1001,7 +1033,7 @@ export class AgentLoopEngine {
       }
 
       // 1. Compile context (5 never-compressed core modules + conditional Skill authoring + middle history)
-      let compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS);
+      let compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS, { mode });
       if (emitToUi) {
         hooks.emit({ ...base, type: "context_updated", breakdown: compiled.breakdown });
       }
@@ -1054,7 +1086,7 @@ export class AgentLoopEngine {
           });
         }
 
-        compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS);
+        compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS, { mode });
         if (emitToUi) {
           hooks.emit({ ...base, type: "context_updated", breakdown: compiled.breakdown });
         }

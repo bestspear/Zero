@@ -53,9 +53,19 @@ export function estimateTokens(text: string): number {
   return Math.ceil(cjk / 1.5 + other / 4);
 }
 
-function formatPlan(session: AgentSessionRecord): string {
+function isPlanAllCompleted(plan: AgentSessionRecord["currentPlan"]): boolean {
+  return (
+    plan.length > 0 &&
+    plan.every((s) => s.status === "done" || s.status === "skipped")
+  );
+}
+
+function formatPlan(session: AgentSessionRecord, mode?: string): string {
   if (session.currentPlan.length === 0) {
-    return "(No steps yet; call `plan` for multi-step tasks)";
+    if (mode === "planning") {
+      return "(No active plan yet. Planning mode is ON: for any multi-step/research/audit/coding task, call `plan({ action: \"set\", steps: [...] })` BEFORE other tools and keep step statuses updated. For trivial 1-turn Q&A with no multi-step goal, leave empty.)";
+    }
+    return "(No active plan yet. For any multi-step task, call `plan({ action: \"set\", steps: [...] })` to track goals and keep statuses updated; leave empty for simple single-turn answers.)";
   }
   const icons: Record<string, string> = {
     done: "[x]",
@@ -64,9 +74,19 @@ function formatPlan(session: AgentSessionRecord): string {
     skipped: "[-]",
     failed: "[!]",
   };
-  return session.currentPlan
-    .map((s) => `${icons[s.status] || "[ ]"} ${s.id}: ${s.title}`)
-    .join("\n");
+  const lines = session.currentPlan.map(
+    (s) => `${icons[s.status] || "[ ]"} ${s.id}: ${s.title}`
+  );
+  if (isPlanAllCompleted(session.currentPlan)) {
+    lines.push(
+      "(Note: All steps above are already completed. If working on a new multi-step goal, call `plan.set` to replace with the new steps; if no plan is needed, call `plan.clear`.)"
+    );
+  } else {
+    lines.push(
+      "(Sync with `plan`: update statuses as steps finish, `plan.set` if the user shifted to a new goal, or `plan.clear` if no longer applicable.)"
+    );
+  }
+  return lines.join("\n");
 }
 
 function serializeMiddleMessage(m: MiddleMessage): string {
@@ -113,7 +133,8 @@ export class ContextManager {
   compile(
     session: AgentSessionRecord,
     config: ContextConfig,
-    coreTools: CoreToolSchema[]
+    coreTools: CoreToolSchema[],
+    options?: { mode?: string }
   ): CompiledContext {
     // Respect parent-configured core module overrides (used by subagents)
     const effectiveConstraints =
@@ -161,12 +182,13 @@ export class ContextManager {
       session.originalUserRequest || "(empty)",
     ].join("\n");
 
+    const effectiveMode = options?.mode || session.lastRunConfig?.mode;
     const planSection = [
       "## Current Plan",
       `Workspace: ${session.workspacePath}${
-        session.parentSessionId ? ` | ParentSession: ${session.parentSessionId}` : ""
-      }`,
-      formatPlan(session),
+        effectiveMode ? ` | Mode: ${effectiveMode}` : ""
+      }${session.parentSessionId ? ` | ParentSession: ${session.parentSessionId}` : ""}`,
+      formatPlan(session, effectiveMode),
     ].join("\n");
 
     const skillView = this.skillStore.buildContextSection(

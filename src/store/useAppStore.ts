@@ -34,6 +34,7 @@ import type {
   ResumableSessionInfo,
   SidePaneTab,
   SkillsSnapshot,
+  StepItem,
   SubagentSessionRecord,
   SubagentViewState,
   ThemeMode,
@@ -666,9 +667,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       hydratedSubs[r.id] = hydrateSubagentFromRecord(r);
     }
     const backendModelByConv = new Map<string, { providerId?: string; model?: string }>();
+    const backendPlanByConv = new Map<string, StepItem[]>();
     for (const bs of backendSessions) {
       if (bs.providerId || bs.model) {
         backendModelByConv.set(bs.id, { providerId: bs.providerId, model: bs.model });
+      }
+      if (Array.isArray(bs.currentPlan)) {
+        backendPlanByConv.set(bs.id, bs.currentPlan);
       }
     }
     const defaultModel = resolveConversationModel(null, config);
@@ -681,7 +686,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       resumableSessions: toResumableMap(autoRes.resumable),
       subagentsById: { ...hydratedSubs, ...prev.subagentsById },
       conversations: prev.conversations.map((c) => {
-        if (c.providerId && c.modelId) return c;
+        let next = c;
+        if (backendPlanByConv.has(c.id)) {
+          next = { ...next, currentPlan: backendPlanByConv.get(c.id)! };
+        }
+        if (next.providerId && next.modelId) return next;
         const fromBackend = backendModelByConv.get(c.id);
         if (fromBackend?.model) {
           const matched = resolveConversationModel(
@@ -689,13 +698,13 @@ export const useAppStore = create<AppState>((set, get) => ({
             config
           );
           if (matched) {
-            return { ...c, providerId: matched.providerId, modelId: matched.modelId };
+            return { ...next, providerId: matched.providerId, modelId: matched.modelId };
           }
         }
-        if (c.messages.length > 0 && defaultModel) {
-          return { ...c, providerId: defaultModel.providerId, modelId: defaultModel.modelId };
+        if (next.messages.length > 0 && defaultModel) {
+          return { ...next, providerId: defaultModel.providerId, modelId: defaultModel.modelId };
         }
-        return c;
+        return next;
       }),
     }));
 
@@ -1273,6 +1282,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     };
 
     const resolvedModel = resolveConversationModel(conv, state.agentConfig);
+    const shouldClearCompletedPlan =
+      Boolean(conv.currentPlan && conv.currentPlan.length > 0) &&
+      conv.currentPlan!.every((st) => st.status === "done" || st.status === "skipped");
 
     set((s) => ({
       composerDraft: promptOverride ? s.composerDraft : "",
@@ -1288,6 +1300,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               liveFocus: TRANSLATIONS[s.locale].store.initializingLoop,
               providerId: resolvedModel?.providerId ?? c.providerId,
               modelId: resolvedModel?.modelId ?? c.modelId,
+              currentPlan: shouldClearCompletedPlan ? [] : c.currentPlan,
               messages: [...c.messages, userMsg, assistantMsg],
             }
           : c
@@ -1917,25 +1930,29 @@ export const useAppStore = create<AppState>((set, get) => ({
           case "steps_updated":
             return {
               ...conv,
-              messages: updateAssistant((msg) => {
-                const existingIdx = msg.blocks.findIndex((b) => b.kind === "steps");
-                if (existingIdx !== -1) {
-                  const copy = [...msg.blocks];
-                  copy[existingIdx] = {
-                    kind: "steps",
-                    id: copy[existingIdx].id,
-                    steps: event.steps,
-                  };
-                  return { ...msg, blocks: copy };
-                }
-                return {
-                  ...msg,
-                  blocks: [
-                    ...msg.blocks,
-                    { kind: "steps", id: event.blockId, steps: event.steps },
-                  ],
-                };
-              }),
+              currentPlan: event.steps,
+              messages:
+                event.steps.length === 0
+                  ? baseMessages
+                  : updateAssistant((msg) => {
+                      const existingIdx = msg.blocks.findIndex((b) => b.kind === "steps");
+                      if (existingIdx !== -1) {
+                        const copy = [...msg.blocks];
+                        copy[existingIdx] = {
+                          kind: "steps",
+                          id: copy[existingIdx].id,
+                          steps: event.steps,
+                        };
+                        return { ...msg, blocks: copy };
+                      }
+                      return {
+                        ...msg,
+                        blocks: [
+                          ...msg.blocks,
+                          { kind: "steps", id: event.blockId, steps: event.steps },
+                        ],
+                      };
+                    }),
             };
 
           case "tool_started":

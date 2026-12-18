@@ -27,6 +27,7 @@ import { useAppStore, useI18n } from "../store/useAppStore";
 import type { FileEntry, SidePaneTab, SubagentViewState } from "../types/agent";
 import { BrowserPane } from "./BrowserPane";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { PinnedGoalDock } from "./PinnedGoalDock";
 import { AssistantBlockRenderer } from "./TimelineBlocks";
 
 const TAB_ICONS: Record<SidePaneTab, React.FC<{ className?: string }>> = {
@@ -384,6 +385,12 @@ const SubagentsTab: React.FC = () => {
 
             <div ref={bottomRef} />
           </div>
+
+          {activeSub.plan.length > 0 && (
+            <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2.5">
+              <PinnedGoalDock steps={activeSub.plan} isZh={isZh} compact />
+            </div>
+          )}
         </>
       )}
     </div>

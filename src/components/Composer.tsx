@@ -21,7 +21,8 @@ import {
   searchWorkspaceFiles,
 } from "../services/desktopBridge";
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
-import type { AgentMode, FileEntry, ThinkingEffort } from "../types/agent";
+import type { AgentMode, FileEntry, StepItem, ThinkingEffort } from "../types/agent";
+import { PinnedGoalDock } from "./PinnedGoalDock";
 
 const MODE_ICONS: Record<AgentMode, React.FC<{ className?: string }>> = {
   planning: SlidersHorizontal,
@@ -67,6 +68,20 @@ export const Composer: React.FC = () => {
       ),
     [runningTasks, activeConversationId]
   );
+  const activePlan = useMemo<StepItem[]>(() => {
+    if (!activeConv) return [];
+    if (activeConv.currentPlan !== undefined) return activeConv.currentPlan;
+    // Fallback for historical conversations persisted prior to top-level `currentPlan`
+    for (let i = activeConv.messages.length - 1; i >= 0; i--) {
+      const m = activeConv.messages[i];
+      if (m.role !== "assistant") continue;
+      for (let j = m.blocks.length - 1; j >= 0; j--) {
+        const b = m.blocks[j];
+        if (b.kind === "steps") return b.steps;
+      }
+    }
+    return [];
+  }, [activeConv]);
   const isZh = locale === "zh-CN";
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -362,6 +377,11 @@ export const Composer: React.FC = () => {
             </div>
           )}
         </div>
+      )}
+
+      {/* Pinned Current Goal / Plan Dock (always visible above Composer whenever goals exist) */}
+      {activePlan.length > 0 && (
+        <PinnedGoalDock steps={activePlan} isZh={isZh} className="mb-2" />
       )}
 
       {/* Resumable Snapshot Bar (shown when paused by user or interrupted; resumes silently without sending a chat message) */}

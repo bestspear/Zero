@@ -17,6 +17,7 @@ export interface SessionSummaryItem {
   workspacePath: string;
   originalUserRequest: string;
   planProgress: string;
+  currentPlan?: PlanStep[];
   messageCount: number;
   compactionCount: number;
   providerId?: string;
@@ -312,6 +313,7 @@ export class SessionStore {
           workspacePath: s.workspacePath,
           originalUserRequest: s.originalUserRequest.slice(0, 160),
           planProgress: s.currentPlan.length > 0 ? `${done}/${s.currentPlan.length}` : "none",
+          currentPlan: s.currentPlan,
           messageCount: s.middleMessages.length,
           compactionCount: s.compactionCount,
           providerId: s.lastRunConfig?.providerId,
