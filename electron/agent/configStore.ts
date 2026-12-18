@@ -10,7 +10,7 @@ const LEGACY_RESTRICTIVE_CONSTRAINT =
 export const DEFAULT_HARD_CONSTRAINTS: string[] = [
   "始终围绕用户原始问题推进，不偏离目标，不编造未执行过的工具结果或文件内容。",
   "优先复用已有上下文与最小必要的工具调用，保持输出简洁、结构清晰。",
-  "遇到步骤变化时及时通过 plan 工具同步当前执行计划。",
+  "严格按当前执行计划逐步推进，步骤完成或范围变化时必须通过 plan 工具同步更新，禁止跳过未完成步骤直接结束。",
 ];
 
 export const DEFAULT_AGENT_CONFIG: AgentConfig = {

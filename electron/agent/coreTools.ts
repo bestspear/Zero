@@ -160,7 +160,7 @@ export const CORE_TOOL_SCHEMAS: CoreToolSchema[] = [
   {
     name: "plan",
     description:
-      "Dynamically adjust the pinned current execution plan. Actions: set(steps), update(stepId,status?,title?), add(title,afterStepId?,status?), remove(stepId), clear.",
+      "Dynamically manage the pinned current execution plan. Actions: set(steps), update(stepId,status?,title? OR updates:[{stepId,status?,title?}]), add(title,afterStepId?,status?), remove(stepId), clear.",
     parameters: {
       type: "object",
       properties: {
@@ -181,6 +181,22 @@ export const CORE_TOOL_SCHEMAS: CoreToolSchema[] = [
               },
             },
             required: ["id", "title", "status"],
+          },
+        },
+        updates: {
+          type: "array",
+          description: "Batch update multiple steps in one call.",
+          items: {
+            type: "object",
+            properties: {
+              stepId: { type: "string" },
+              title: { type: "string" },
+              status: {
+                type: "string",
+                enum: ["pending", "in_progress", "done", "skipped", "failed"],
+              },
+            },
+            required: ["stepId"],
           },
         },
         stepId: { type: "string" },
@@ -1445,20 +1461,53 @@ export async function executeCoreTool(
         } else if (action === "clear") {
           steps = [];
         } else if (action === "update") {
-          const sid = String(args.stepId || "");
-          const idx = steps.findIndex((s) => s.id === sid);
-          if (idx === -1) {
-            return { ok: false, category: "mcp", summary: `更新步骤 ${sid}`, output: `Step "${sid}" not found in current plan` };
-          }
-          const validStatus =
-            args.status && ["pending", "in_progress", "done", "skipped", "failed"].includes(String(args.status))
-              ? (String(args.status) as PlanStep["status"])
-              : steps[idx].status;
-          steps[idx] = {
-            ...steps[idx],
-            title: typeof args.title === "string" && args.title.trim() ? args.title.trim() : steps[idx].title,
-            status: validStatus,
+          const validStatuses = new Set(["pending", "in_progress", "done", "skipped", "failed"]);
+          const applyOne = (item: { stepId?: unknown; id?: unknown; status?: unknown; title?: unknown }) => {
+            const sid = String(item.stepId ?? item.id ?? "").trim();
+            if (!sid) return { ok: false, sid };
+            const idx = steps.findIndex((s) => s.id === sid);
+            if (idx === -1) return { ok: false, sid };
+            const validStatus =
+              item.status && validStatuses.has(String(item.status))
+                ? (String(item.status) as PlanStep["status"])
+                : steps[idx].status;
+            steps[idx] = {
+              ...steps[idx],
+              title:
+                typeof item.title === "string" && item.title.trim()
+                  ? item.title.trim()
+                  : steps[idx].title,
+              status: validStatus,
+            };
+            return { ok: true, sid };
           };
+
+          if (Array.isArray(args.updates) && args.updates.length > 0) {
+            const missing: string[] = [];
+            for (const rawItem of args.updates) {
+              if (!rawItem || typeof rawItem !== "object") continue;
+              const r = applyOne(rawItem as Record<string, unknown>);
+              if (!r.ok && r.sid) missing.push(r.sid);
+            }
+            if (missing.length > 0 && missing.length === args.updates.length) {
+              return {
+                ok: false,
+                category: "mcp",
+                summary: `批量更新步骤失败`,
+                output: `Step IDs not found in current plan: ${missing.join(", ")}`,
+              };
+            }
+          } else {
+            const r = applyOne(args);
+            if (!r.ok) {
+              return {
+                ok: false,
+                category: "mcp",
+                summary: `更新步骤 ${r.sid}`,
+                output: `Step "${r.sid}" not found in current plan`,
+              };
+            }
+          }
         } else if (action === "add") {
           const title = String(args.title || "").trim();
           if (!title) throw new Error("title is required for plan.add");
@@ -1488,11 +1537,25 @@ export async function executeCoreTool(
         ctx.session.currentPlan = steps;
         ctx.sessionStore.setPlan(ctx.session.id, steps);
         ctx.onPlanUpdated(steps);
+        const completedCount = steps.filter((s) => s.status === "done").length;
+        const remainingCount = steps.filter(
+          (s) => s.status === "pending" || s.status === "in_progress"
+        ).length;
         return {
           ok: true,
           category: "mcp",
-          summary: `调整执行计划（${steps.filter((s) => s.status === "done").length}/${steps.length}）`,
-          output: JSON.stringify({ action, steps }, null, 2),
+          summary: `调整执行计划（${completedCount}/${steps.length}）`,
+          output: JSON.stringify(
+            {
+              action,
+              completedCount,
+              remainingCount,
+              allResolved: remainingCount === 0,
+              steps,
+            },
+            null,
+            2
+          ),
         };
       }
 

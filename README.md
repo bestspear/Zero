@@ -15,12 +15,12 @@
 
 ---
 
-**Zero** is a calm, production-grade desktop AI Agent workspace built with Electron, React, and TypeScript. Designed around a **never-compressed pinned context architecture**, Zero runs long-horizon autonomous workflows with subagent orchestration, native MCP tool mounting, progressive-disclosure skills, snapshot crash recovery, and a built-in browser whose interactive WebView and Headless Chromium share the exact same cookies and cache.
+**Zero** is a calm, production-grade desktop AI Agent workspace built with Electron, React, and TypeScript. Designed around a **Tail-Anchored, Never-Compressed Context Architecture**, Zero runs long-horizon autonomous workflows (up to **1M-token** context windows) with near-100% KV-cache reuse, maximum recency attention on every step, plan completion enforcement, scoped subagent orchestration, native MCP tool mounting, progressive-disclosure skills, snapshot crash recovery, and a built-in browser whose WebView and Headless Chromium share identical cookies and cache.
 
 ## Highlights
 
-- **Pinned Core Context & Smart Compaction** — Every LLM call preserves 5+1 core modules verbatim and **never compresses** them: *Original User Request*, *Hard Constraints*, *Current Execution Plan*, *Ultra-Lean Core Tools*, *Progressive Skills*, and *MCP Server Directory*. When context approaches the configured budget (up to **1M tokens**), only the middle working history is summarized by the LLM.
-- **Unlimited Autonomous Loop** — No artificial step limits; the agent dynamically adjusts its execution plan (`plan`) and decides when the task is complete, while supporting instant manual stop (`■ Stop`) at any moment.
+- **Tail-Anchored Pinned Context & ~99% KV Cache Reuse** — Instead of stuffing mutable plans and rules at token 0 (where 200K+ histories dilute attention and every plan edit invalidates the entire prefix cache), Zero keeps an immutable 13-token `systemPrompt` + append-only history prefix, and **ephemerally anchors all 5+1 never-compressed core modules right at the tail** on every loop iteration (*Hard Constraints*, *Original User Request*, *Current Plan*, *Progressive Skills*, *MCP Directory*, plus *Core Tools*). When context approaches the configured budget (up to **1M tokens**), only middle working history is summarized by the LLM.
+- **Unlimited Loop + Adaptive Planning + Plan Completion Gate** — No artificial step caps. Each user turn starts with an isolated plan lifecycle (simple 1-turn Q&A stays clean with zero plan overhead; multi-step loops trigger a one-time recency reminder). An engine-level **Plan Completion Gate** prevents the agent from prematurely stopping while `pending` / `in_progress` steps remain, while still letting the agent pivot freely by explicitly adjusting steps via `plan` (including batch `updates`). Active goals remain pinned in a collapsible dock right above the composer.
 - **Scoped Subagents & Live Inspector** — Primary agents spawn child subagents by configuring their 5 pinned core modules explicitly, choosing blocking wait or async session-scoped callbacks. Every subagent streams live in a chat-like view inside the right-hand side pane.
 - **20-Minute Watchdog Checkpoints & Re-Attach** — Long-running shell commands and MCP calls never silently hang or get prematurely killed. At 20 minutes, Zero emits a live checkpoint (`stdoutTail`, `stderrTail`, `idleMs`) so the agent can inspect progress, re-attach via `wait`, keep running asynchronously, or terminate cleanly.
 - **Snapshot Resume & Crash Recovery** — Cleanly distinguishes **user-paused** runs (stays paused until you click *Resume*) from **process shutdown / crash** interruptions (automatically resumes on relaunch) — resuming directly from the persisted session snapshot without injecting fake user messages.
@@ -46,7 +46,7 @@ flowchart LR
   subgraph Main["Electron Main Process"]
     Bridge["AgentBridge (IPC)"]
     Loop["AgentLoopEngine\nUnlimited Loop + Subagents"]
-    Ctx["ContextManager\nPinned Core + LLM Compaction"]
+    Ctx["ContextManager\nTail-Anchored Pinned Core\n+ LLM Compaction"]
     Tools["Core Tools (10) + Native MCP"]
     Tasks["TaskManager\n20-min Watchdog + Callbacks"]
     Store["SessionStore · SkillStore · ConfigStore"]
@@ -70,18 +70,54 @@ flowchart LR
   Tools <--> MCP
 ```
 
-### Pinned Context Layout
+### Why Tail-Anchored Pinned Context?
 
-| Layer | Module | Compressed? | Notes |
+Traditional agent frameworks put all instructions, plans, and catalogs inside the top `systemPrompt`. Over long 100K–1M token sessions, that creates **two compounding bottlenecks**:
+
+1. **Attention Decay (*Lost in the Middle* / Recency Bias)**: RoPE relative-distance decay and Softmax dilution push system instructions hundreds of thousands of tokens behind the latest tool outputs, causing models to forget constraints or abandon plans mid-run.
+2. **Prefix / KV Cache Thrashing**: Whenever `Current Plan`, `Skills`, or `MCP` state changes inside `systemPrompt` (token 0), the entire 200K+ token prefix KV cache is invalidated on the very next turn—forcing full re-prefill, slower TTFT, and dramatically higher API cost.
+
+Zero solves both simultaneously by splitting each LLM request into an **immutable cached prefix** and an **ephemeral tail-anchored control frame**:
+
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│  IMMUTABLE PREFIX  (100% Append-Only → ~99% KV / Prefix Cache Hit Rate)    │
+│  1. Static Identity System Prompt (~13 tokens) + Tools Schema              │
+│  2. [Compacted Middle History] + Middle Working History [0 .. N-2]         │
+├────────────────────────────────────────────────────────────────────────────┤
+│  EPHEMERAL TAIL FRAME  (Re-compiled Every Loop Step · < 500 tokens away)   │
+│  3. <pinned_core_context>  ← Never compressed · Never persisted/duplicated │
+│       • Hard Constraints & Active Permission Policy                        │
+│       • Original User Request                                              │
+│       • Current Execution Plan (live statuses + enforcement rules)         │
+│       • Progressive Skills (<= 30: L2 summaries · > 30: L1 domains)        │
+│       • MCP Server Directory (name + 1-line summary only)                  │
+│       • [On-demand] Skill Authoring Protocol                               │
+│     </pinned_core_context>                                                 │
+│  4. Latest User Prompt / Tool Result + Loop Step Cue (or Plan Reminder)    │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Dimension | Traditional Head-Pinned Prompt | Zero Tail-Anchored Pinned Context |
+| --- | --- | --- |
+| **Attention Distance at 200K–1M Tokens** | 200K+ tokens away (heavily diluted) | **< 500 tokens from generation** (peak recency attention) |
+| **KV / Prefix Cache When Plan Updates** | **0% hit** (token-0 change invalidates entire cache) | **~99%+ hit** (prefix stays byte-identical) |
+| **Context Bloat Across 100+ Loop Steps** | Static head or repeated reminders pollute history | **Zero duplication** (ephemeral injection, never saved in `middleMessages`) |
+| **Survival Across LLM Compaction** | Preserved at head | **Never compressed** & freshly re-anchored after every compaction |
+| **Multi-Protocol Safety** | Varies across gateways | **100% safe** on OpenAI, DeepSeek, MiniMax, Anthropic, Gemini, Ollama |
+
+### Pinned Context Modules
+
+| Position | Module | Compressed? | Notes |
 | --- | --- | :---: | --- |
-| **Core 1** | Original User Request | Never | Anchors the agent to the true objective |
-| **Core 2** | Hard Constraints | Never | User rules + active permission policy |
-| **Core 3** | Current Execution Plan | Never | Dynamically maintained via `plan` tool |
-| **Core 4** | Core Tools & Native MCP | Never | Lean schemas + mounted MCP tools |
-| **Core 5** | Progressive Skills | Never | `<= 30`: Layer 2 summaries · `> 30`: Layer 1 domains |
-| **Core 6** | MCP Server Directory | Never | Server name + 1-line description only |
-| **Conditional** | Skill Authoring Protocol | On-demand | Loaded only during skill creation turns |
-| **Dynamic** | Compacted Summary + Middle History | **Auto-summarized** | Summarized by LLM when crossing threshold (up to 1M window) |
+| **Head (Static)** | Identity Line + Tools Schema | Never | ~13-token immutable identity + lean core/MCP tool schemas |
+| **Middle (Append-Only)** | Compacted Summary + Working History | **Auto-summarized** | Summarized by LLM when crossing threshold (up to 1M window) |
+| **Tail · Core 1** | Hard Constraints | Never | User rules + active permission policy |
+| **Tail · Core 2** | Original User Request | Never | Anchors every step to the session's root objective |
+| **Tail · Core 3** | Current Execution Plan | Never | Per-turn isolated lifecycle, live-pinned above Composer, enforced by Plan Gate |
+| **Tail · Core 4** | Progressive Skills | Never | `<= 30`: Layer 2 summaries · `> 30`: Layer 1 domains |
+| **Tail · Core 5** | MCP Server Directory | Never | Server name + 1-line description only |
+| **Tail · Conditional** | Skill Authoring / Loop Cue | Ephemeral | Loaded strictly on demand (skill authoring, snapshot resume, multi-step reminder) |
 
 ### Core Tools
 
@@ -91,7 +127,7 @@ flowchart LR
 | `fs` | File operations (`list`, `read`, `write`, `edit`, `search`, `mkdir`, `delete`) |
 | `exec` | Tracked shell execution with process-group cleanup, live streaming output, background mode, and 20-minute watchdog checkpoints |
 | `computer` | Local OS utilities (`info`, clipboard, active/open app, notifications, screenshot, keystroke) |
-| `plan` | Dynamic execution plan updates (`set`, `update`, `add`, `remove`, `clear`) |
+| `plan` | Dynamic execution plan updates (`set`, single/batch `update`, `add`, `remove`, `clear`) enforced by Plan Completion Gate |
 | `skill` | 3-layer progressive skill management (`list`, `read`, `begin_create`, `save`, `delete`) |
 | `subagent` | Spawn and manage scoped child agents with explicit 5-module configuration |
 | `wait` | Blocking wait / re-attach to running commands, MCP tasks, or subagents (`all` / `any`) |

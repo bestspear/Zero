@@ -1282,9 +1282,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     };
 
     const resolvedModel = resolveConversationModel(conv, state.agentConfig);
-    const shouldClearCompletedPlan =
-      Boolean(conv.currentPlan && conv.currentPlan.length > 0) &&
-      conv.currentPlan!.every((st) => st.status === "done" || st.status === "skipped");
 
     set((s) => ({
       composerDraft: promptOverride ? s.composerDraft : "",
@@ -1300,7 +1297,9 @@ export const useAppStore = create<AppState>((set, get) => ({
               liveFocus: TRANSLATIONS[s.locale].store.initializingLoop,
               providerId: resolvedModel?.providerId ?? c.providerId,
               modelId: resolvedModel?.modelId ?? c.modelId,
-              currentPlan: shouldClearCompletedPlan ? [] : c.currentPlan,
+              // Clear previous turn's active plan immediately; the model will set a fresh plan
+              // for this turn (or explicitly adopt prior unfinished steps) via `plan.set`.
+              currentPlan: [],
               messages: [...c.messages, userMsg, assistantMsg],
             }
           : c

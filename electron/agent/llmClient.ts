@@ -436,11 +436,20 @@ async function callAnthropic(
       ? `${base}/messages`
       : `${base}/v1/messages`;
 
-  // Convert MiddleMessages to Anthropic format
+  // Convert MiddleMessages to Anthropic format (safely merging adjacent user/tool turns)
   const anthropicMessages: Array<{ role: "user" | "assistant"; content: unknown }> = [];
   for (const m of messages) {
     if (m.role === "user") {
-      anthropicMessages.push({ role: "user", content: m.content });
+      const prev = anthropicMessages[anthropicMessages.length - 1];
+      if (prev && prev.role === "user") {
+        if (Array.isArray(prev.content)) {
+          (prev.content as unknown[]).push({ type: "text", text: m.content });
+        } else {
+          prev.content = `${String(prev.content)}\n\n${m.content}`;
+        }
+      } else {
+        anthropicMessages.push({ role: "user", content: m.content });
+      }
     } else if (m.role === "assistant") {
       const blocks: Record<string, unknown>[] = [];
       if (m.content) blocks.push({ type: "text", text: m.content });
@@ -578,7 +587,12 @@ async function callGemini(
   const contents: Array<{ role: "user" | "model"; parts: Record<string, unknown>[] }> = [];
   for (const m of messages) {
     if (m.role === "user") {
-      contents.push({ role: "user", parts: [{ text: m.content }] });
+      const prev = contents[contents.length - 1];
+      if (prev && prev.role === "user") {
+        prev.parts.push({ text: m.content });
+      } else {
+        contents.push({ role: "user", parts: [{ text: m.content }] });
+      }
     } else if (m.role === "assistant") {
       const parts: Record<string, unknown>[] = [];
       if (m.content) parts.push({ text: m.content });
@@ -587,17 +601,18 @@ async function callGemini(
       }
       contents.push({ role: "model", parts });
     } else if (m.role === "tool") {
-      contents.push({
-        role: "user",
-        parts: [
-          {
-            functionResponse: {
-              name: m.toolName,
-              response: { output: m.content },
-            },
-          },
-        ],
-      });
+      const part = {
+        functionResponse: {
+          name: m.toolName,
+          response: { output: m.content },
+        },
+      };
+      const prev = contents[contents.length - 1];
+      if (prev && prev.role === "user") {
+        prev.parts.push(part);
+      } else {
+        contents.push({ role: "user", parts: [part] });
+      }
     }
   }
 

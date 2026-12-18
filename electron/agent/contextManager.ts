@@ -60,12 +60,37 @@ function isPlanAllCompleted(plan: AgentSessionRecord["currentPlan"]): boolean {
   );
 }
 
-function formatPlan(session: AgentSessionRecord, mode?: string): string {
+function formatPlan(
+  session: AgentSessionRecord,
+  mode?: string,
+  opts?: { iter?: number; previousUnfinished?: AgentSessionRecord["currentPlan"] }
+): string {
   if (session.currentPlan.length === 0) {
+    const lines: string[] = [];
     if (mode === "planning") {
-      return "(No active plan yet. Planning mode is ON: for any multi-step/research/audit/coding task, call `plan({ action: \"set\", steps: [...] })` BEFORE other tools and keep step statuses updated. For trivial 1-turn Q&A with no multi-step goal, leave empty.)";
+      if ((opts?.iter ?? 0) > 0) {
+        lines.push(
+          "(No active plan yet for THIS turn, and you are already in a multi-step tool loop with Planning mode ON. Call `plan({ action: \"set\", steps: [...] })` alongside your next tool call to expose this turn's actual goals and keep statuses synced.)"
+        );
+      } else {
+        lines.push(
+          "(No active plan yet for THIS turn. Planning mode is ON: if this turn requires multi-step investigation/coding/audit, call `plan({ action: \"set\", steps: [...] })` on your first step — can be called in parallel with your first tool — and keep step statuses updated. Leave empty only for simple 1-turn answers.)"
+        );
+      }
+    } else {
+      lines.push(
+        "(No active plan yet for THIS turn. For any multi-step task, call `plan({ action: \"set\", steps: [...] })` to track this turn's goals; leave empty for simple single-turn answers.)"
+      );
     }
-    return "(No active plan yet. For any multi-step task, call `plan({ action: \"set\", steps: [...] })` to track goals and keep statuses updated; leave empty for simple single-turn answers.)";
+    if (opts?.previousUnfinished && opts.previousUnfinished.length > 0 && (opts.iter ?? 0) === 0) {
+      const prevSummary = opts.previousUnfinished
+        .map((s) => `${s.id}: ${s.title}`)
+        .join(" | ");
+      lines.push(
+        `(Previous turn had unfinished steps: ${prevSummary}. If the user's new message is continuing that work, adopt/adjust them via \`plan.set\`; otherwise ignore them and plan solely for the new request.)`
+      );
+    }
+    return lines.join("\n");
   }
   const icons: Record<string, string> = {
     done: "[x]",
@@ -83,7 +108,7 @@ function formatPlan(session: AgentSessionRecord, mode?: string): string {
     );
   } else {
     lines.push(
-      "(Sync with `plan`: update statuses as steps finish, `plan.set` if the user shifted to a new goal, or `plan.clear` if no longer applicable.)"
+      "(Rule: Execute strictly step-by-step according to this plan. Use `plan` [supports batch `updates`] to mark active steps `in_progress` and finished steps `done`. If new findings change scope, explicitly adjust/skip/remove steps via `plan`. Do NOT conclude while any `pending` or `in_progress` step remains.)"
     );
   }
   return lines.join("\n");
@@ -117,24 +142,35 @@ export class ContextManager {
   }
 
   /**
-   * Compiles the concise context for each LLM call.
+   * Compiles the concise context for each LLM call using Tail-Anchored Pinned Injection:
    *
-   * ALWAYS pinned (and NEVER compressed):
-   * 1. Hard Constraints
-   * 2. Original User Request
-   * 3. Current Execution Plan
-   * 4. Core Tools (ultra-lean schemas + natively mounted connected MCP tools)
-   * 5. Skills (progressive disclosure: <=30 Layer 2 summaries, >30 Layer 1 domains only)
-   *    + MCP Servers (name + brief 1-line description ONLY)
+   * - `systemPrompt` holds ONLY the immutable identity line (keeps 99%+ KV/prefix cache hit
+   *   rate even when Current Plan, Skills, or MCP modules update mid-loop).
+   * - ALL never-compressed core modules are freshly compiled on EVERY loop iteration and
+   *   ephemerally anchored right at the TAIL (never stored in `session.middleMessages`, never
+   *   duplicated, never compressed):
+   *   1. Hard Constraints
+   *   2. Original User Request
+   *   3. Current Execution Plan
+   *   4. Core Tools (passed in `tools` API parameter)
+   *   5. Skills (progressive disclosure: <=30 Layer 2 summaries, >30 Layer 1 domains only)
+   *   6. MCP Servers (name + brief 1-line description ONLY)
+   *   + Conditional: Skill Authoring Protocol (ONLY when `session.skillAuthoringActive === true`)
    *
-   * Conditionally loaded ONLY when `session.skillAuthoringActive === true`:
-   * - Skill Authoring Protocol (how to summarize into Layer 1 + Layer 2 and save Layer 3)
+   * Splicing order at the tail:
+   * - When tail is `user` prompt: `[<pinned_core_context>]` + `[latest user prompt]` + `[loopPrompt]`
+   * - When tail is `tool` result: `[latest tool output]` + `[<pinned_core_context>]` + `[loopPrompt]`
    */
   compile(
     session: AgentSessionRecord,
     config: ContextConfig,
     coreTools: CoreToolSchema[],
-    options?: { mode?: string }
+    options?: {
+      mode?: string;
+      iter?: number;
+      previousUnfinishedPlan?: AgentSessionRecord["currentPlan"];
+      loopPrompt?: string;
+    }
   ): CompiledContext {
     // Respect parent-configured core module overrides (used by subagents)
     const effectiveConstraints =
@@ -188,7 +224,10 @@ export class ContextManager {
       `Workspace: ${session.workspacePath}${
         effectiveMode ? ` | Mode: ${effectiveMode}` : ""
       }${session.parentSessionId ? ` | ParentSession: ${session.parentSessionId}` : ""}`,
-      formatPlan(session, effectiveMode),
+      formatPlan(session, effectiveMode, {
+        iter: options?.iter,
+        previousUnfinished: options?.previousUnfinishedPlan,
+      }),
     ].join("\n");
 
     const skillView = this.skillStore.buildContextSection(
@@ -209,8 +248,10 @@ export class ContextManager {
         ? "You are a scoped Zero subagent. Complete your assigned task concisely and report verified facts back to the parent session."
         : "You are Zero, a concise autonomous desktop agent.";
 
-    const systemParts = [
-      identityLine,
+    // Keep systemPrompt minimal and 100% static for maximum KV/prefix cache reuse
+    const systemPrompt = identityLine;
+
+    const pinnedParts = [
       hardConstraintsSection,
       originalRequestSection,
       planSection,
@@ -218,10 +259,11 @@ export class ContextManager {
       mcpSection,
     ];
     if (authoringSection) {
-      systemParts.push(authoringSection);
+      pinnedParts.push(authoringSection);
     }
-
-    const systemPrompt = systemParts.join("\n\n");
+    const pinnedCoreBlock = `<pinned_core_context>\n${pinnedParts.join("\n\n")}\n</pinned_core_context>`;
+    const loopPromptText = options?.loopPrompt?.trim() || "";
+    const loopSuffix = loopPromptText ? `\n\n${loopPromptText}` : "";
 
     // Build middle conversation messages (compacted summary + live turns)
     const messages: MiddleMessage[] = [];
@@ -242,6 +284,44 @@ export class ContextManager {
       middleHistoryTokens += estimateTokens(serializeMiddleMessage(m)) + 8;
     }
 
+    // Ephemerally anchor ALL never-compressed fixed modules at the tail right next to
+    // the latest prompt / loop cue (NEVER mutating `session.middleMessages`!).
+    if (messages.length === 0) {
+      messages.push({
+        role: "user",
+        content: `${pinnedCoreBlock}\n\n${
+          session.originalUserRequest || "Continue from Current Plan."
+        }${loopSuffix}`,
+        timestamp: session.createdAt,
+      });
+    } else {
+      const lastIdx = messages.length - 1;
+      const tail = messages[lastIdx];
+      if (tail.role === "user") {
+        // Place pinned fixed modules right BEFORE the latest user prompt, then loop prompt after
+        messages[lastIdx] = {
+          ...tail,
+          content: `${pinnedCoreBlock}\n\n${tail.content}${loopSuffix}`,
+        };
+      } else if (tail.role === "tool") {
+        // Inside tool loop: attach pinned fixed modules right after latest tool result,
+        // followed by the loop-injected prompt at the very end (safe on all LLM APIs!)
+        messages[lastIdx] = {
+          ...tail,
+          content: `${tail.content}\n\n${pinnedCoreBlock}${loopSuffix}`,
+        };
+      } else {
+        // Never end on an assistant message
+        messages.push({
+          role: "user",
+          content: `${pinnedCoreBlock}${
+            loopSuffix || "\n\nContinue according to the pinned core context above."
+          }`,
+          timestamp: Date.now(),
+        });
+      }
+    }
+
     const coreToolsTokens = estimateTokens(JSON.stringify(effectiveTools));
     const originalRequestTokens = estimateTokens(originalRequestSection);
     const hardConstraintsTokens = estimateTokens(hardConstraintsSection);
@@ -249,8 +329,10 @@ export class ContextManager {
     const skillsTokens = estimateTokens(skillsSection);
     const mcpTokens = estimateTokens(mcpSection);
     const skillAuthoringTokens = authoringSection ? estimateTokens(authoringSection) : 0;
+    const loopPromptTokens = loopPromptText ? estimateTokens(loopPromptText) : 0;
 
     const totalTokens =
+      estimateTokens(identityLine) +
       originalRequestTokens +
       hardConstraintsTokens +
       currentPlanTokens +
@@ -258,6 +340,7 @@ export class ContextManager {
       skillsTokens +
       mcpTokens +
       skillAuthoringTokens +
+      loopPromptTokens +
       compactedSummaryTokens +
       middleHistoryTokens +
       32;

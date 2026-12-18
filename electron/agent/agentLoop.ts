@@ -117,14 +117,9 @@ function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string {
     .join("\n\n");
 }
 
-function isPlanAllCompleted(plan: PlanStep[]): boolean {
-  return plan.length > 0 && plan.every((s) => s.status === "done" || s.status === "skipped");
-}
-
 /**
- * Returns true if the session's currentPlan is already 100% finished AND
- * a newer user turn arrived after the last `plan` tool call (meaning the
- * completed plan belonged to a prior turn and is stale for the current turn).
+ * Returns true if a newer user turn arrived after the last `plan` tool call
+ * (meaning the stored plan belonged to an earlier turn and is stale for the current turn).
  */
 function hasUserTurnAfterLastPlan(session: AgentSessionRecord): boolean {
   let lastPlanIdx = -1;
@@ -485,11 +480,19 @@ export class AgentLoopEngine {
         }
       }
 
-      // For a new user turn (not an async callback wakeup), if the previous turn's plan
-      // was already 100% completed, clear that stale completed plan so each turn starts clean:
-      // the model will set a fresh plan if the new turn is multi-step, or leave empty if not.
-      // (Unfinished plans remain intact so follow-up instructions can seamlessly continue/adjust them.)
-      if (!input.isCallbackWakeup && isPlanAllCompleted(session.currentPlan)) {
+      // On every NEW user turn (not an async callback wakeup), clear the prior turn's
+      // active `currentPlan` so stale steps from an earlier turn never bleed into the new turn's
+      // goal bar or Plan Gate. Any unfinished steps from the prior turn are passed ONLY as a
+      // one-time Iteration-0 reference hint so the model can explicitly adopt them via `plan.set`
+      // if continuing, set a brand-new plan for a new goal, or leave empty for simple Q&A.
+      let previousUnfinishedPlan: PlanStep[] | undefined;
+      if (!input.isCallbackWakeup && session.currentPlan.length > 0) {
+        const unfinished = session.currentPlan.filter(
+          (s) => s.status === "pending" || s.status === "in_progress"
+        );
+        if (unfinished.length > 0) {
+          previousUnfinishedPlan = unfinished;
+        }
         session.currentPlan = [];
       }
 
@@ -517,6 +520,7 @@ export class AgentLoopEngine {
         ctrl,
         emitToUi: true,
         hooks,
+        previousUnfinishedPlan,
       });
 
       session.lastOutput = finalText;
@@ -660,9 +664,17 @@ export class AgentLoopEngine {
 
       // Repair any interrupted mid-tool snapshot cleanly without adding any user message
       this.repairSnapshotForResume(session, input.reason);
-      // If a previous turn's plan was already 100% completed before a newer user turn started,
-      // clear the stale completed plan so the resumed turn establishes its own real plan (or stays empty).
-      if (isPlanAllCompleted(session.currentPlan) && hasUserTurnAfterLastPlan(session)) {
+      // If a newer user turn started after the last `plan` tool call, the plan currently
+      // stored in `session.currentPlan` belonged to an earlier turn — evict it to a reference
+      // hint so this resumed turn sets its own real plan (or stays empty).
+      let previousUnfinishedPlan: PlanStep[] | undefined;
+      if (session.currentPlan.length > 0 && hasUserTurnAfterLastPlan(session)) {
+        const unfinished = session.currentPlan.filter(
+          (s) => s.status === "pending" || s.status === "in_progress"
+        );
+        if (unfinished.length > 0) {
+          previousUnfinishedPlan = unfinished;
+        }
         session.currentPlan = [];
       }
       session.status = "running";
@@ -718,6 +730,7 @@ export class AgentLoopEngine {
         emitToUi: true,
         hooks,
         resumeNote,
+        previousUnfinishedPlan,
       });
 
       session.lastOutput = finalText;
@@ -1003,10 +1016,25 @@ export class AgentLoopEngine {
     emitToUi: boolean;
     hooks: AgentLoopHooks;
     resumeNote?: string;
+    previousUnfinishedPlan?: PlanStep[];
   }): Promise<string> {
-    const { session, config, runId, mode, isZh, ctrl, emitToUi, hooks, resumeNote } = opts;
+    const {
+      session,
+      config,
+      runId,
+      mode,
+      isZh,
+      ctrl,
+      emitToUi,
+      hooks,
+      resumeNote,
+      previousUnfinishedPlan,
+    } = opts;
     const base = { runId, conversationId: session.id };
     let lastAssistantText = "";
+    let consecutivePlanNudges = 0;
+    let toolRoundsThisTurn = 0;
+    let planReminderSent = false;
 
     for (let iter = 0; !ctrl.signal.aborted; iter++) {
       // Re-resolve ONLY THIS session's own model if it was explicitly changed for this session;
@@ -1032,8 +1060,38 @@ export class AgentLoopEngine {
         this.sessionStore.update(session);
       }
 
-      // 1. Compile context (5 never-compressed core modules + conditional Skill authoring + middle history)
-      let compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS, { mode });
+      // Build the loop-injected prompt spliced immediately AFTER the tail-anchored fixed modules
+      const loopPromptParts: string[] = [];
+      if (iter === 0 && resumeNote) {
+        loopPromptParts.push(resumeNote);
+      }
+      const planTriggerRounds = mode === "planning" ? 2 : mode === "auto" ? 4 : Infinity;
+      if (
+        session.role === "primary" &&
+        !planReminderSent &&
+        session.currentPlan.length === 0 &&
+        toolRoundsThisTurn >= planTriggerRounds
+      ) {
+        planReminderSent = true;
+        loopPromptParts.push(
+          '[Plan Reminder] You are now in a multi-step investigation/execution on this turn without an active plan. ' +
+            'If more work remains, call `plan({ action: "set", steps: [...] })` (3-6 concise steps, marking the active step `in_progress`) alongside your next tool call so goals stay pinned across compaction and restarts. ' +
+            "Skip `plan` only if you are ready to give the final answer right now."
+        );
+      } else if (iter > 0) {
+        loopPromptParts.push(
+          `[Loop Step #${iter + 1}] Continue advancing the Original User Request & Current Plan above based on the latest tool result.`
+        );
+      }
+      const loopPrompt = loopPromptParts.join("\n\n") || undefined;
+
+      // 1. Compile context (static identity prefix + middle history + tail-anchored fixed core modules + loopPrompt)
+      let compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS, {
+        mode,
+        iter,
+        previousUnfinishedPlan,
+        loopPrompt,
+      });
       if (emitToUi) {
         hooks.emit({ ...base, type: "context_updated", breakdown: compiled.breakdown });
       }
@@ -1086,7 +1144,12 @@ export class AgentLoopEngine {
           });
         }
 
-        compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS, { mode });
+        compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS, {
+          mode,
+          iter,
+          previousUnfinishedPlan,
+          loopPrompt,
+        });
         if (emitToUi) {
           hooks.emit({ ...base, type: "context_updated", breakdown: compiled.breakdown });
         }
@@ -1113,26 +1176,10 @@ export class AgentLoopEngine {
       const thinkStart = Date.now();
       let sawThinking = false;
 
-      const effectiveSystemPrompt =
-        iter === 0 && resumeNote
-          ? `${compiled.systemPrompt}\n\n${resumeNote}`
-          : compiled.systemPrompt;
-      // Ensure LLM APIs always receive at least one user/tool turn without polluting UI or middleMessages
-      const effectiveMessages =
-        compiled.messages.length > 0
-          ? compiled.messages
-          : [
-              {
-                role: "user" as const,
-                content: session.originalUserRequest || "Resume task from current plan.",
-                timestamp: session.createdAt,
-              },
-            ];
-
       const response = await callLlm(
         iterConfig,
-        effectiveSystemPrompt,
-        effectiveMessages,
+        compiled.systemPrompt,
+        compiled.messages,
         compiled.tools,
         ctrl.signal,
         emitToUi
@@ -1189,10 +1236,11 @@ export class AgentLoopEngine {
       });
       this.sessionStore.update(session);
 
-      // 4. If no tool calls, check whether any callback arrived right as the LLM responded
+      // 4. If no tool calls, check whether any callback arrived OR unfinished plan steps remain
       if (response.toolCalls.length === 0) {
         const lateCallbacks = this.sessionStore.drainCallbacks(session.id);
         if (lateCallbacks.length > 0) {
+          consecutivePlanNudges = 0;
           session.middleMessages.push({
             role: "user",
             content: formatCallbacksForContext(lateCallbacks),
@@ -1201,8 +1249,50 @@ export class AgentLoopEngine {
           this.sessionStore.update(session);
           continue;
         }
+
+        // Plan Completion Gate: do NOT let the model silently abandon pending/in_progress plan steps
+        // unless background tasks are actively running (yielding for async callbacks) or it already
+        // confirmed it is blocked on user input after consecutive nudges.
+        const unfinishedSteps = session.currentPlan.filter(
+          (s) => s.status === "pending" || s.status === "in_progress"
+        );
+        const hasRunningBgTasks = this.taskManager.listRunningTasks(session.id).length > 0;
+        if (unfinishedSteps.length > 0 && !hasRunningBgTasks && consecutivePlanNudges < 2) {
+          consecutivePlanNudges += 1;
+          const remainingLines = unfinishedSteps
+            .map((s) => `- ${s.id} [${s.status}]: ${s.title}`)
+            .join("\n");
+          if (emitToUi) {
+            hooks.emit({
+              ...base,
+              type: "focus_updated",
+              focus: isZh
+                ? `计划尚有 ${unfinishedSteps.length} 项未完成步骤，正在继续按计划推进...`
+                : `${unfinishedSteps.length} plan step(s) still unfinished — continuing...`,
+            });
+          }
+          session.middleMessages.push({
+            role: "user",
+            content: [
+              `[Plan Gate] ${unfinishedSteps.length}/${session.currentPlan.length} step(s) in your Current Plan are still unfinished:`,
+              remainingLines,
+              "",
+              "Do NOT stop prematurely while plan steps remain pending/in_progress. Choose one now:",
+              "1. Continue executing the next unfinished step (mark it `in_progress` -> `done` via `plan`).",
+              "2. If a step was already completed earlier, or scope genuinely changed, explicitly reconcile the plan via `plan` (`update` with batch `updates` -> `done`/`skipped`, `remove`, or `set`) BEFORE writing your final response.",
+              "Only reply without tool calls if you are genuinely blocked waiting for user input/decision.",
+            ].join("\n"),
+            timestamp: Date.now(),
+          });
+          this.sessionStore.update(session);
+          continue;
+        }
+
         return lastAssistantText;
       }
+
+      consecutivePlanNudges = 0;
+      toolRoundsThisTurn += 1;
 
       // 5. Execute requested core tools
       for (const tc of response.toolCalls) {
