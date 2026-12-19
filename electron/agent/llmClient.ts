@@ -1,3 +1,4 @@
+import { sanitizeMiddleMessages } from "./messageSanitizer";
 import type {
   CoreToolSchema,
   LlmResponse,
@@ -159,10 +160,11 @@ function toOpenAiMessages(
   messages: MiddleMessage[],
   includeReasoningContent = true
 ) {
+  const safeMessages = sanitizeMiddleMessages(messages).messages;
   const out: Record<string, unknown>[] = [{ role: "system", content: systemPrompt }];
-  for (const m of messages) {
+  for (const m of safeMessages) {
     if (m.role === "user") {
-      out.push({ role: "user", content: m.content });
+      out.push({ role: "user", content: m.content || "(empty)" });
     } else if (m.role === "assistant") {
       const hasTools = Boolean(m.toolCalls && m.toolCalls.length > 0);
       const msg: Record<string, unknown> = {
@@ -189,7 +191,7 @@ function toOpenAiMessages(
       out.push({
         role: "tool",
         tool_call_id: m.toolCallId,
-        content: m.content,
+        content: m.content || "(empty output)",
       });
     }
   }
@@ -553,9 +555,10 @@ async function callAnthropic(
       ? `${base}/messages`
       : `${base}/v1/messages`;
 
-  // Convert MiddleMessages to Anthropic format (safely merging adjacent user/tool turns)
+  // Convert MiddleMessages to Anthropic format (sanitized & safely merging adjacent user/tool turns)
+  const safeMessages = sanitizeMiddleMessages(messages).messages;
   const anthropicMessages: Array<{ role: "user" | "assistant"; content: unknown }> = [];
-  for (const m of messages) {
+  for (const m of safeMessages) {
     if (m.role === "user") {
       const prev = anthropicMessages[anthropicMessages.length - 1];
       if (prev && prev.role === "user") {
@@ -723,8 +726,9 @@ async function callGemini(
     config.apiKey.trim()
   )}`;
 
+  const safeMessages = sanitizeMiddleMessages(messages).messages;
   const contents: Array<{ role: "user" | "model"; parts: Record<string, unknown>[] }> = [];
-  for (const m of messages) {
+  for (const m of safeMessages) {
     if (m.role === "user") {
       const prev = contents[contents.length - 1];
       if (prev && prev.role === "user") {

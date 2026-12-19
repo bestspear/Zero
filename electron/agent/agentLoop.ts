@@ -9,6 +9,7 @@ import {
 } from "./coreTools";
 import { callLlm, callLlmTextOnly } from "./llmClient";
 import type { McpManager } from "./mcpManager";
+import { sanitizeMiddleMessages } from "./messageSanitizer";
 import type { SessionStore } from "./sessionStore";
 import type { SkillStore } from "./skillStore";
 import type { TaskManager } from "./taskManager";
@@ -145,7 +146,8 @@ export class AgentLoopEngine {
   private mcpManager?: McpManager;
   private activeControllers = new Map<string, AbortController>();
   private sessionControllers = new Map<string, Set<AbortController>>();
-  private runningSessions = new Set<string>();
+  private runningRunIdsBySession = new Map<string, Set<string>>();
+  private latestRunIdBySession = new Map<string, string>();
   private shuttingDown = false;
 
   constructor(deps: {
@@ -166,7 +168,63 @@ export class AgentLoopEngine {
   }
 
   isSessionRunning(sessionId: string): boolean {
-    return this.runningSessions.has(sessionId);
+    return (this.runningRunIdsBySession.get(sessionId)?.size ?? 0) > 0;
+  }
+
+  private registerSessionRun(sessionId: string, runId: string, ctrl: AbortController): void {
+    this.activeControllers.set(runId, ctrl);
+    let sessCtrls = this.sessionControllers.get(sessionId);
+    if (!sessCtrls) {
+      sessCtrls = new Set();
+      this.sessionControllers.set(sessionId, sessCtrls);
+    }
+    sessCtrls.add(ctrl);
+    let runIds = this.runningRunIdsBySession.get(sessionId);
+    if (!runIds) {
+      runIds = new Set();
+      this.runningRunIdsBySession.set(sessionId, runIds);
+    }
+    runIds.add(runId);
+    this.latestRunIdBySession.set(sessionId, runId);
+  }
+
+  private unregisterSessionRun(sessionId: string, runId: string, ctrl: AbortController): void {
+    this.activeControllers.delete(runId);
+    const setForSession = this.sessionControllers.get(sessionId);
+    if (setForSession) {
+      setForSession.delete(ctrl);
+      if (setForSession.size === 0) {
+        this.sessionControllers.delete(sessionId);
+      }
+    }
+    const runIds = this.runningRunIdsBySession.get(sessionId);
+    if (runIds) {
+      runIds.delete(runId);
+      if (runIds.size === 0) {
+        this.runningRunIdsBySession.delete(sessionId);
+      }
+    }
+  }
+
+  private isLatestRunForSession(sessionId: string, runId: string): boolean {
+    const latest = this.latestRunIdBySession.get(sessionId);
+    return !latest || latest === runId;
+  }
+
+  /**
+   * Sanitizes a session's persisted `middleMessages` in-place so stopped/aborted/errored
+   * tool calls, orphan tools, tool->user boundaries, and consecutive user turns can NEVER
+   * poison subsequent LLM API calls with HTTP 400.
+   */
+  private sanitizeSessionHistory(
+    session: AgentSessionRecord,
+    interruptedToolNote?: string
+  ): boolean {
+    const res = sanitizeMiddleMessages(session.middleMessages, { interruptedToolNote });
+    if (res.repaired) {
+      session.middleMessages = res.messages;
+    }
+    return res.repaired;
   }
 
   getContextSnapshot(conversationId: string): ContextBreakdown | null {
@@ -231,6 +289,12 @@ export class AgentLoopEngine {
     const cancelledTaskIds = this.taskManager.cancelSessionTasks(conversationId);
     const sess = this.sessionStore.get(conversationId);
     if (sess && !this.shuttingDown) {
+      // Immediately repair any mid-tool / mid-thinking snapshot on Stop so the very next
+      // user message or Resume NEVER inherits an unanswered tool_call!
+      this.sanitizeSessionHistory(
+        sess,
+        "[Stopped by user before tool completed; inspect current state and continue or re-run as needed.]"
+      );
       sess.status = "paused";
       sess.stopReason = "user_paused";
       this.sessionStore.update(sess);
@@ -245,6 +309,16 @@ export class AgentLoopEngine {
   prepareShutdown(): string[] {
     this.shuttingDown = true;
     const interruptedIds = this.sessionStore.markRunningAsInterrupted();
+    for (const id of interruptedIds) {
+      const s = this.sessionStore.get(id);
+      if (s) {
+        this.sanitizeSessionHistory(
+          s,
+          "[Interrupted by process shutdown before tool completed; inspect current state and re-run if still needed.]"
+        );
+        this.sessionStore.update(s);
+      }
+    }
     for (const ctrl of this.activeControllers.values()) {
       try {
         ctrl.abort();
@@ -258,69 +332,18 @@ export class AgentLoopEngine {
   }
 
   /**
-   * Repairs a persisted session snapshot before resuming (without injecting any user message):
-   * - If the last turn ended mid-tool-execution (assistant message with toolCalls missing
-   *   corresponding tool responses), fills in synthetic tool results for the missing IDs
-   *   so LLM APIs accept the snapshot cleanly.
-   * - Drops an empty trailing assistant placeholder if interrupted mid-thinking before output.
+   * Repairs the ENTIRE persisted session history before resuming (without injecting any user message),
+   * ensuring zero unanswered tool_calls, zero orphan tools, and valid role alternation.
    */
   private repairSnapshotForResume(
     session: AgentSessionRecord,
     reason: "user_resume" | "auto_restart"
   ): void {
-    const msgs = session.middleMessages;
-    if (msgs.length === 0) return;
-
-    // Remove empty trailing assistant stub with no content and no toolCalls
-    while (msgs.length > 0) {
-      const tail = msgs[msgs.length - 1];
-      if (
-        tail.role === "assistant" &&
-        !tail.content.trim() &&
-        (!tail.toolCalls || tail.toolCalls.length === 0)
-      ) {
-        msgs.pop();
-      } else {
-        break;
-      }
-    }
-    if (msgs.length === 0) return;
-
-    // Find the last assistant message after the last user message
-    let lastAssistantIdx = -1;
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      if (msgs[i].role === "user") break;
-      if (msgs[i].role === "assistant") {
-        lastAssistantIdx = i;
-        break;
-      }
-    }
-
-    if (lastAssistantIdx !== -1) {
-      const asst = msgs[lastAssistantIdx];
-      if (asst.role === "assistant" && asst.toolCalls && asst.toolCalls.length > 0) {
-        const answered = new Set<string>();
-        for (let j = lastAssistantIdx + 1; j < msgs.length; j++) {
-          const m = msgs[j];
-          if (m.role === "tool") answered.add(m.toolCallId);
-        }
-        const reasonNote =
-          reason === "auto_restart"
-            ? "[Interrupted by process restart before tool completed; inspect current state and re-run if still needed.]"
-            : "[Paused by user before tool completed; inspect current state and continue or re-run as needed.]";
-        for (const tc of asst.toolCalls) {
-          if (!answered.has(tc.id)) {
-            msgs.push({
-              role: "tool",
-              toolCallId: tc.id,
-              toolName: tc.name,
-              content: reasonNote,
-              timestamp: Date.now(),
-            });
-          }
-        }
-      }
-    }
+    const reasonNote =
+      reason === "auto_restart"
+        ? "[Interrupted by process restart before tool completed; inspect current state and re-run if still needed.]"
+        : "[Paused by user before tool completed; inspect current state and continue or re-run as needed.]";
+    this.sanitizeSessionHistory(session, reasonNote);
   }
 
   async manualCompact(conversationId: string): Promise<{
@@ -359,15 +382,15 @@ export class AgentLoopEngine {
     let latestRunId = input.runId;
     const baseFor = (rid = latestRunId) => ({ runId: rid, conversationId: input.conversationId });
     const base = baseFor(input.runId);
-    const ctrl = new AbortController();
-    this.activeControllers.set(input.runId, ctrl);
-    let sessCtrls = this.sessionControllers.get(input.conversationId);
-    if (!sessCtrls) {
-      sessCtrls = new Set();
-      this.sessionControllers.set(input.conversationId, sessCtrls);
+    // Abort any lingering prior run controller on this session (e.g. rapid Stop -> Send)
+    const priorCtrls = this.sessionControllers.get(input.conversationId);
+    if (priorCtrls) {
+      for (const oldCtrl of priorCtrls) {
+        if (!oldCtrl.signal.aborted) oldCtrl.abort();
+      }
     }
-    sessCtrls.add(ctrl);
-    this.runningSessions.add(input.conversationId);
+    const ctrl = new AbortController();
+    this.registerSessionRun(input.conversationId, input.runId, ctrl);
 
     try {
       hooks.emit({ ...base, type: "run_started" });
@@ -500,12 +523,21 @@ export class AgentLoopEngine {
       }
       const hasExistingPlanOnNewTurn = !input.isCallbackWakeup && session.currentPlan.length > 0;
 
-      // Append user input (or callback wakeup prompt) to middle history
+      // Repair any previously interrupted / stopped / errored history BEFORE appending the new user turn
+      // so a stopped session (even one previously corrupted on disk) self-heals immediately!
+      this.sanitizeSessionHistory(
+        session,
+        "[Previous tool execution was stopped before completing; inspect current state and continue or re-run if needed.]"
+      );
+
+      // Append user input (or callback wakeup prompt) to middle history, then re-sanitize
+      // to guarantee clean `tool -> assistant -> user` bridging and no consecutive user turns
       session.middleMessages.push({
         role: "user",
         content: userContent,
         timestamp: Date.now(),
       });
+      this.sanitizeSessionHistory(session);
       this.sessionStore.update(session);
 
       hooks.emit({
@@ -531,52 +563,71 @@ export class AgentLoopEngine {
       });
       latestRunId = loopOutcome.activeRunId;
 
-      session.lastOutput = loopOutcome.finalText;
-      if (this.shuttingDown) {
-        session.status = "interrupted";
-        session.stopReason = "process_shutdown";
-      } else if (ctrl.signal.aborted) {
-        session.status = "paused";
-        session.stopReason = "user_paused";
-      } else {
-        session.status = "idle";
-        session.stopReason = "completed";
-      }
-      this.sessionStore.update(session);
-      hooks.onSessionStateChanged?.();
-
-      const finalBase = baseFor(latestRunId);
-      // Always emit authoritative plan snapshot right before terminal status so bottom dock stays 100% synced
-      if (!this.shuttingDown) {
-        hooks.emit({
-          ...finalBase,
-          type: "steps_updated",
-          blockId: `${latestRunId}-plan`,
-          steps: session.currentPlan,
-        });
-      }
-
-      if (ctrl.signal.aborted) {
-        if (!this.shuttingDown) {
-          hooks.emit({ ...finalBase, type: "run_cancelled" });
+      // Guard against a slow-unwinding cancelled run clobbering a newer run started right after Stop
+      const isCurrentRun = this.isLatestRunForSession(input.conversationId, input.runId);
+      if (isCurrentRun) {
+        if (ctrl.signal.aborted && !this.shuttingDown) {
+          this.sanitizeSessionHistory(
+            session,
+            "[Stopped by user before tool completed; inspect current state and continue or re-run as needed.]"
+          );
         }
-      } else {
-        const finalConfig =
-          this.configStore.resolveLlmConfig({
-            providerId: session.lastRunConfig?.providerId,
-            modelId: session.lastRunConfig?.model,
-          }) ?? effectiveConfig;
-        const finalCompiled = this.contextManager.compile(
-          session,
-          finalConfig,
-          CORE_TOOL_SCHEMAS
-        );
-        hooks.emit({ ...finalBase, type: "context_updated", breakdown: finalCompiled.breakdown });
-        hooks.emit({ ...finalBase, type: "run_completed" });
+        session.lastOutput = loopOutcome.finalText;
+        if (this.shuttingDown) {
+          session.status = "interrupted";
+          session.stopReason = "process_shutdown";
+        } else if (ctrl.signal.aborted) {
+          session.status = "paused";
+          session.stopReason = "user_paused";
+        } else {
+          session.status = "idle";
+          session.stopReason = "completed";
+        }
+        this.sessionStore.update(session);
+        hooks.onSessionStateChanged?.();
+
+        const finalBase = baseFor(latestRunId);
+        // Always emit authoritative plan snapshot right before terminal status so bottom dock stays 100% synced
+        if (!this.shuttingDown) {
+          hooks.emit({
+            ...finalBase,
+            type: "steps_updated",
+            blockId: `${latestRunId}-plan`,
+            steps: session.currentPlan,
+          });
+        }
+
+        if (ctrl.signal.aborted) {
+          if (!this.shuttingDown) {
+            hooks.emit({ ...finalBase, type: "run_cancelled" });
+          }
+        } else {
+          const finalConfig =
+            this.configStore.resolveLlmConfig({
+              providerId: session.lastRunConfig?.providerId,
+              modelId: session.lastRunConfig?.model,
+            }) ?? effectiveConfig;
+          const finalCompiled = this.contextManager.compile(
+            session,
+            finalConfig,
+            CORE_TOOL_SCHEMAS
+          );
+          hooks.emit({ ...finalBase, type: "context_updated", breakdown: finalCompiled.breakdown });
+          hooks.emit({ ...finalBase, type: "run_completed" });
+        }
       }
     } catch (err) {
+      const isCurrentRun = this.isLatestRunForSession(input.conversationId, input.runId);
       const s = this.sessionStore.get(input.conversationId);
-      if (s) {
+      if (s && isCurrentRun) {
+        this.sanitizeSessionHistory(
+          s,
+          this.shuttingDown
+            ? "[Interrupted by process shutdown before tool completed.]"
+            : ctrl.signal.aborted
+              ? "[Stopped by user before tool completed.]"
+              : "[Previous tool execution ended with an error.]"
+        );
         if (this.shuttingDown) {
           s.status = "interrupted";
           s.stopReason = "process_shutdown";
@@ -590,28 +641,22 @@ export class AgentLoopEngine {
         this.sessionStore.update(s);
         hooks.onSessionStateChanged?.();
       }
-      const errBase = baseFor(latestRunId);
-      if (this.shuttingDown) {
-        // Process exiting: leave persisted interrupted snapshot intact
-      } else if (ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
-        hooks.emit({ ...errBase, type: "run_cancelled" });
-      } else {
-        hooks.emit({
-          ...errBase,
-          type: "run_error",
-          message: err instanceof Error ? err.message : String(err),
-        });
-      }
-    } finally {
-      this.activeControllers.delete(input.runId);
-      const setForSession = this.sessionControllers.get(input.conversationId);
-      if (setForSession) {
-        setForSession.delete(ctrl);
-        if (setForSession.size === 0) {
-          this.sessionControllers.delete(input.conversationId);
+      if (isCurrentRun) {
+        const errBase = baseFor(latestRunId);
+        if (this.shuttingDown) {
+          // Process exiting: leave persisted interrupted snapshot intact
+        } else if (ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+          hooks.emit({ ...errBase, type: "run_cancelled" });
+        } else {
+          hooks.emit({
+            ...errBase,
+            type: "run_error",
+            message: err instanceof Error ? err.message : String(err),
+          });
         }
       }
-      this.runningSessions.delete(input.conversationId);
+    } finally {
+      this.unregisterSessionRun(input.conversationId, input.runId, ctrl);
     }
   }
 
@@ -623,7 +668,7 @@ export class AgentLoopEngine {
     input: ResumeSessionInput,
     hooks: AgentLoopHooks
   ): Promise<void> {
-    if (this.runningSessions.has(input.conversationId)) return;
+    if (this.isSessionRunning(input.conversationId)) return;
     const session = this.sessionStore.get(input.conversationId);
     if (!session) return;
 
@@ -637,14 +682,7 @@ export class AgentLoopEngine {
     const base = baseFor(input.runId);
 
     const ctrl = new AbortController();
-    this.activeControllers.set(input.runId, ctrl);
-    let sessCtrls = this.sessionControllers.get(session.id);
-    if (!sessCtrls) {
-      sessCtrls = new Set();
-      this.sessionControllers.set(session.id, sessCtrls);
-    }
-    sessCtrls.add(ctrl);
-    this.runningSessions.add(session.id);
+    this.registerSessionRun(session.id, input.runId, ctrl);
 
     try {
       const effectiveConfig = this.configStore.resolveLlmConfig({
@@ -750,51 +788,69 @@ export class AgentLoopEngine {
       });
       latestRunId = loopOutcome.activeRunId;
 
-      session.lastOutput = loopOutcome.finalText;
-      if (this.shuttingDown) {
-        session.status = "interrupted";
-        session.stopReason = "process_shutdown";
-      } else if (ctrl.signal.aborted) {
-        session.status = "paused";
-        session.stopReason = "user_paused";
-      } else {
-        session.status = "idle";
-        session.stopReason = "completed";
-      }
-      this.sessionStore.update(session);
-      hooks.onSessionStateChanged?.();
-
-      const finalBase = baseFor(latestRunId);
-      if (!this.shuttingDown) {
-        hooks.emit({
-          ...finalBase,
-          type: "steps_updated",
-          blockId: `${latestRunId}-plan`,
-          steps: session.currentPlan,
-        });
-      }
-
-      if (ctrl.signal.aborted) {
-        if (!this.shuttingDown) {
-          hooks.emit({ ...finalBase, type: "run_cancelled" });
+      const isCurrentRun = this.isLatestRunForSession(session.id, input.runId);
+      if (isCurrentRun) {
+        if (ctrl.signal.aborted && !this.shuttingDown) {
+          this.sanitizeSessionHistory(
+            session,
+            "[Stopped by user before tool completed; inspect current state and continue or re-run as needed.]"
+          );
         }
-      } else {
-        const finalConfig =
-          this.configStore.resolveLlmConfig({
-            providerId: session.lastRunConfig?.providerId,
-            modelId: session.lastRunConfig?.model,
-          }) ?? effectiveConfig;
-        const finalCompiled = this.contextManager.compile(
-          session,
-          finalConfig,
-          CORE_TOOL_SCHEMAS
-        );
-        hooks.emit({ ...finalBase, type: "context_updated", breakdown: finalCompiled.breakdown });
-        hooks.emit({ ...finalBase, type: "run_completed" });
+        session.lastOutput = loopOutcome.finalText;
+        if (this.shuttingDown) {
+          session.status = "interrupted";
+          session.stopReason = "process_shutdown";
+        } else if (ctrl.signal.aborted) {
+          session.status = "paused";
+          session.stopReason = "user_paused";
+        } else {
+          session.status = "idle";
+          session.stopReason = "completed";
+        }
+        this.sessionStore.update(session);
+        hooks.onSessionStateChanged?.();
+
+        const finalBase = baseFor(latestRunId);
+        if (!this.shuttingDown) {
+          hooks.emit({
+            ...finalBase,
+            type: "steps_updated",
+            blockId: `${latestRunId}-plan`,
+            steps: session.currentPlan,
+          });
+        }
+
+        if (ctrl.signal.aborted) {
+          if (!this.shuttingDown) {
+            hooks.emit({ ...finalBase, type: "run_cancelled" });
+          }
+        } else {
+          const finalConfig =
+            this.configStore.resolveLlmConfig({
+              providerId: session.lastRunConfig?.providerId,
+              modelId: session.lastRunConfig?.model,
+            }) ?? effectiveConfig;
+          const finalCompiled = this.contextManager.compile(
+            session,
+            finalConfig,
+            CORE_TOOL_SCHEMAS
+          );
+          hooks.emit({ ...finalBase, type: "context_updated", breakdown: finalCompiled.breakdown });
+          hooks.emit({ ...finalBase, type: "run_completed" });
+        }
       }
     } catch (err) {
+      const isCurrentRun = this.isLatestRunForSession(session.id, input.runId);
       const s = this.sessionStore.get(session.id);
-      if (s) {
+      if (s && isCurrentRun) {
+        this.sanitizeSessionHistory(
+          s,
+          this.shuttingDown
+            ? "[Interrupted by process shutdown before tool completed.]"
+            : ctrl.signal.aborted
+              ? "[Stopped by user before tool completed.]"
+              : "[Previous tool execution ended with an error.]"
+        );
         if (this.shuttingDown) {
           s.status = "interrupted";
           s.stopReason = "process_shutdown";
@@ -808,28 +864,22 @@ export class AgentLoopEngine {
         this.sessionStore.update(s);
         hooks.onSessionStateChanged?.();
       }
-      const errBase = baseFor(latestRunId);
-      if (this.shuttingDown) {
-        // leave interrupted snapshot intact
-      } else if (ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
-        hooks.emit({ ...errBase, type: "run_cancelled" });
-      } else {
-        hooks.emit({
-          ...errBase,
-          type: "run_error",
-          message: err instanceof Error ? err.message : String(err),
-        });
-      }
-    } finally {
-      this.activeControllers.delete(input.runId);
-      const setForSession = this.sessionControllers.get(session.id);
-      if (setForSession) {
-        setForSession.delete(ctrl);
-        if (setForSession.size === 0) {
-          this.sessionControllers.delete(session.id);
+      if (isCurrentRun) {
+        const errBase = baseFor(latestRunId);
+        if (this.shuttingDown) {
+          // leave interrupted snapshot intact
+        } else if (ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+          hooks.emit({ ...errBase, type: "run_cancelled" });
+        } else {
+          hooks.emit({
+            ...errBase,
+            type: "run_error",
+            message: err instanceof Error ? err.message : String(err),
+          });
         }
       }
-      this.runningSessions.delete(session.id);
+    } finally {
+      this.unregisterSessionRun(session.id, input.runId, ctrl);
     }
   }
 
@@ -939,13 +989,7 @@ export class AgentLoopEngine {
       });
     }
 
-    this.activeControllers.set(subRunId, subCtrl);
-    let subCtrls = this.sessionControllers.get(subSession.id);
-    if (!subCtrls) {
-      subCtrls = new Set();
-      this.sessionControllers.set(subSession.id, subCtrls);
-    }
-    subCtrls.add(subCtrl);
+    this.registerSessionRun(subSession.id, subRunId, subCtrl);
 
     const runPromise = (async (): Promise<SpawnSubagentResult> => {
       try {
@@ -962,6 +1006,9 @@ export class AgentLoopEngine {
         const finalText = subOutcome.finalText;
 
         const status = subCtrl.signal.aborted ? "cancelled" : "completed";
+        if (subCtrl.signal.aborted) {
+          this.sanitizeSessionHistory(subSession, "[Subagent stopped before tool completed.]");
+        }
         subSession.status = status;
         subSession.lastOutput = finalText;
         this.sessionStore.update(subSession);
@@ -991,6 +1038,7 @@ export class AgentLoopEngine {
         return resultObj;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        this.sanitizeSessionHistory(subSession, "[Subagent ended before tool completed.]");
         subSession.status = subCtrl.signal.aborted ? "cancelled" : "failed";
         subSession.lastOutput = msg;
         this.sessionStore.update(subSession);
@@ -1012,12 +1060,7 @@ export class AgentLoopEngine {
         taskHandle.complete(subSession.status, failObj as unknown as Record<string, unknown>, msg);
         return failObj;
       } finally {
-        this.activeControllers.delete(subRunId);
-        const setForSub = this.sessionControllers.get(subSession.id);
-        if (setForSub) {
-          setForSub.delete(subCtrl);
-          if (setForSub.size === 0) this.sessionControllers.delete(subSession.id);
-        }
+        this.unregisterSessionRun(subSession.id, subRunId, subCtrl);
       }
     })();
 
@@ -1132,6 +1175,7 @@ export class AgentLoopEngine {
         "[Mid-Run User Interjection Active] The user just interjected mid-run with new guidance above. " +
         "Chain seamlessly from all prior findings and completed work in this session, then YOU decide the Current Plan direction right now: " +
         "continue & update steps (`plan.update`/`add`/`remove`), replace the plan (`plan.set`), or clear it (`plan.clear`) if no longer needed.";
+      this.sanitizeSessionHistory(session);
       this.sessionStore.update(session);
 
       if (emitToUi) {
@@ -1167,6 +1211,7 @@ export class AgentLoopEngine {
           content: formatCallbacksForContext(queuedCallbacks),
           timestamp: Date.now(),
         });
+        this.sanitizeSessionHistory(session);
         this.sessionStore.update(session);
       }
 
@@ -1355,6 +1400,12 @@ export class AgentLoopEngine {
           blockId: thinkBlockId,
           durationMs: Date.now() - thinkStart,
         });
+      }
+
+      // If user clicked Stop (or a newer run superseded this one) while streaming finished,
+      // exit cleanly without committing partial/unexecuted toolCalls into session history.
+      if (ctrl.signal.aborted || !this.isLatestRunForSession(session.id, runId)) {
+        break;
       }
 
       if (response.text) {
@@ -1581,51 +1632,67 @@ export class AgentLoopEngine {
         }
       }
 
-      for (const batch of batches) {
-        if (ctrl.signal.aborted) break;
+      try {
+        for (const batch of batches) {
+          if (ctrl.signal.aborted) break;
 
-        if (emitToUi) {
-          if (batch.items.length > 1) {
-            hooks.emit({
-              ...currentBase(),
-              type: "focus_updated",
-              focus: isZh
-                ? `正在并发执行 ${batch.items.length} 项任务...`
-                : `Running ${batch.items.length} tasks in parallel...`,
-            });
-          } else {
-            const tc = batch.items[0];
-            const nativeMcpRef = this.mcpManager?.resolveNativeTool(tc.name) ?? null;
-            hooks.emit({
-              ...currentBase(),
-              type: "focus_updated",
-              focus: nativeMcpRef
-                ? isZh
-                  ? `正在原生调用 MCP ${nativeMcpRef.serverName}/${nativeMcpRef.toolName}...`
-                  : `Calling MCP ${nativeMcpRef.serverName}/${nativeMcpRef.toolName}...`
-                : isZh
-                  ? `正在调用 ${tc.name}...`
-                  : `Running ${tc.name}...`,
+          if (emitToUi) {
+            if (batch.items.length > 1) {
+              hooks.emit({
+                ...currentBase(),
+                type: "focus_updated",
+                focus: isZh
+                  ? `正在并发执行 ${batch.items.length} 项任务...`
+                  : `Running ${batch.items.length} tasks in parallel...`,
+              });
+            } else {
+              const tc = batch.items[0];
+              const nativeMcpRef = this.mcpManager?.resolveNativeTool(tc.name) ?? null;
+              hooks.emit({
+                ...currentBase(),
+                type: "focus_updated",
+                focus: nativeMcpRef
+                  ? isZh
+                    ? `正在原生调用 MCP ${nativeMcpRef.serverName}/${nativeMcpRef.toolName}...`
+                    : `Calling MCP ${nativeMcpRef.serverName}/${nativeMcpRef.toolName}...`
+                  : isZh
+                    ? `正在调用 ${tc.name}...`
+                    : `Running ${tc.name}...`,
+              });
+            }
+          }
+
+          const results = batch.parallel && batch.items.length > 1
+            ? await Promise.all(batch.items.map((tc) => runOneTool(tc)))
+            : [await runOneTool(batch.items[0])];
+
+          if (ctrl.signal.aborted) break;
+          if (!this.isLatestRunForSession(session.id, runId)) break;
+
+          for (const { tc, execResult } of results) {
+            session.middleMessages.push({
+              role: "tool",
+              toolCallId: tc.id,
+              toolName: tc.name,
+              content: execResult.output || "(empty output)",
+              timestamp: Date.now(),
             });
           }
+          this.sessionStore.update(session);
         }
-
-        const results = batch.parallel && batch.items.length > 1
-          ? await Promise.all(batch.items.map((tc) => runOneTool(tc)))
-          : [await runOneTool(batch.items[0])];
-
-        if (ctrl.signal.aborted) break;
-
-        for (const { tc, execResult } of results) {
-          session.middleMessages.push({
-            role: "tool",
-            toolCallId: tc.id,
-            toolName: tc.name,
-            content: execResult.output,
-            timestamp: Date.now(),
-          });
+      } finally {
+        // CRITICAL: Even if the user clicked Stop mid-batch, process is shutting down, or a tool
+        // threw an exception, NEVER leave `response.toolCalls` with missing `role: "tool"` replies!
+        if (this.isLatestRunForSession(session.id, runId)) {
+          const stopNote = this.shuttingDown
+            ? "[Interrupted by process shutdown before tool completed.]"
+            : ctrl.signal.aborted
+              ? "[Stopped by user before tool completed.]"
+              : "[Tool execution did not return a result.]";
+          if (this.sanitizeSessionHistory(session, stopNote)) {
+            this.sessionStore.update(session);
+          }
         }
-        this.sessionStore.update(session);
       }
     }
 

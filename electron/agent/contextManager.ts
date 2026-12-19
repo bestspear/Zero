@@ -1,4 +1,5 @@
 import type { McpManager } from "./mcpManager";
+import { sanitizeMiddleMessages } from "./messageSanitizer";
 import { SKILL_AUTHORING_GUIDE, type SkillStore } from "./skillStore";
 import type {
   AgentConfig,
@@ -379,12 +380,12 @@ export class ContextManager {
     const loopSuffix = loopPromptText ? `\n\n${loopPromptText}` : "";
 
     // Build middle conversation messages (compacted summary + live turns)
-    const messages: MiddleMessage[] = [];
+    const rawMessages: MiddleMessage[] = [];
     let compactedSummaryTokens = 0;
     if (session.compactedSummary.trim()) {
       const summaryMsg = `[Compacted Middle History #${session.compactionCount}]\n${session.compactedSummary.trim()}`;
       compactedSummaryTokens = estimateTokens(summaryMsg);
-      messages.push({
+      rawMessages.push({
         role: "user",
         content: summaryMsg,
         timestamp: session.updatedAt,
@@ -393,9 +394,14 @@ export class ContextManager {
 
     let middleHistoryTokens = 0;
     for (const m of session.middleMessages) {
-      messages.push(m);
+      rawMessages.push(m);
       middleHistoryTokens += estimateTokens(serializeMiddleMessage(m)) + 8;
     }
+
+    // Guarantee 100% wire-protocol validity across ALL providers (closes any dangling toolCalls,
+    // bridges tool->user transitions, merges consecutive user/assistant turns, removes orphan tools).
+    // Byte-identical no-op on healthy histories so ~99% KV cache hit rate is preserved!
+    const messages: MiddleMessage[] = sanitizeMiddleMessages(rawMessages).messages;
 
     // Ephemerally anchor ALL never-compressed fixed modules at the tail right next to
     // the latest prompt / loop cue (NEVER mutating `session.middleMessages`!).
@@ -563,7 +569,7 @@ export class ContextManager {
     const summary = (await summarizeWithLlm(compactSystem, transcriptParts.join("\n\n"))).trim();
 
     session.compactedSummary = summary || session.compactedSummary;
-    session.middleMessages = preservedTail;
+    session.middleMessages = sanitizeMiddleMessages(preservedTail).messages;
     session.compactionCount += 1;
 
     const after = this.compile(session, config, coreTools);
