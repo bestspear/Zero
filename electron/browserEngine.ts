@@ -431,7 +431,7 @@ export class BrowserEngine {
     const rawUA = this.sharedSession.getUserAgent();
     const cleanUA = rawUA
       .replace(/\s+Electron\/[\d.]+/g, "")
-      .replace(/\s+zero-agent\/[\d.]+/gi, "");
+      .replace(/\s+(?:zero-agent|Zero)\/[\d.]+/gi, "");
     this.sharedSession.setUserAgent(cleanUA);
   }
 

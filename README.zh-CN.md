@@ -8,6 +8,7 @@
 
 [English](./README.md) · **简体中文**
 
+[![Release](https://img.shields.io/github/v/release/bestspear/Zero?style=flat-square&color=10b981&label=%E4%B8%8B%E8%BD%BD%E5%AE%89%E8%A3%85%E5%8C%85)](https://github.com/bestspear/Zero/releases/latest)
 [![Electron](https://img.shields.io/badge/Electron-35-2b2b2e?style=flat-square&logo=electron&logoColor=white)](https://www.electronjs.org/)
 [![React](https://img.shields.io/badge/React-19-2b2b2e?style=flat-square&logo=react&logoColor=61dafb)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-2b2b2e?style=flat-square&logo=typescript&logoColor=3178c6)](https://www.typescriptlang.org/)

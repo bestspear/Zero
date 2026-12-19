@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import { AgentBridge, type AgentRunRequest } from "./agentBridge";
@@ -24,18 +24,121 @@ let mainWindow: BrowserWindow | null = null;
 let browserEngine: BrowserEngine | null = null;
 let agentBridge: AgentBridge | null = null;
 
-function loadAppIcon() {
+// Official app identity & seamless one-time migration from legacy `zero-agent` userData directory
+app.setName("Zero");
+(function ensureZeroUserDataDir() {
+  try {
+    const appDataDir = app.getPath("appData");
+    const legacyDir = path.join(appDataDir, "zero-agent");
+    const targetDir = path.join(appDataDir, "Zero");
+    if (fs.existsSync(legacyDir) && !fs.existsSync(targetDir)) {
+      fs.cpSync(legacyDir, targetDir, {
+        recursive: true,
+        filter: (src) => {
+          const base = path.basename(src);
+          return !base.startsWith("Singleton") && base !== "lockfile";
+        },
+      });
+    }
+    if (fs.existsSync(targetDir) || !fs.existsSync(legacyDir)) {
+      app.setPath("userData", targetDir);
+    } else {
+      app.setPath("userData", legacyDir);
+    }
+  } catch (err) {
+    console.warn("[Zero Main] userData migration skipped:", err);
+  }
+})();
+
+function resolveAppIconPath(): string | undefined {
   const candidates = [
     path.join(__dirname, "../build/icons/icon.png"),
     path.join(process.resourcesPath || "", "build/icons/icon.png"),
+    path.join(process.resourcesPath || "", "app.asar.unpacked/build/icons/icon.png"),
   ];
   for (const p of candidates) {
-    if (p && fs.existsSync(p)) {
-      const img = nativeImage.createFromPath(p);
-      if (!img.isEmpty()) return img;
-    }
+    if (p && fs.existsSync(p)) return p;
   }
   return undefined;
+}
+
+function loadAppIcon() {
+  const iconPath = resolveAppIconPath();
+  if (!iconPath) return undefined;
+  const img = nativeImage.createFromPath(iconPath);
+  return img.isEmpty() ? undefined : img;
+}
+
+function setupApplicationMenu() {
+  const isMac = process.platform === "darwin";
+  const template: Electron.MenuItemConstructorOptions[] = [
+    ...(isMac
+      ? [
+          {
+            label: "Zero",
+            submenu: [
+              { role: "about" as const, label: "About Zero" },
+              { type: "separator" as const },
+              { role: "services" as const },
+              { type: "separator" as const },
+              { role: "hide" as const, label: "Hide Zero" },
+              { role: "hideOthers" as const },
+              { role: "unhide" as const },
+              { type: "separator" as const },
+              { role: "quit" as const, label: "Quit Zero" },
+            ],
+          },
+        ]
+      : []),
+    {
+      label: "Edit",
+      submenu: [
+        { role: "undo" },
+        { role: "redo" },
+        { type: "separator" },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        { role: "selectAll" },
+      ],
+    },
+    {
+      label: "View",
+      submenu: [
+        { role: "reload" },
+        { role: "forceReload" },
+        { role: "toggleDevTools" },
+        { type: "separator" },
+        { role: "resetZoom" },
+        { role: "zoomIn" },
+        { role: "zoomOut" },
+        { type: "separator" },
+        { role: "togglefullscreen" },
+      ],
+    },
+    {
+      label: "Window",
+      submenu: [
+        { role: "minimize" },
+        { role: "zoom" },
+        ...(isMac
+          ? [{ type: "separator" as const }, { role: "front" as const }]
+          : [{ role: "close" as const }]),
+      ],
+    },
+    {
+      label: "Help",
+      submenu: [
+        {
+          label: "Zero on GitHub",
+          click: () => {
+            void shell.openExternal("https://github.com/bestspear/Zero");
+          },
+        },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 function createMainWindow() {
@@ -325,7 +428,15 @@ app.whenReady().then(() => {
     if (dockIcon) {
       app.dock?.setIcon(dockIcon);
     }
+    const iconPath = resolveAppIconPath();
+    app.setAboutPanelOptions({
+      applicationName: "Zero",
+      applicationVersion: app.getVersion(),
+      copyright: "MIT License · github.com/bestspear/Zero",
+      ...(iconPath ? { iconPath } : {}),
+    });
   }
+  setupApplicationMenu();
   registerIpcHandlers();
   createMainWindow();
 
