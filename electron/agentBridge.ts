@@ -238,6 +238,32 @@ export class AgentBridge {
   }
 
   /**
+   * Injects a mid-run user interjection directly into a live running session
+   * (maintaining 100% context continuity & letting the agent decide Plan direction).
+   * If the session just finished right before the IPC arrived, returns `mode: "run_now"`
+   * so the renderer dispatches it immediately as a fresh turn without dropping it.
+   */
+  interjectSession(
+    conversationId: string,
+    payload: {
+      id: string;
+      prompt: string;
+      attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
+    }
+  ): { ok: boolean; mode: "interjected" | "run_now" } {
+    if (this.loopEngine.isSessionRunning(conversationId)) {
+      this.sessionStore.enqueueInterjection(conversationId, {
+        id: payload.id,
+        prompt: payload.prompt,
+        attachments: payload.attachments,
+        createdAt: Date.now(),
+      });
+      return { ok: true, mode: "interjected" };
+    }
+    return { ok: true, mode: "run_now" };
+  }
+
+  /**
    * Routes an unconsumed background command / subagent completion callback
    * back to the EXACT `targetSessionId` that spawned it:
    * - If that session is currently running, enqueues into `pendingCallbacks` (picked up on next loop step).

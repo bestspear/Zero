@@ -8,6 +8,7 @@ import {
   FileCode2,
   Folder,
   Server,
+  Zap,
 } from "lucide-react";
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
 import type { AssistantMessage, UserMessage } from "../types/agent";
@@ -19,6 +20,8 @@ import { buildTurnNavItems, TurnNavigator } from "./TurnNavigator";
 
 const UserTurn: React.FC<{ msg: UserMessage }> = ({ msg }) => {
   const t = useI18n();
+  const locale = useAppStore((s) => s.locale);
+  const isZh = locale === "zh-CN";
   const [copied, setCopied] = useState(false);
   const openFileInPane = useAppStore((s) => s.openFileInPane);
 
@@ -31,6 +34,12 @@ const UserTurn: React.FC<{ msg: UserMessage }> = ({ msg }) => {
   return (
     <div className="group flex min-w-0 flex-col items-end">
       <div className="relative max-w-[85%] min-w-0 break-words [overflow-wrap:anywhere] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-3 text-[13.5px] leading-relaxed text-[var(--text-primary)]">
+        {msg.interjected && (
+          <div className="mb-1.5 inline-flex items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-medium text-amber-300">
+            <Zap className="h-2.5 w-2.5" />
+            <span>{isZh ? "插队引导" : "Interjected"}</span>
+          </div>
+        )}
         {msg.attachments.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-1.5">
             {msg.attachments.map((att) => (
@@ -99,6 +108,7 @@ const AssistantTurn: React.FC<{
             key={block.id}
             block={block}
             conversationId={conversationId}
+            isRunning={msg.status === "streaming" || msg.status === "waiting_approval"}
           />
         ))}
 

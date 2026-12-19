@@ -11,6 +11,7 @@ import {
   FileText,
   Globe,
   Loader2,
+  PauseCircle,
   Plug,
   Search,
   ShieldAlert,
@@ -82,12 +83,16 @@ const ThinkingView: React.FC<{ block: ThinkingBlock }> = ({ block }) => {
   );
 };
 
-const StepsView: React.FC<{ block: StepsBlock }> = ({ block }) => {
+const StepsView: React.FC<{ block: StepsBlock; isRunning?: boolean }> = ({
+  block,
+  isRunning = false,
+}) => {
   const t = useI18n();
   const [collapsed, setCollapsed] = useState(false);
   const doneCount = block.steps.filter((s) => s.status === "done").length;
+  const skippedCount = block.steps.filter((s) => s.status === "skipped").length;
   const total = block.steps.length;
-  const pct = total > 0 ? Math.round((doneCount / total) * 100) : 0;
+  const pct = total > 0 ? Math.round(((doneCount + skippedCount) / total) * 100) : 0;
 
   return (
     <div className="my-2.5 min-w-0 max-w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
@@ -126,9 +131,12 @@ const StepsView: React.FC<{ block: StepsBlock }> = ({ block }) => {
               {step.status === "done" && (
                 <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
               )}
-              {step.status === "in_progress" && (
-                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
-              )}
+              {step.status === "in_progress" &&
+                (isRunning ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                ) : (
+                  <PauseCircle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                ))}
               {step.status === "pending" && (
                 <Circle className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] opacity-60" />
               )}
@@ -136,17 +144,21 @@ const StepsView: React.FC<{ block: StepsBlock }> = ({ block }) => {
                 <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
               )}
               {step.status === "skipped" && (
-                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-400/80" />
               )}
               <span
                 className={`min-w-0 break-words [overflow-wrap:anywhere] ${
                   step.status === "done"
                     ? "text-[var(--text-secondary)]"
                     : step.status === "in_progress"
-                      ? "font-medium text-[var(--text-primary)]"
+                      ? isRunning
+                        ? "font-medium text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)]"
                       : step.status === "failed"
                         ? "text-rose-400"
-                        : "text-[var(--text-muted)]"
+                        : step.status === "skipped"
+                          ? "text-[var(--text-muted)] line-through opacity-75"
+                          : "text-[var(--text-muted)]"
                 }`}
               >
                 {step.title}
@@ -446,12 +458,13 @@ const ArtifactCardView: React.FC<{ block: ArtifactRefBlock }> = ({ block }) => {
 export const AssistantBlockRenderer: React.FC<{
   block: AssistantBlock;
   conversationId: string;
-}> = ({ block, conversationId }) => {
+  isRunning?: boolean;
+}> = ({ block, conversationId, isRunning = false }) => {
   switch (block.kind) {
     case "thinking":
       return <ThinkingView block={block} />;
     case "steps":
-      return <StepsView block={block} />;
+      return <StepsView block={block} isRunning={isRunning} />;
     case "tool_call":
       return <ToolCallView block={block} />;
     case "approval":

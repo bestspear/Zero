@@ -304,6 +304,18 @@ function registerIpcHandlers() {
   ipcMain.handle("agent:startRun", (_e, request: AgentRunRequest) =>
     agentBridge?.startRun(request)
   );
+  ipcMain.handle(
+    "agent:interjectSession",
+    (
+      _e,
+      conversationId: string,
+      payload: {
+        id: string;
+        prompt: string;
+        attachments?: Array<{ name: string; path: string; kind: string }>;
+      }
+    ) => agentBridge?.interjectSession(conversationId, payload) ?? { ok: false, mode: "run_now" }
+  );
   ipcMain.handle("agent:cancelRun", (_e, runId: string, conversationId?: string) =>
     agentBridge?.cancelRun(runId, conversationId)
   );

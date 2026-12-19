@@ -3,7 +3,7 @@
   "productName": "Zero",
   "description": "Autonomous desktop AI agent workspace with a tail-pinned context loop, multi-agent orchestration, native MCP, progressive skills, and shared-session browser automation.",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "author": "bestspear",
   "homepage": "https://github.com/bestspear/Zero",

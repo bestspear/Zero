@@ -49,6 +49,14 @@ const desktopApi = {
       ipcRenderer.invoke("agent:disconnectMcpServer", idOrName),
     removeMcpServer: (idOrName: string) => ipcRenderer.invoke("agent:removeMcpServer", idOrName),
     startRun: (request: unknown) => ipcRenderer.invoke("agent:startRun", request),
+    interjectSession: (
+      conversationId: string,
+      payload: {
+        id: string;
+        prompt: string;
+        attachments?: Array<{ name: string; path: string; kind: string }>;
+      }
+    ) => ipcRenderer.invoke("agent:interjectSession", conversationId, payload),
     cancelRun: (runId: string, conversationId?: string) =>
       ipcRenderer.invoke("agent:cancelRun", runId, conversationId),
     cancelSession: (conversationId: string, runId?: string) =>

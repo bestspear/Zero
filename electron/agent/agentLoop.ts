@@ -225,8 +225,9 @@ export class AgentLoopEngine {
         }
       }
     }
-    // Drain queued callbacks so a cancelled session won't wake back up immediately
+    // Drain queued callbacks & pending interjections so a cancelled session won't wake back up immediately
     this.sessionStore.drainCallbacks(conversationId);
+    this.sessionStore.drainInterjections(conversationId);
     const cancelledTaskIds = this.taskManager.cancelSessionTasks(conversationId);
     const sess = this.sessionStore.get(conversationId);
     if (sess && !this.shuttingDown) {
@@ -355,7 +356,9 @@ export class AgentLoopEngine {
 
   async run(input: AgentLoopRunInput, hooks: AgentLoopHooks): Promise<void> {
     const isZh = (input.locale ?? "zh-CN") === "zh-CN";
-    const base = { runId: input.runId, conversationId: input.conversationId };
+    let latestRunId = input.runId;
+    const baseFor = (rid = latestRunId) => ({ runId: rid, conversationId: input.conversationId });
+    const base = baseFor(input.runId);
     const ctrl = new AbortController();
     this.activeControllers.set(input.runId, ctrl);
     let sessCtrls = this.sessionControllers.get(input.conversationId);
@@ -489,21 +492,13 @@ export class AgentLoopEngine {
         }
       }
 
-      // On every NEW user turn (not an async callback wakeup), clear the prior turn's
-      // active `currentPlan` so stale steps from an earlier turn never bleed into the new turn's
-      // goal bar or Plan Gate. Any unfinished steps from the prior turn are passed ONLY as a
-      // one-time Iteration-0 reference hint so the model can explicitly adopt them via `plan.set`
-      // if continuing, set a brand-new plan for a new goal, or leave empty for simple Q&A.
-      let previousUnfinishedPlan: PlanStep[] | undefined;
-      if (!input.isCallbackWakeup && session.currentPlan.length > 0) {
-        const unfinished = session.currentPlan.filter(
-          (s) => s.status === "pending" || s.status === "in_progress"
-        );
-        if (unfinished.length > 0) {
-          previousUnfinishedPlan = unfinished;
-        }
-        session.currentPlan = [];
+      // Preserve existing `session.currentPlan` across follow-up / queued turns so the Agent
+      // itself decides whether to continue/update, replace (`plan.set`), or clear (`plan.clear`)
+      // the plan based on the new user directive while maintaining full context continuity.
+      if (!input.isCallbackWakeup && !isManualCompact) {
+        session.latestUserPrompt = userContent;
       }
+      const hasExistingPlanOnNewTurn = !input.isCallbackWakeup && session.currentPlan.length > 0;
 
       // Append user input (or callback wakeup prompt) to middle history
       session.middleMessages.push({
@@ -514,13 +509,13 @@ export class AgentLoopEngine {
       this.sessionStore.update(session);
 
       hooks.emit({
-        ...base,
+        ...baseFor(),
         type: "steps_updated",
-        blockId: `${input.runId}-plan`,
+        blockId: `${latestRunId}-plan`,
         steps: session.currentPlan,
       });
 
-      const finalText = await this.executeLoopForSession({
+      const loopOutcome = await this.executeLoopForSession({
         session,
         config: effectiveConfig,
         runId: input.runId,
@@ -529,10 +524,14 @@ export class AgentLoopEngine {
         ctrl,
         emitToUi: true,
         hooks,
-        previousUnfinishedPlan,
+        initialPlanContinuityMode: hasExistingPlanOnNewTurn ? "new_turn" : undefined,
+        onRunIdChanged: (nextRunId) => {
+          latestRunId = nextRunId;
+        },
       });
+      latestRunId = loopOutcome.activeRunId;
 
-      session.lastOutput = finalText;
+      session.lastOutput = loopOutcome.finalText;
       if (this.shuttingDown) {
         session.status = "interrupted";
         session.stopReason = "process_shutdown";
@@ -546,9 +545,20 @@ export class AgentLoopEngine {
       this.sessionStore.update(session);
       hooks.onSessionStateChanged?.();
 
+      const finalBase = baseFor(latestRunId);
+      // Always emit authoritative plan snapshot right before terminal status so bottom dock stays 100% synced
+      if (!this.shuttingDown) {
+        hooks.emit({
+          ...finalBase,
+          type: "steps_updated",
+          blockId: `${latestRunId}-plan`,
+          steps: session.currentPlan,
+        });
+      }
+
       if (ctrl.signal.aborted) {
         if (!this.shuttingDown) {
-          hooks.emit({ ...base, type: "run_cancelled" });
+          hooks.emit({ ...finalBase, type: "run_cancelled" });
         }
       } else {
         const finalConfig =
@@ -561,8 +571,8 @@ export class AgentLoopEngine {
           finalConfig,
           CORE_TOOL_SCHEMAS
         );
-        hooks.emit({ ...base, type: "context_updated", breakdown: finalCompiled.breakdown });
-        hooks.emit({ ...base, type: "run_completed" });
+        hooks.emit({ ...finalBase, type: "context_updated", breakdown: finalCompiled.breakdown });
+        hooks.emit({ ...finalBase, type: "run_completed" });
       }
     } catch (err) {
       const s = this.sessionStore.get(input.conversationId);
@@ -580,13 +590,14 @@ export class AgentLoopEngine {
         this.sessionStore.update(s);
         hooks.onSessionStateChanged?.();
       }
+      const errBase = baseFor(latestRunId);
       if (this.shuttingDown) {
         // Process exiting: leave persisted interrupted snapshot intact
       } else if (ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
-        hooks.emit({ ...base, type: "run_cancelled" });
+        hooks.emit({ ...errBase, type: "run_cancelled" });
       } else {
         hooks.emit({
-          ...base,
+          ...errBase,
           type: "run_error",
           message: err instanceof Error ? err.message : String(err),
         });
@@ -621,7 +632,9 @@ export class AgentLoopEngine {
     const mode = input.mode ?? session.lastRunConfig?.mode ?? "auto";
     const providerId = input.providerId ?? session.lastRunConfig?.providerId;
     const model = input.model ?? session.lastRunConfig?.model;
-    const base = { runId: input.runId, conversationId: session.id };
+    let latestRunId = input.runId;
+    const baseFor = (rid = latestRunId) => ({ runId: rid, conversationId: session.id });
+    const base = baseFor(input.runId);
 
     const ctrl = new AbortController();
     this.activeControllers.set(input.runId, ctrl);
@@ -673,19 +686,10 @@ export class AgentLoopEngine {
 
       // Repair any interrupted mid-tool snapshot cleanly without adding any user message
       this.repairSnapshotForResume(session, input.reason);
-      // If a newer user turn started after the last `plan` tool call, the plan currently
-      // stored in `session.currentPlan` belonged to an earlier turn — evict it to a reference
-      // hint so this resumed turn sets its own real plan (or stays empty).
-      let previousUnfinishedPlan: PlanStep[] | undefined;
-      if (session.currentPlan.length > 0 && hasUserTurnAfterLastPlan(session)) {
-        const unfinished = session.currentPlan.filter(
-          (s) => s.status === "pending" || s.status === "in_progress"
-        );
-        if (unfinished.length > 0) {
-          previousUnfinishedPlan = unfinished;
-        }
-        session.currentPlan = [];
-      }
+      // Preserve `session.currentPlan` and let the Agent decide whether to continue, update,
+      // replace, or clear it if a newer user turn arrived after the last `plan` call.
+      const hasNewTurnAfterPlan =
+        session.currentPlan.length > 0 && hasUserTurnAfterLastPlan(session);
       session.status = "running";
       session.stopReason = undefined;
       session.lastRunConfig = {
@@ -729,7 +733,7 @@ export class AgentLoopEngine {
           ? "## Snapshot Resume\nThe desktop process restarted while this task was running. Resume directly from the Current Plan and existing tool/working history without repeating completed steps."
           : "## Snapshot Resume\nThe user resumed this paused task from its saved snapshot. Continue directly from the Current Plan and existing tool/working history without repeating completed steps.";
 
-      const finalText = await this.executeLoopForSession({
+      const loopOutcome = await this.executeLoopForSession({
         session,
         config: effectiveConfig,
         runId: input.runId,
@@ -739,10 +743,14 @@ export class AgentLoopEngine {
         emitToUi: true,
         hooks,
         resumeNote,
-        previousUnfinishedPlan,
+        initialPlanContinuityMode: hasNewTurnAfterPlan ? "new_turn" : undefined,
+        onRunIdChanged: (nextRunId) => {
+          latestRunId = nextRunId;
+        },
       });
+      latestRunId = loopOutcome.activeRunId;
 
-      session.lastOutput = finalText;
+      session.lastOutput = loopOutcome.finalText;
       if (this.shuttingDown) {
         session.status = "interrupted";
         session.stopReason = "process_shutdown";
@@ -756,9 +764,19 @@ export class AgentLoopEngine {
       this.sessionStore.update(session);
       hooks.onSessionStateChanged?.();
 
+      const finalBase = baseFor(latestRunId);
+      if (!this.shuttingDown) {
+        hooks.emit({
+          ...finalBase,
+          type: "steps_updated",
+          blockId: `${latestRunId}-plan`,
+          steps: session.currentPlan,
+        });
+      }
+
       if (ctrl.signal.aborted) {
         if (!this.shuttingDown) {
-          hooks.emit({ ...base, type: "run_cancelled" });
+          hooks.emit({ ...finalBase, type: "run_cancelled" });
         }
       } else {
         const finalConfig =
@@ -771,8 +789,8 @@ export class AgentLoopEngine {
           finalConfig,
           CORE_TOOL_SCHEMAS
         );
-        hooks.emit({ ...base, type: "context_updated", breakdown: finalCompiled.breakdown });
-        hooks.emit({ ...base, type: "run_completed" });
+        hooks.emit({ ...finalBase, type: "context_updated", breakdown: finalCompiled.breakdown });
+        hooks.emit({ ...finalBase, type: "run_completed" });
       }
     } catch (err) {
       const s = this.sessionStore.get(session.id);
@@ -790,13 +808,14 @@ export class AgentLoopEngine {
         this.sessionStore.update(s);
         hooks.onSessionStateChanged?.();
       }
+      const errBase = baseFor(latestRunId);
       if (this.shuttingDown) {
         // leave interrupted snapshot intact
       } else if (ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
-        hooks.emit({ ...base, type: "run_cancelled" });
+        hooks.emit({ ...errBase, type: "run_cancelled" });
       } else {
         hooks.emit({
-          ...base,
+          ...errBase,
           type: "run_error",
           message: err instanceof Error ? err.message : String(err),
         });
@@ -930,7 +949,7 @@ export class AgentLoopEngine {
 
     const runPromise = (async (): Promise<SpawnSubagentResult> => {
       try {
-        const finalText = await this.executeLoopForSession({
+        const subOutcome = await this.executeLoopForSession({
           session: subSession,
           config: parentConfig,
           runId: subRunId,
@@ -940,6 +959,7 @@ export class AgentLoopEngine {
           emitToUi: true, // Stream full live chat timeline directly to the Right Side Pane subagent viewer!
           hooks: subHooks,
         });
+        const finalText = subOutcome.finalText;
 
         const status = subCtrl.signal.aborted ? "cancelled" : "completed";
         subSession.status = status;
@@ -947,7 +967,14 @@ export class AgentLoopEngine {
         this.sessionStore.update(subSession);
 
         subHooks.emit({
-          runId: subRunId,
+          runId: subOutcome.activeRunId,
+          conversationId: subSession.id,
+          type: "steps_updated",
+          blockId: `${subOutcome.activeRunId}-plan`,
+          steps: subSession.currentPlan,
+        });
+        subHooks.emit({
+          runId: subOutcome.activeRunId,
           conversationId: subSession.id,
           type: status === "cancelled" ? "run_cancelled" : "run_completed",
         });
@@ -1026,7 +1053,9 @@ export class AgentLoopEngine {
     hooks: AgentLoopHooks;
     resumeNote?: string;
     previousUnfinishedPlan?: PlanStep[];
-  }): Promise<string> {
+    initialPlanContinuityMode?: "new_turn" | "interjection";
+    onRunIdChanged?: (nextRunId: string) => void;
+  }): Promise<{ finalText: string; activeRunId: string }> {
     const {
       session,
       config,
@@ -1038,12 +1067,84 @@ export class AgentLoopEngine {
       hooks,
       resumeNote,
       previousUnfinishedPlan,
+      initialPlanContinuityMode,
+      onRunIdChanged,
     } = opts;
-    const base = { runId, conversationId: session.id };
+    let activeRunId = runId;
+    let interjectionSeq = 0;
+    const currentBase = () => ({ runId: activeRunId, conversationId: session.id });
     let lastAssistantText = "";
     let consecutivePlanNudges = 0;
     let toolRoundsThisTurn = 0;
     let planReminderSent = false;
+    let activePlanContinuityMode: "new_turn" | "interjection" | undefined =
+      initialPlanContinuityMode;
+    let activeInterjectionCue: string | null = null;
+
+    /**
+     * Absorbs any pending mid-run user interjections at a protocol-safe boundary
+     * (never between `assistant(tool_calls)` and its `tool` responses), chaining
+     * full context continuity into both `middleMessages` and tail-pinned `latestUserPrompt`,
+     * and letting the Agent decide how to evolve/replace/clear `session.currentPlan`.
+     */
+    const absorbPendingInterjections = (): boolean => {
+      if (session.role !== "primary") return false;
+      const pending = this.sessionStore.drainInterjections(session.id);
+      if (pending.length === 0) return false;
+
+      for (const item of pending) {
+        const attachHeader =
+          item.attachments && item.attachments.length > 0
+            ? `[Attached files: ${item.attachments.map((a) => a.path).join(", ")}]\n`
+            : "";
+        const fullContent = `${attachHeader}${item.prompt.trim()}`;
+        if (detectSkillCreationIntent(item.prompt)) {
+          session.skillAuthoringActive = true;
+        }
+        session.latestUserPrompt = fullContent;
+        session.middleMessages.push({
+          role: "user",
+          content: `[User Interjection — Mid-Run Steering]\n${fullContent}`,
+          timestamp: item.createdAt || Date.now(),
+        });
+
+        interjectionSeq += 1;
+        const nextRunId = `${runId}-int-${interjectionSeq}`;
+        activeRunId = nextRunId;
+        onRunIdChanged?.(nextRunId);
+
+        if (emitToUi) {
+          hooks.emit({
+            runId: nextRunId,
+            conversationId: session.id,
+            type: "interjection_absorbed",
+            interjectionId: item.id,
+            prompt: item.prompt,
+            attachments: item.attachments ?? [],
+            continuationRunId: nextRunId,
+          });
+        }
+      }
+
+      consecutivePlanNudges = 0;
+      activePlanContinuityMode = "interjection";
+      activeInterjectionCue =
+        "[Mid-Run User Interjection Active] The user just interjected mid-run with new guidance above. " +
+        "Chain seamlessly from all prior findings and completed work in this session, then YOU decide the Current Plan direction right now: " +
+        "continue & update steps (`plan.update`/`add`/`remove`), replace the plan (`plan.set`), or clear it (`plan.clear`) if no longer needed.";
+      this.sessionStore.update(session);
+
+      if (emitToUi) {
+        hooks.emit({
+          ...currentBase(),
+          type: "focus_updated",
+          focus: isZh
+            ? "已收到插队引导，正在串联上下文并调整计划..."
+            : "Interjection received — chaining context & re-evaluating plan...",
+        });
+      }
+      return true;
+    };
 
     for (let iter = 0; !ctrl.signal.aborted; iter++) {
       // Re-resolve ONLY THIS session's own model if it was explicitly changed for this session;
@@ -1069,10 +1170,17 @@ export class AgentLoopEngine {
         this.sessionStore.update(session);
       }
 
+      // Absorb any mid-run user interjections right at this protocol-safe turn boundary
+      absorbPendingInterjections();
+
       // Build the loop-injected prompt spliced immediately AFTER the tail-anchored fixed modules
       const loopPromptParts: string[] = [];
       if (iter === 0 && resumeNote) {
         loopPromptParts.push(resumeNote);
+      }
+      if (activeInterjectionCue) {
+        loopPromptParts.push(activeInterjectionCue);
+        activeInterjectionCue = null;
       }
       const planTriggerRounds = mode === "planning" ? 2 : mode === "auto" ? 4 : Infinity;
       if (
@@ -1087,7 +1195,7 @@ export class AgentLoopEngine {
             'If more work remains, call `plan({ action: "set", steps: [...] })` (3-6 concise steps, marking the active step `in_progress`) alongside your next tool call so goals stay pinned across compaction and restarts. ' +
             "Skip `plan` only if you are ready to give the final answer right now."
         );
-      } else if (iter > 0) {
+      } else if (iter > 0 && loopPromptParts.length === 0) {
         loopPromptParts.push(
           `[Loop Step #${iter + 1}] Continue advancing the Original User Request & Current Plan above based on the latest tool result.`
         );
@@ -1106,26 +1214,27 @@ export class AgentLoopEngine {
         mode,
         iter,
         previousUnfinishedPlan,
+        planContinuityMode: activePlanContinuityMode,
         loopPrompt,
         inFlightTasks,
       });
       if (emitToUi) {
-        hooks.emit({ ...base, type: "context_updated", breakdown: compiled.breakdown });
+        hooks.emit({ ...currentBase(), type: "context_updated", breakdown: compiled.breakdown });
       }
 
       // 2. Auto-compact middle history via LLM when crossing user-configured context budget
       if (this.contextManager.needsCompaction(compiled, iterConfig)) {
-        const compactToolId = `${runId}-compact-${iter}`;
+        const compactToolId = `${activeRunId}-compact-${iter}`;
         if (emitToUi) {
           hooks.emit({
-            ...base,
+            ...currentBase(),
             type: "focus_updated",
             focus: isZh
               ? "上下文接近上限，正在压缩中间历史（保留 5 大核心模块）"
               : "Compacting middle history via LLM (5 core modules pinned)",
           });
           hooks.emit({
-            ...base,
+            ...currentBase(),
             type: "tool_started",
             toolCallId: compactToolId,
             name: "context_compact",
@@ -1152,7 +1261,7 @@ export class AgentLoopEngine {
 
         if (emitToUi) {
           hooks.emit({
-            ...base,
+            ...currentBase(),
             type: "tool_completed",
             toolCallId: compactToolId,
             status: "success",
@@ -1165,6 +1274,7 @@ export class AgentLoopEngine {
           mode,
           iter,
           previousUnfinishedPlan,
+          planContinuityMode: activePlanContinuityMode,
           loopPrompt,
           inFlightTasks: this.taskManager.listRunningTasks(session.id).map((tk) => ({
             id: tk.id,
@@ -1175,14 +1285,14 @@ export class AgentLoopEngine {
           })),
         });
         if (emitToUi) {
-          hooks.emit({ ...base, type: "context_updated", breakdown: compiled.breakdown });
+          hooks.emit({ ...currentBase(), type: "context_updated", breakdown: compiled.breakdown });
         }
       }
 
       // 3. Stream LLM response
       if (emitToUi) {
         hooks.emit({
-          ...base,
+          ...currentBase(),
           type: "focus_updated",
           focus:
             iter === 0
@@ -1195,8 +1305,8 @@ export class AgentLoopEngine {
         });
       }
 
-      const thinkBlockId = `${runId}-think-${iter}`;
-      const textBlockId = `${runId}-text-${iter}`;
+      const thinkBlockId = `${activeRunId}-think-${iter}`;
+      const textBlockId = `${activeRunId}-text-${iter}`;
       const thinkStart = Date.now();
       let sawThinking = false;
 
@@ -1211,7 +1321,7 @@ export class AgentLoopEngine {
               onThinkingDelta: (delta) => {
                 sawThinking = true;
                 hooks.emit({
-                  ...base,
+                  ...currentBase(),
                   type: "thinking_delta",
                   blockId: thinkBlockId,
                   delta,
@@ -1221,14 +1331,14 @@ export class AgentLoopEngine {
                 if (sawThinking) {
                   sawThinking = false;
                   hooks.emit({
-                    ...base,
+                    ...currentBase(),
                     type: "thinking_done",
                     blockId: thinkBlockId,
                     durationMs: Date.now() - thinkStart,
                   });
                 }
                 hooks.emit({
-                  ...base,
+                  ...currentBase(),
                   type: "text_delta",
                   blockId: textBlockId,
                   delta,
@@ -1240,7 +1350,7 @@ export class AgentLoopEngine {
 
       if (emitToUi && sawThinking) {
         hooks.emit({
-          ...base,
+          ...currentBase(),
           type: "thinking_done",
           blockId: thinkBlockId,
           durationMs: Date.now() - thinkStart,
@@ -1260,8 +1370,12 @@ export class AgentLoopEngine {
       });
       this.sessionStore.update(session);
 
-      // 4. If no tool calls, check whether any callback arrived OR unfinished plan steps remain
+      // 4. If no tool calls, check for pending interjections, late callbacks, or unfinished plan steps
       if (response.toolCalls.length === 0) {
+        if (absorbPendingInterjections()) {
+          continue;
+        }
+
         const lateCallbacks = this.sessionStore.drainCallbacks(session.id);
         if (lateCallbacks.length > 0) {
           consecutivePlanNudges = 0;
@@ -1288,7 +1402,7 @@ export class AgentLoopEngine {
             .join("\n");
           if (emitToUi) {
             hooks.emit({
-              ...base,
+              ...currentBase(),
               type: "focus_updated",
               focus: isZh
                 ? `计划尚有 ${unfinishedSteps.length} 项未完成步骤，正在继续按计划推进...`
@@ -1303,7 +1417,7 @@ export class AgentLoopEngine {
               "",
               "Do NOT stop prematurely while plan steps remain pending/in_progress. Choose one now:",
               "1. Continue executing the next unfinished step (mark it `in_progress` -> `done` via `plan`).",
-              "2. If a step was already completed earlier, or scope genuinely changed, explicitly reconcile the plan via `plan` (`update` with batch `updates` -> `done`/`skipped`, `remove`, or `set`) BEFORE writing your final response.",
+              "2. If a step was already completed earlier, or scope genuinely changed, explicitly reconcile the plan via `plan` (`update` with batch `updates` -> `done`/`skipped`, `remove`, `set`, or `clear`) BEFORE writing your final response.",
               "Only reply without tool calls if you are genuinely blocked waiting for user input/decision.",
             ].join("\n"),
             timestamp: Date.now(),
@@ -1312,7 +1426,7 @@ export class AgentLoopEngine {
           continue;
         }
 
-        return lastAssistantText;
+        return { finalText: lastAssistantText, activeRunId };
       }
 
       consecutivePlanNudges = 0;
@@ -1333,7 +1447,7 @@ export class AgentLoopEngine {
 
       const runOneTool = async (tc: (typeof response.toolCalls)[number]) => {
         const nativeMcpRef = this.mcpManager?.resolveNativeTool(tc.name) ?? null;
-        const uiToolId = `${runId}-tc-${iter}-${tc.id}`;
+        const uiToolId = `${activeRunId}-tc-${iter}-${tc.id}`;
         const initialCategory = nativeMcpRef
           ? "mcp"
           : tc.name === "browser"
@@ -1348,7 +1462,7 @@ export class AgentLoopEngine {
 
         if (emitToUi) {
           hooks.emit({
-            ...base,
+            ...currentBase(),
             type: "tool_started",
             toolCallId: uiToolId,
             name: nativeMcpRef ? `${nativeMcpRef.serverName}/${nativeMcpRef.toolName}` : tc.name,
@@ -1385,16 +1499,17 @@ export class AgentLoopEngine {
             ),
           requestApproval: (info) =>
             hooks.requestApproval({
-              runId,
+              runId: activeRunId,
               conversationId: session.id,
               ...info,
             }),
           onPlanUpdated: (steps: PlanStep[]) => {
+            activePlanContinuityMode = undefined;
             if (emitToUi) {
               hooks.emit({
-                ...base,
+                ...currentBase(),
                 type: "steps_updated",
-                blockId: `${runId}-plan`,
+                blockId: `${activeRunId}-plan`,
                 steps,
               });
             }
@@ -1403,7 +1518,7 @@ export class AgentLoopEngine {
           onOutputDelta: emitToUi
             ? (liveOutput: string) => {
                 hooks.emit({
-                  ...base,
+                  ...currentBase(),
                   type: "tool_output_delta",
                   toolCallId: uiToolId,
                   output: liveOutput,
@@ -1440,7 +1555,7 @@ export class AgentLoopEngine {
 
         if (emitToUi) {
           hooks.emit({
-            ...base,
+            ...currentBase(),
             type: "tool_completed",
             toolCallId: uiToolId,
             status: execResult.ok ? "success" : "error",
@@ -1472,7 +1587,7 @@ export class AgentLoopEngine {
         if (emitToUi) {
           if (batch.items.length > 1) {
             hooks.emit({
-              ...base,
+              ...currentBase(),
               type: "focus_updated",
               focus: isZh
                 ? `正在并发执行 ${batch.items.length} 项任务...`
@@ -1482,7 +1597,7 @@ export class AgentLoopEngine {
             const tc = batch.items[0];
             const nativeMcpRef = this.mcpManager?.resolveNativeTool(tc.name) ?? null;
             hooks.emit({
-              ...base,
+              ...currentBase(),
               type: "focus_updated",
               focus: nativeMcpRef
                 ? isZh
@@ -1514,6 +1629,6 @@ export class AgentLoopEngine {
       }
     }
 
-    return lastAssistantText;
+    return { finalText: lastAssistantText, activeRunId };
   }
 }

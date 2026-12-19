@@ -1456,6 +1456,28 @@ export async function executeCoreTool(
         const action = String(args.action || (Array.isArray(args.steps) ? "set" : "update"));
         let steps = [...ctx.session.currentPlan];
 
+        const nextUniqueStepId = (existing: PlanStep[]): string => {
+          const used = new Set(existing.map((s) => s.id));
+          let maxNum = 0;
+          for (const s of existing) {
+            const m = s.id.match(/^s-(\d+)$/);
+            if (m) maxNum = Math.max(maxNum, Number(m[1]));
+          }
+          let n = Math.max(maxNum + 1, existing.length + 1);
+          while (used.has(`s-${n}`)) n += 1;
+          return `s-${n}`;
+        };
+
+        const findStepIndex = (rawId: string): number => {
+          const exact = steps.findIndex((s) => s.id === rawId);
+          if (exact !== -1) return exact;
+          if (/^\d+$/.test(rawId)) {
+            const prefixed = steps.findIndex((s) => s.id === `s-${rawId}`);
+            if (prefixed !== -1) return prefixed;
+          }
+          return steps.findIndex((s) => s.title.toLowerCase() === rawId.toLowerCase());
+        };
+
         if (action === "set") {
           steps = normalizeSteps(args.steps);
         } else if (action === "clear") {
@@ -1465,7 +1487,7 @@ export async function executeCoreTool(
           const applyOne = (item: { stepId?: unknown; id?: unknown; status?: unknown; title?: unknown }) => {
             const sid = String(item.stepId ?? item.id ?? "").trim();
             if (!sid) return { ok: false, sid };
-            const idx = steps.findIndex((s) => s.id === sid);
+            const idx = findStepIndex(sid);
             if (idx === -1) return { ok: false, sid };
             const validStatus =
               item.status && validStatuses.has(String(item.status))
@@ -1479,7 +1501,7 @@ export async function executeCoreTool(
                   : steps[idx].title,
               status: validStatus,
             };
-            return { ok: true, sid };
+            return { ok: true, sid: steps[idx].id };
           };
 
           if (Array.isArray(args.updates) && args.updates.length > 0) {
@@ -1511,8 +1533,14 @@ export async function executeCoreTool(
         } else if (action === "add") {
           const title = String(args.title || "").trim();
           if (!title) throw new Error("title is required for plan.add");
+          const requestedId =
+            typeof args.stepId === "string" && args.stepId.trim() ? args.stepId.trim() : "";
+          const stepId =
+            requestedId && !steps.some((s) => s.id === requestedId)
+              ? requestedId
+              : nextUniqueStepId(steps);
           const newStep: PlanStep = {
-            id: typeof args.stepId === "string" && args.stepId.trim() ? args.stepId.trim() : `s-${steps.length + 1}`,
+            id: stepId,
             title,
             status: (
               args.status && ["pending", "in_progress", "done", "skipped", "failed"].includes(String(args.status))
@@ -1521,15 +1549,18 @@ export async function executeCoreTool(
             ) as PlanStep["status"],
           };
           const afterId = typeof args.afterStepId === "string" ? args.afterStepId : "";
-          const afterIdx = afterId ? steps.findIndex((s) => s.id === afterId) : -1;
+          const afterIdx = afterId ? findStepIndex(afterId) : -1;
           if (afterIdx >= 0) {
             steps.splice(afterIdx + 1, 0, newStep);
           } else {
             steps.push(newStep);
           }
         } else if (action === "remove") {
-          const sid = String(args.stepId || "");
-          steps = steps.filter((s) => s.id !== sid);
+          const sid = String(args.stepId || "").trim();
+          const idx = findStepIndex(sid);
+          if (idx !== -1) {
+            steps.splice(idx, 1);
+          }
         } else {
           return { ok: false, category: "mcp", summary: `plan.${action}`, output: `Unsupported plan action: ${action}` };
         }
@@ -1538,17 +1569,26 @@ export async function executeCoreTool(
         ctx.sessionStore.setPlan(ctx.session.id, steps);
         ctx.onPlanUpdated(steps);
         const completedCount = steps.filter((s) => s.status === "done").length;
-        const remainingCount = steps.filter(
-          (s) => s.status === "pending" || s.status === "in_progress"
-        ).length;
+        const skippedCount = steps.filter((s) => s.status === "skipped").length;
+        const failedCount = steps.filter((s) => s.status === "failed").length;
+        const inProgressCount = steps.filter((s) => s.status === "in_progress").length;
+        const pendingCount = steps.filter((s) => s.status === "pending").length;
+        const remainingCount = pendingCount + inProgressCount;
         return {
           ok: true,
           category: "mcp",
-          summary: `调整执行计划（${completedCount}/${steps.length}）`,
+          summary:
+            steps.length === 0
+              ? "已清空执行计划"
+              : `调整执行计划（${completedCount}/${steps.length}）`,
           output: JSON.stringify(
             {
               action,
               completedCount,
+              skippedCount,
+              failedCount,
+              inProgressCount,
+              pendingCount,
               remainingCount,
               allResolved: remainingCount === 0,
               steps,

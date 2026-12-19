@@ -4,6 +4,7 @@ import type {
   AgentSessionRecord,
   CallbackEnvelope,
   MiddleMessage,
+  PendingInterjection,
   PinnedCoreOverrides,
   PlanStep,
 } from "./types";
@@ -63,12 +64,16 @@ export class SessionStore {
               depth: item.depth ?? 0,
               workspacePath: item.workspacePath || "",
               originalUserRequest: item.originalUserRequest || "",
+              latestUserPrompt: item.latestUserPrompt,
               currentPlan: Array.isArray(item.currentPlan) ? item.currentPlan : [],
               pinnedOverrides: item.pinnedOverrides,
               compactedSummary: item.compactedSummary || "",
               compactionCount: item.compactionCount ?? 0,
               middleMessages: Array.isArray(item.middleMessages) ? item.middleMessages : [],
               pendingCallbacks: Array.isArray(item.pendingCallbacks) ? item.pendingCallbacks : [],
+              pendingInterjections: Array.isArray(item.pendingInterjections)
+                ? item.pendingInterjections
+                : [],
               skillAuthoringActive: Boolean(item.skillAuthoringActive),
               lastOutput: item.lastOutput,
               status: item.status || "idle",
@@ -180,6 +185,7 @@ export class SessionStore {
       compactionCount: 0,
       middleMessages: [],
       pendingCallbacks: [],
+      pendingInterjections: [],
       skillAuthoringActive: false,
       status: "idle",
       createdAt: now,
@@ -215,6 +221,7 @@ export class SessionStore {
       compactionCount: 0,
       middleMessages: [],
       pendingCallbacks: [],
+      pendingInterjections: [],
       skillAuthoringActive: false,
       status: "running",
       createdAt: now,
@@ -274,6 +281,29 @@ export class SessionStore {
     if (!rec || rec.pendingCallbacks.length === 0) return [];
     const drained = [...rec.pendingCallbacks];
     rec.pendingCallbacks = [];
+    rec.updatedAt = Date.now();
+    this.persist();
+    return drained;
+  }
+
+  enqueueInterjection(sessionId: string, item: PendingInterjection) {
+    const rec = this.sessions.get(sessionId);
+    if (!rec) return;
+    if (!Array.isArray(rec.pendingInterjections)) {
+      rec.pendingInterjections = [];
+    }
+    rec.pendingInterjections.push(item);
+    rec.updatedAt = Date.now();
+    this.persist();
+  }
+
+  drainInterjections(sessionId: string): PendingInterjection[] {
+    const rec = this.sessions.get(sessionId);
+    if (!rec || !rec.pendingInterjections || rec.pendingInterjections.length === 0) {
+      return [];
+    }
+    const drained = [...rec.pendingInterjections];
+    rec.pendingInterjections = [];
     rec.updatedAt = Date.now();
     this.persist();
     return drained;

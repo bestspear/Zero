@@ -145,12 +145,21 @@ export type AssistantBlock =
   | ArtifactRefBlock
   | TextBlock;
 
+export interface QueuedPromptItem {
+  id: string;
+  prompt: string;
+  attachments: AttachmentRef[];
+  createdAt: number;
+}
+
 export interface UserMessage {
   id: string;
   role: "user";
   content: string;
   attachments: AttachmentRef[];
   createdAt: number;
+  /** True when this message was injected mid-run via Interject (插队引导) */
+  interjected?: boolean;
 }
 
 export interface AssistantMessage {
@@ -372,6 +381,16 @@ export type AgentEvent = (
   | { type: "text_delta"; runId: string; conversationId: string; timestamp: number; blockId: string; delta: string }
   | { type: "context_updated"; runId: string; conversationId: string; timestamp: number; breakdown: ContextBreakdown }
   | { type: "callback_received"; runId: string; conversationId: string; timestamp: number; callback: CallbackEnvelope }
+  | {
+      type: "interjection_absorbed";
+      runId: string;
+      conversationId: string;
+      timestamp: number;
+      interjectionId: string;
+      prompt: string;
+      attachments: AttachmentRef[];
+      continuationRunId: string;
+    }
   | { type: "run_completed"; runId: string; conversationId: string; timestamp: number }
   | { type: "run_cancelled"; runId: string; conversationId: string; timestamp: number }
   | { type: "run_error"; runId: string; conversationId: string; timestamp: number; message: string }

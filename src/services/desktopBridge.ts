@@ -382,6 +382,17 @@ export const agentDesktopBridge = {
     if (!window.zeroDesktop) return;
     await window.zeroDesktop.agent.cancelSession(conversationId, runId);
   },
+  interjectSession: async (
+    conversationId: string,
+    payload: {
+      id: string;
+      prompt: string;
+      attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
+    }
+  ): Promise<{ ok: boolean; mode: "interjected" | "run_now" }> => {
+    if (!window.zeroDesktop) return { ok: false, mode: "run_now" };
+    return window.zeroDesktop.agent.interjectSession(conversationId, payload);
+  },
   listResumableSessions: async (): Promise<ResumableSessionInfo[]> => {
     if (!window.zeroDesktop) return [];
     return window.zeroDesktop.agent.listResumableSessions();

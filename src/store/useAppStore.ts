@@ -31,6 +31,7 @@ import type {
   McpTransport,
   Project,
   ProviderConfig,
+  QueuedPromptItem,
   ResumableSessionInfo,
   SidePaneTab,
   SidePaneTabItem,
@@ -41,6 +42,7 @@ import type {
   ThemeMode,
   ToolCategory,
   TrackedTaskSnapshot,
+  UserMessage,
   WorkspaceInfo,
 } from "../types/agent";
 import type {
@@ -466,10 +468,12 @@ interface AppState {
   diffsByConversation: Record<string, DiffPayload[]>;
   eventTrace: AgentEvent[];
 
-  // Composer State
+  // Composer State & Per-Conversation Input Queue / Mid-Run Interjections
   composerDraft: string;
   composerAttachments: AttachmentRef[];
   agentMode: AgentMode;
+  queuedMessagesByConversation: Record<string, QueuedPromptItem[]>;
+  pendingInterjectionsByConversation: Record<string, QueuedPromptItem[]>;
 
   // Built-in Shared-Session Browser State
   browserState: BrowserEngineSnapshot;
@@ -599,8 +603,25 @@ interface AppState {
   openArtifact: (artifactId: string) => void;
   approveArtifactFeedback: (artifactId: string) => void;
 
-  // Real Agent Loop Dispatch
-  sendPrompt: (promptOverride?: string) => Promise<void>;
+  // Real Agent Loop Dispatch, Input Queueing & Mid-Run Interjection
+  sendPrompt: (
+    promptOverride?: string,
+    options?: {
+      conversationId?: string;
+      attachments?: AttachmentRef[];
+      keepComposer?: boolean;
+    }
+  ) => Promise<void>;
+  enqueuePrompt: (promptOverride?: string, attachmentsOverride?: AttachmentRef[]) => void;
+  interjectPrompt: (
+    promptOverride?: string,
+    attachmentsOverride?: AttachmentRef[],
+    options?: { conversationId?: string; keepComposer?: boolean }
+  ) => Promise<void>;
+  promoteQueuedToInterject: (conversationId: string, queuedId: string) => Promise<void>;
+  removeQueuedPrompt: (conversationId: string, queuedId: string) => void;
+  editQueuedPrompt: (conversationId: string, queuedId: string) => void;
+  dispatchNextQueuedPrompt: (conversationId: string) => Promise<void>;
   cancelActiveRun: () => Promise<void>;
   resumeActiveSession: () => Promise<void>;
   cancelTask: (taskId: string) => Promise<void>;
@@ -671,6 +692,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   composerDraft: "",
   composerAttachments: [],
   agentMode: "planning",
+  queuedMessagesByConversation: {},
+  pendingInterjectionsByConversation: {},
 
   browserState: {
     partition: "persist:zero-browser",
@@ -1410,6 +1433,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   deleteConversation: (id) => {
     set((s) => {
       const remaining = s.conversations.filter((c) => c.id !== id);
+      const nextQueues = { ...s.queuedMessagesByConversation };
+      delete nextQueues[id];
+      const nextPending = { ...s.pendingInterjectionsByConversation };
+      delete nextPending[id];
       if (remaining.length === 0) {
         const defaultProj = s.projects.find((p) => p.isDefault) || s.projects[0];
         const freshId = makeId("conv");
@@ -1434,6 +1461,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           activeConversationId: freshId,
           activeProjectId: defaultProj.id,
           workspace: { name: defaultProj.name, path: defaultProj.path },
+          queuedMessagesByConversation: nextQueues,
+          pendingInterjectionsByConversation: nextPending,
         };
       }
       const nextActive =
@@ -1446,6 +1475,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeConversationId: nextActive,
         activeProjectId: nextProj.id,
         workspace: { name: nextProj.name, path: nextProj.path },
+        queuedMessagesByConversation: nextQueues,
+        pendingInterjectionsByConversation: nextPending,
       };
     });
   },
@@ -1489,7 +1520,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
   },
 
-  sendPrompt: async (promptOverride) => {
+  sendPrompt: async (promptOverride, options) => {
     const state = get();
     const text = (promptOverride ?? state.composerDraft).trim();
     if (!text) return;
@@ -1500,22 +1531,46 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
 
-    const conv = state.conversations.find((c) => c.id === state.activeConversationId);
-    if (!conv || conv.status === "running" || conv.status === "waiting_approval") {
+    const targetConvId = options?.conversationId ?? state.activeConversationId;
+    const conv = state.conversations.find((c) => c.id === targetConvId);
+    if (!conv) return;
+
+    const keepComposer = Boolean(options?.keepComposer);
+    const attachments = options?.attachments
+      ? [...options.attachments]
+      : keepComposer
+        ? []
+        : [...state.composerAttachments];
+
+    // When this session is already running or waiting for approval, enqueue FIFO instead of dropping!
+    if (conv.status === "running" || conv.status === "waiting_approval") {
+      const queuedItem: QueuedPromptItem = {
+        id: makeId("qmsg"),
+        prompt: text,
+        attachments,
+        createdAt: Date.now(),
+      };
+      set((s) => ({
+        composerDraft: keepComposer || promptOverride ? s.composerDraft : "",
+        composerAttachments: keepComposer || options?.attachments ? s.composerAttachments : [],
+        queuedMessagesByConversation: {
+          ...s.queuedMessagesByConversation,
+          [conv.id]: [...(s.queuedMessagesByConversation[conv.id] ?? []), queuedItem],
+        },
+      }));
       return;
     }
 
     const runId = makeId("run");
     const now = Date.now();
-    const attachments = [...state.composerAttachments];
     const autoTitle =
       conv.messages.length === 0
         ? text.replace(/^\/\S+\s*/, "").slice(0, 42) || text.slice(0, 42)
         : conv.title;
 
-    const userMsg = {
+    const userMsg: UserMessage = {
       id: makeId("msg-u"),
-      role: "user" as const,
+      role: "user",
       content: text,
       attachments,
       createdAt: now,
@@ -1533,8 +1588,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     const resolvedModel = resolveConversationModel(conv, state.agentConfig);
 
     set((s) => ({
-      composerDraft: promptOverride ? s.composerDraft : "",
-      composerAttachments: [],
+      composerDraft: keepComposer || promptOverride ? s.composerDraft : "",
+      composerAttachments: keepComposer || options?.attachments ? s.composerAttachments : [],
       conversations: s.conversations.map((c) =>
         c.id === conv.id
           ? {
@@ -1546,9 +1601,8 @@ export const useAppStore = create<AppState>((set, get) => ({
               liveFocus: TRANSLATIONS[s.locale].store.initializingLoop,
               providerId: resolvedModel?.providerId ?? c.providerId,
               modelId: resolvedModel?.modelId ?? c.modelId,
-              // Clear previous turn's active plan immediately; the model will set a fresh plan
-              // for this turn (or explicitly adopt prior unfinished steps) via `plan.set`.
-              currentPlan: [],
+              // Preserve `currentPlan` across follow-up / queued turns so the Agent decides
+              // whether to continue, update, replace (`plan.set`), or clear (`plan.clear`).
               messages: [...c.messages, userMsg, assistantMsg],
             }
           : c
@@ -1571,11 +1625,196 @@ export const useAppStore = create<AppState>((set, get) => ({
     );
   },
 
+  enqueuePrompt: (promptOverride, attachmentsOverride) => {
+    const state = get();
+    const text = (promptOverride ?? state.composerDraft).trim();
+    if (!text) return;
+    const conv = state.conversations.find((c) => c.id === state.activeConversationId);
+    if (!conv) return;
+
+    if (conv.status === "idle") {
+      void get().sendPrompt(promptOverride, { attachments: attachmentsOverride });
+      return;
+    }
+
+    const attachments = attachmentsOverride
+      ? [...attachmentsOverride]
+      : [...state.composerAttachments];
+    const item: QueuedPromptItem = {
+      id: makeId("qmsg"),
+      prompt: text,
+      attachments,
+      createdAt: Date.now(),
+    };
+    set((s) => ({
+      composerDraft: promptOverride ? s.composerDraft : "",
+      composerAttachments: attachmentsOverride ? s.composerAttachments : [],
+      queuedMessagesByConversation: {
+        ...s.queuedMessagesByConversation,
+        [conv.id]: [...(s.queuedMessagesByConversation[conv.id] ?? []), item],
+      },
+    }));
+  },
+
+  interjectPrompt: async (promptOverride, attachmentsOverride, options) => {
+    const state = get();
+    const text = (promptOverride ?? state.composerDraft).trim();
+    if (!text) return;
+
+    const targetConvId = options?.conversationId ?? state.activeConversationId;
+    const conv = state.conversations.find((c) => c.id === targetConvId);
+    if (!conv) return;
+
+    const keepComposer = Boolean(options?.keepComposer);
+    const attachments = attachmentsOverride
+      ? [...attachmentsOverride]
+      : keepComposer
+        ? []
+        : [...state.composerAttachments];
+
+    // If session is idle, dispatch immediately as a normal turn
+    if (conv.status === "idle") {
+      await get().sendPrompt(text, {
+        conversationId: conv.id,
+        attachments,
+        keepComposer,
+      });
+      return;
+    }
+
+    const item: QueuedPromptItem = {
+      id: makeId("intj"),
+      prompt: text,
+      attachments,
+      createdAt: Date.now(),
+    };
+
+    set((s) => ({
+      composerDraft: keepComposer || promptOverride ? s.composerDraft : "",
+      composerAttachments: keepComposer || attachmentsOverride ? s.composerAttachments : [],
+      pendingInterjectionsByConversation: {
+        ...s.pendingInterjectionsByConversation,
+        [conv.id]: [...(s.pendingInterjectionsByConversation[conv.id] ?? []), item],
+      },
+    }));
+
+    const res = await agentDesktopBridge.interjectSession(conv.id, {
+      id: item.id,
+      prompt: item.prompt,
+      attachments: item.attachments,
+    });
+
+    // Race-safe fallback: if the backend run finished right before IPC arrived, run immediately!
+    if (res.mode === "run_now") {
+      set((s) => {
+        const cur = s.pendingInterjectionsByConversation[conv.id] ?? [];
+        return {
+          pendingInterjectionsByConversation: {
+            ...s.pendingInterjectionsByConversation,
+            [conv.id]: cur.filter((p) => p.id !== item.id),
+          },
+        };
+      });
+      await get().sendPrompt(item.prompt, {
+        conversationId: conv.id,
+        attachments: item.attachments,
+        keepComposer: true,
+      });
+    }
+  },
+
+  promoteQueuedToInterject: async (conversationId, queuedId) => {
+    const list = get().queuedMessagesByConversation[conversationId] ?? [];
+    const target = list.find((item) => item.id === queuedId);
+    if (!target) return;
+    set((s) => ({
+      queuedMessagesByConversation: {
+        ...s.queuedMessagesByConversation,
+        [conversationId]: (s.queuedMessagesByConversation[conversationId] ?? []).filter(
+          (i) => i.id !== queuedId
+        ),
+      },
+    }));
+    await get().interjectPrompt(target.prompt, target.attachments, {
+      conversationId,
+      keepComposer: true,
+    });
+  },
+
+  removeQueuedPrompt: (conversationId, queuedId) => {
+    set((s) => ({
+      queuedMessagesByConversation: {
+        ...s.queuedMessagesByConversation,
+        [conversationId]: (s.queuedMessagesByConversation[conversationId] ?? []).filter(
+          (i) => i.id !== queuedId
+        ),
+      },
+    }));
+  },
+
+  editQueuedPrompt: (conversationId, queuedId) => {
+    const list = get().queuedMessagesByConversation[conversationId] ?? [];
+    const target = list.find((item) => item.id === queuedId);
+    if (!target) return;
+    set((s) => {
+      const mergedAtts = [...s.composerAttachments];
+      for (const att of target.attachments) {
+        if (!mergedAtts.some((a) => a.path === att.path)) {
+          mergedAtts.push(att);
+        }
+      }
+      return {
+        composerDraft: s.composerDraft.trim()
+          ? `${s.composerDraft.trim()}\n${target.prompt}`
+          : target.prompt,
+        composerAttachments: mergedAtts,
+        queuedMessagesByConversation: {
+          ...s.queuedMessagesByConversation,
+          [conversationId]: (s.queuedMessagesByConversation[conversationId] ?? []).filter(
+            (i) => i.id !== queuedId
+          ),
+        },
+      };
+    });
+  },
+
+  dispatchNextQueuedPrompt: async (conversationId) => {
+    const state = get();
+    const conv = state.conversations.find((c) => c.id === conversationId);
+    if (!conv || conv.status !== "idle") return;
+    const queue = state.queuedMessagesByConversation[conversationId] ?? [];
+    if (queue.length === 0) return;
+
+    const [nextItem, ...rest] = queue;
+    set((s) => ({
+      queuedMessagesByConversation: {
+        ...s.queuedMessagesByConversation,
+        [conversationId]: rest,
+      },
+    }));
+
+    await get().sendPrompt(nextItem.prompt, {
+      conversationId,
+      attachments: nextItem.attachments,
+      keepComposer: true,
+    });
+  },
+
   cancelActiveRun: async () => {
     const state = get();
     const conv = state.conversations.find((c) => c.id === state.activeConversationId);
     if (!conv) return;
     const runId = conv.activeRunId;
+
+    // Clear unabsorbed pending interjections (backend drains them on stop), while preserving queued prompts!
+    if ((state.pendingInterjectionsByConversation[conv.id]?.length ?? 0) > 0) {
+      set((s) => ({
+        pendingInterjectionsByConversation: {
+          ...s.pendingInterjectionsByConversation,
+          [conv.id]: [],
+        },
+      }));
+    }
 
     // Immediate optimistic UI cancellation so the user gets instant response
     get().applyAgentEvent({
@@ -1708,6 +1947,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   applyAgentEvent: (event) => {
+    let shouldAutoDequeueConvId: string | null = null;
     set((state) => {
       const nextTrace = [event, ...state.eventTrace].slice(0, 250);
       let nextArtifacts = state.artifacts;
@@ -1719,6 +1959,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       let nextSidePaneWidth = state.sidePaneWidth;
       let nextDiffsByConv = state.diffsByConversation;
       let nextContextByConv = state.contextByConversation;
+      let nextQueuedMessages = state.queuedMessagesByConversation;
+      let nextPendingInterjections = state.pendingInterjectionsByConversation;
 
       if (event.type === "context_updated") {
         nextContextByConv = {
@@ -1865,11 +2107,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           case "steps_updated": {
             const idx = msg.blocks.findIndex((b) => b.kind === "steps");
             const nextBlocks: AssistantBlock[] =
-              idx !== -1
-                ? msg.blocks.map((b, i) =>
-                    i === idx ? { kind: "steps", id: b.id, steps: event.steps } : b
-                  )
-                : [...msg.blocks, { kind: "steps", id: event.blockId, steps: event.steps }];
+              event.steps.length === 0
+                ? msg.blocks
+                : idx !== -1
+                  ? msg.blocks.map((b, i) =>
+                      i === idx ? { kind: "steps", id: b.id, steps: event.steps } : b
+                    )
+                  : [...msg.blocks, { kind: "steps", id: event.blockId, steps: event.steps }];
             nextSub = {
               ...nextSub,
               plan: event.steps,
@@ -2399,23 +2643,110 @@ export const useAppStore = create<AppState>((set, get) => ({
               })),
             };
 
-          case "run_completed":
+          case "interjection_absorbed": {
+            const curPending = nextPendingInterjections[conv.id];
+            if (curPending && curPending.length > 0) {
+              nextPendingInterjections = {
+                ...nextPendingInterjections,
+                [conv.id]: curPending.filter((item) => item.id !== event.interjectionId),
+              };
+            }
+            const curQueued = nextQueuedMessages[conv.id];
+            if (curQueued && curQueued.some((item) => item.id === event.interjectionId)) {
+              nextQueuedMessages = {
+                ...nextQueuedMessages,
+                [conv.id]: curQueued.filter((item) => item.id !== event.interjectionId),
+              };
+            }
+
+            // Freeze the previous streaming assistant bubble chronologically before inserting the interjection
+            const frozenMessages = baseMessages.map((m) =>
+              m.role === "assistant" && m.status === "streaming"
+                ? {
+                    ...m,
+                    status: "done" as const,
+                    blocks: m.blocks.map((b) =>
+                      b.kind === "thinking" && b.streaming ? { ...b, streaming: false } : b
+                    ),
+                  }
+                : m
+            );
+
+            const interjectedUserMsg: UserMessage = {
+              id: makeId("msg-u-int"),
+              role: "user",
+              content: event.prompt,
+              attachments: (event.attachments || []).map((a) => ({
+                id: a.id || makeId("att"),
+                name: a.name,
+                path: a.path,
+                kind: a.kind === "folder" || a.kind === "image" ? a.kind : "file",
+              })),
+              createdAt: event.timestamp,
+              interjected: true,
+            };
+
+            const continuationAssistantMsg: AssistantMessage = {
+              id: makeId("msg-a-int"),
+              role: "assistant",
+              runId: event.continuationRunId,
+              blocks: [],
+              status: "streaming",
+              createdAt: event.timestamp,
+            };
+
+            return {
+              ...conv,
+              status: "running" as const,
+              activeRunId: event.continuationRunId,
+              updatedAt: event.timestamp,
+              messages: [...frozenMessages, interjectedUserMsg, continuationAssistantMsg],
+            };
+          }
+
+          case "run_completed": {
+            if ((nextQueuedMessages[conv.id]?.length ?? 0) > 0) {
+              shouldAutoDequeueConvId = conv.id;
+            }
+            const curPending = nextPendingInterjections[conv.id];
+            if (curPending && curPending.length > 0) {
+              nextPendingInterjections = {
+                ...nextPendingInterjections,
+                [conv.id]: [],
+              };
+            }
+            const hasMatchingMsg = baseMessages.some(
+              (m) => m.role === "assistant" && m.runId === event.runId
+            );
+            const finalizeMsg = (msg: AssistantMessage): AssistantMessage => ({
+              ...msg,
+              status: "done",
+              blocks: msg.blocks.map((b) =>
+                b.kind === "thinking" && b.streaming ? { ...b, streaming: false } : b
+              ),
+            });
             return {
               ...conv,
               status: "idle" as const,
               liveFocus: undefined,
               activeRunId: undefined,
               updatedAt: event.timestamp,
-              messages: updateAssistant((msg) => ({
-                ...msg,
-                status: "done",
-                blocks: msg.blocks.map((b) =>
-                  b.kind === "thinking" && b.streaming ? { ...b, streaming: false } : b
-                ),
-              })),
+              messages: hasMatchingMsg
+                ? updateAssistant(finalizeMsg)
+                : baseMessages.map((m) =>
+                    m.role === "assistant" && m.status === "streaming" ? finalizeMsg(m) : m
+                  ),
             };
+          }
 
           case "run_cancelled": {
+            const curPending = nextPendingInterjections[conv.id];
+            if (curPending && curPending.length > 0) {
+              nextPendingInterjections = {
+                ...nextPendingInterjections,
+                [conv.id]: [],
+              };
+            }
             const hasMatchingMsg = baseMessages.some(
               (m) => m.role === "assistant" && m.runId === event.runId
             );
@@ -2436,14 +2767,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 if (b.kind === "approval" && b.status === "pending") {
                   return { ...b, status: "rejected" };
                 }
-                if (b.kind === "steps") {
-                  return {
-                    ...b,
-                    steps: b.steps.map((s) =>
-                      s.status === "in_progress" ? { ...s, status: "skipped" } : s
-                    ),
-                  };
-                }
+                // Keep inline `steps` truthful to backend `session.currentPlan` — never rewrite in_progress -> skipped!
                 return b;
               }),
             });
@@ -2461,19 +2785,44 @@ export const useAppStore = create<AppState>((set, get) => ({
             };
           }
 
-          case "run_error":
+          case "run_error": {
+            const curPending = nextPendingInterjections[conv.id];
+            if (curPending && curPending.length > 0) {
+              nextPendingInterjections = {
+                ...nextPendingInterjections,
+                [conv.id]: [],
+              };
+            }
+            const hasMatchingMsg = baseMessages.some(
+              (m) => m.role === "assistant" && m.runId === event.runId
+            );
+            const failMsg = (msg: AssistantMessage): AssistantMessage => ({
+              ...msg,
+              status: "error",
+              errorMessage: event.message,
+              blocks: msg.blocks.map((b) => {
+                if (b.kind === "thinking" && b.streaming) {
+                  return { ...b, streaming: false };
+                }
+                if (b.kind === "tool_call" && b.status === "running") {
+                  return { ...b, status: "error" };
+                }
+                return b;
+              }),
+            });
             return {
               ...conv,
               status: "idle" as const,
               liveFocus: undefined,
               activeRunId: undefined,
               updatedAt: event.timestamp,
-              messages: updateAssistant((msg) => ({
-                ...msg,
-                status: "error",
-                errorMessage: event.message,
-              })),
+              messages: hasMatchingMsg
+                ? updateAssistant(failMsg)
+                : baseMessages.map((m) =>
+                    m.role === "assistant" && m.status === "streaming" ? failMsg(m) : m
+                  ),
             };
+          }
 
           default:
             return conv;
@@ -2491,9 +2840,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         sidePaneWidth: nextSidePaneWidth,
         diffsByConversation: nextDiffsByConv,
         contextByConversation: nextContextByConv,
+        queuedMessagesByConversation: nextQueuedMessages,
+        pendingInterjectionsByConversation: nextPendingInterjections,
         eventTrace: nextTrace,
       };
     });
+
+    if (shouldAutoDequeueConvId) {
+      const convIdToDequeue = shouldAutoDequeueConvId;
+      queueMicrotask(() => {
+        void get().dispatchNextQueuedPrompt(convIdToDequeue);
+      });
+    }
   },
 
   clearEventTrace: () => set({ eventTrace: [] }),

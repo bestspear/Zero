@@ -71,7 +71,11 @@ function isPlanAllCompleted(plan: AgentSessionRecord["currentPlan"]): boolean {
 function formatPlan(
   session: AgentSessionRecord,
   mode?: string,
-  opts?: { iter?: number; previousUnfinished?: AgentSessionRecord["currentPlan"] }
+  opts?: {
+    iter?: number;
+    previousUnfinished?: AgentSessionRecord["currentPlan"];
+    planContinuityMode?: "new_turn" | "interjection";
+  }
 ): string {
   if (session.currentPlan.length === 0) {
     const lines: string[] = [];
@@ -110,13 +114,21 @@ function formatPlan(
   const lines = session.currentPlan.map(
     (s) => `${icons[s.status] || "[ ]"} ${s.id}: ${s.title}`
   );
-  if (isPlanAllCompleted(session.currentPlan)) {
+  if (opts?.planContinuityMode === "interjection") {
     lines.push(
-      "(Note: All steps above are already completed. If working on a new multi-step goal, call `plan.set` to replace with the new steps; if no plan is needed, call `plan.clear`.)"
+      "(Mid-Run User Interjection: Full prior context and this plan are preserved. YOU decide how the plan should evolve for the user's new steering — continue & update via `plan` (`update` / `add` / `remove`), replace via `plan.set` if direction pivoted, or `plan.clear` if only a brief 1-turn answer is needed. Keep every step status strictly accurate.)"
+    );
+  } else if (opts?.planContinuityMode === "new_turn") {
+    lines.push(
+      "(Follow-Up User Turn: Prior context and this plan are preserved. YOU decide the plan direction — continue/extend via `plan` (`update` / `add` / `remove`), replace via `plan.set` for a new multi-step task, or `plan.clear` if this follow-up needs no ongoing plan. Never leave superseded steps stuck as `in_progress`/`pending`.)"
+    );
+  } else if (isPlanAllCompleted(session.currentPlan)) {
+    lines.push(
+      "(Note: All steps above are already resolved. If working on a new multi-step goal, call `plan.set` to replace with the new steps; if no plan is needed, call `plan.clear`.)"
     );
   } else {
     lines.push(
-      "(Rule: Execute strictly step-by-step according to this plan. Use `plan` [supports batch `updates`] to mark active steps `in_progress` and finished steps `done`. If new findings change scope, explicitly adjust/skip/remove steps via `plan`. Do NOT conclude while any `pending` or `in_progress` step remains.)"
+      "(Rule: Execute strictly step-by-step according to this plan. Use `plan` [supports batch `updates`] to mark active steps `in_progress` and finished steps `done`. If new findings or user guidance change scope, explicitly adjust/skip/remove/replace steps via `plan`. Do NOT conclude while any `pending` or `in_progress` step remains.)"
     );
   }
   return lines.join("\n");
@@ -250,6 +262,7 @@ export class ContextManager {
       mode?: string;
       iter?: number;
       previousUnfinishedPlan?: AgentSessionRecord["currentPlan"];
+      planContinuityMode?: "new_turn" | "interjection";
       loopPrompt?: string;
       inFlightTasks?: InFlightTaskBrief[];
     }
@@ -295,9 +308,18 @@ export class ContextManager {
       `${effectiveConstraints.length + 1}. ${permissionRule}`,
     ].join("\n");
 
+    const latestDirective =
+      session.latestUserPrompt &&
+      session.latestUserPrompt.trim() &&
+      session.latestUserPrompt.trim() !== session.originalUserRequest.trim()
+        ? session.latestUserPrompt.trim().slice(0, 1200)
+        : "";
     const originalRequestSection = [
       session.role === "subagent" ? "## Assigned Subagent Task" : "## Original User Request",
       session.originalUserRequest || "(empty)",
+      ...(latestDirective
+        ? ["", "### Latest User Directive / Interjection (Active Context Continuity)", latestDirective]
+        : []),
     ].join("\n");
 
     const effectiveMode = options?.mode || session.lastRunConfig?.mode;
@@ -309,6 +331,7 @@ export class ContextManager {
       formatPlan(session, effectiveMode, {
         iter: options?.iter,
         previousUnfinished: options?.previousUnfinishedPlan,
+        planContinuityMode: options?.planContinuityMode,
       }),
     ].join("\n");
 

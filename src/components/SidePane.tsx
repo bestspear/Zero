@@ -368,6 +368,7 @@ const SubagentsTab: React.FC = () => {
                       key={block.id}
                       block={block}
                       conversationId={activeSub.id}
+                      isRunning={activeSub.status === "running"}
                     />
                   ))
                 ) : activeSub.status === "running" ? (
@@ -394,7 +395,12 @@ const SubagentsTab: React.FC = () => {
 
           {activeSub.plan.length > 0 && (
             <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2.5">
-              <PinnedGoalDock steps={activeSub.plan} isZh={isZh} compact />
+              <PinnedGoalDock
+                steps={activeSub.plan}
+                isZh={isZh}
+                isRunning={activeSub.status === "running"}
+                compact
+              />
             </div>
           )}
         </>

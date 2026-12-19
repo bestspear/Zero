@@ -5,7 +5,9 @@ import {
   ChevronDown,
   Compass,
   FileCode2,
+  ListOrdered,
   Paperclip,
+  Pencil,
   Play,
   Plus,
   ShieldCheck,
@@ -46,6 +48,12 @@ export const Composer: React.FC = () => {
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const workspace = useAppStore((s) => s.workspace);
   const sendPrompt = useAppStore((s) => s.sendPrompt);
+  const enqueuePrompt = useAppStore((s) => s.enqueuePrompt);
+  const interjectPrompt = useAppStore((s) => s.interjectPrompt);
+  const promoteQueuedToInterject = useAppStore((s) => s.promoteQueuedToInterject);
+  const removeQueuedPrompt = useAppStore((s) => s.removeQueuedPrompt);
+  const editQueuedPrompt = useAppStore((s) => s.editQueuedPrompt);
+  const dispatchNextQueuedPrompt = useAppStore((s) => s.dispatchNextQueuedPrompt);
   const cancelActiveRun = useAppStore((s) => s.cancelActiveRun);
   const resumeActiveSession = useAppStore((s) => s.resumeActiveSession);
   const cancelTask = useAppStore((s) => s.cancelTask);
@@ -53,12 +61,22 @@ export const Composer: React.FC = () => {
   const openCommandInSidePane = useAppStore((s) => s.openCommandInSidePane);
   const runningTasks = useAppStore((s) => s.runningTasks);
   const resumableSessions = useAppStore((s) => s.resumableSessions);
+  const queuedMessagesByConversation = useAppStore((s) => s.queuedMessagesByConversation);
+  const pendingInterjectionsByConversation = useAppStore(
+    (s) => s.pendingInterjectionsByConversation
+  );
   const conversations = useAppStore((s) => s.conversations);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
 
   const activeConv = conversations.find((c) => c.id === activeConversationId);
   const isBusy =
     activeConv?.status === "running" || activeConv?.status === "waiting_approval";
+  const queuedItems = activeConversationId
+    ? queuedMessagesByConversation[activeConversationId] ?? []
+    : [];
+  const pendingInterjections = activeConversationId
+    ? pendingInterjectionsByConversation[activeConversationId] ?? []
+    : [];
   const resumableInfo = activeConversationId
     ? resumableSessions[activeConversationId]
     : undefined;
@@ -287,7 +305,14 @@ export const Composer: React.FC = () => {
 
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (!isBusy && composerDraft.trim()) {
+      if (!composerDraft.trim()) return;
+      if (isBusy) {
+        if (e.metaKey || e.ctrlKey) {
+          void interjectPrompt();
+        } else {
+          enqueuePrompt();
+        }
+      } else {
         void sendPrompt();
       }
     }
@@ -382,7 +407,7 @@ export const Composer: React.FC = () => {
 
       {/* Pinned Current Goal / Plan Dock (always visible above Composer whenever goals exist) */}
       {activePlan.length > 0 && (
-        <PinnedGoalDock steps={activePlan} isZh={isZh} className="mb-2" />
+        <PinnedGoalDock steps={activePlan} isZh={isZh} isRunning={isBusy} className="mb-2" />
       )}
 
       {/* Resumable Snapshot Bar (shown when paused by user or interrupted; resumes silently without sending a chat message) */}
@@ -494,6 +519,127 @@ export const Composer: React.FC = () => {
         </div>
       )}
 
+      {/* Pending Mid-Run Interjection & Queued Prompts Tray */}
+      {(pendingInterjections.length > 0 || queuedItems.length > 0) && activeConversationId && (
+        <div className="mb-2 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+          {pendingInterjections.length > 0 && (
+            <div className="space-y-1 border-b border-[var(--border-subtle)] bg-amber-500/[0.06] px-3 py-1.5 last:border-b-0">
+              {pendingInterjections.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex min-w-0 items-center gap-2 text-[12px]"
+                >
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-300">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
+                    <span>{isZh ? "插队待注入" : "Steering next"}</span>
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[var(--text-primary)]">
+                    {item.prompt}
+                  </span>
+                  {item.attachments.length > 0 && (
+                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
+                      +{item.attachments.length}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {queuedItems.length > 0 && (
+            <div>
+              <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+                <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                  <ListOrdered className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <span>
+                    {isZh
+                      ? `排队待发 (${queuedItems.length})`
+                      : `Queued (${queuedItems.length})`}
+                  </span>
+                  {isBusy && (
+                    <span className="text-[11px] font-normal text-[var(--text-muted)]">
+                      · {isZh ? "当前任务结束后自动发送" : "Auto-sends after current run"}
+                    </span>
+                  )}
+                </div>
+                {!isBusy && (
+                  <button
+                    type="button"
+                    onClick={() => void dispatchNextQueuedPrompt(activeConversationId)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--accent)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-fg)] transition hover:opacity-90"
+                  >
+                    <Play className="h-2.5 w-2.5 fill-current" />
+                    <span>{isZh ? "发送下一条" : "Send next"}</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="max-h-32 divide-y divide-[var(--border-subtle)]/70 overflow-y-auto border-t border-[var(--border-subtle)]">
+                {queuedItems.map((item, idx) => (
+                  <div
+                    key={item.id}
+                    className="group flex min-w-0 items-center justify-between gap-2 px-3 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]/60"
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
+                        #{idx + 1}
+                      </span>
+                      <span className="min-w-0 truncate text-[var(--text-primary)]">
+                        {item.prompt}
+                      </span>
+                      {item.attachments.length > 0 && (
+                        <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                          @{item.attachments.length}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      {isBusy && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void promoteQueuedToInterject(activeConversationId, item.id)
+                          }
+                          title={
+                            isZh
+                              ? "立即插队注入当前运行，串联上下文并由 Agent 调整计划"
+                              : "Interject into the active run with full context continuity"
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-active)]"
+                        >
+                          <Zap className="h-3 w-3 text-amber-400" />
+                          <span>{isZh ? "插队" : "Steer"}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          editQueuedPrompt(activeConversationId, item.id);
+                          textareaRef.current?.focus();
+                        }}
+                        title={isZh ? "放回输入框编辑" : "Edit in composer"}
+                        className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeQueuedPrompt(activeConversationId, item.id)}
+                        title={isZh ? "移出队列" : "Remove from queue"}
+                        className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Main Composer Box */}
       <div
         style={{ boxShadow: "var(--shadow-composer)" }}
@@ -535,7 +681,13 @@ export const Composer: React.FC = () => {
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
           onKeyDown={handleKeyDown}
-          placeholder={t.composer.placeholder}
+          placeholder={
+            isBusy
+              ? isZh
+                ? "运行中：回车排队待发，⌘↵ 立即插队引导..."
+                : "Running: Enter to queue, ⌘↵ to steer mid-run..."
+              : t.composer.placeholder
+          }
           className="w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
         />
 
@@ -929,18 +1081,46 @@ export const Composer: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             {isBusy ? (
-              <button
-                type="button"
-                onClick={() => void cancelActiveRun()}
-                title={t.composer.stopRun}
-                aria-label={t.composer.stopRun}
-                className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-2.5 text-[11.5px] font-medium text-[var(--accent-fg)] transition hover:opacity-85"
-              >
-                <Square className="h-2.5 w-2.5 fill-current" />
-                <span>{isZh ? "停止" : "Stop"}</span>
-              </button>
+              <>
+                {composerDraft.trim() && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void interjectPrompt()}
+                      title={
+                        isZh
+                          ? "立即插队并串联上下文 (⌘↵)"
+                          : "Interject mid-run with context continuity (⌘↵)"
+                      }
+                      className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-active)]"
+                    >
+                      <Zap className="h-3 w-3 text-amber-400" />
+                      <span>{isZh ? "插队" : "Steer"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => enqueuePrompt()}
+                      title={isZh ? "加入排队发送 (Enter)" : "Add to queue (Enter)"}
+                      className="inline-flex h-7 items-center gap-1 rounded-full bg-[var(--bg-subtle)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <ArrowUp className="h-3 w-3" />
+                      <span>{isZh ? "排队" : "Queue"}</span>
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void cancelActiveRun()}
+                  title={t.composer.stopRun}
+                  aria-label={t.composer.stopRun}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-2.5 text-[11.5px] font-medium text-[var(--accent-fg)] transition hover:opacity-85"
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  <span>{isZh ? "停止" : "Stop"}</span>
+                </button>
+              </>
             ) : (
               <button
                 type="button"

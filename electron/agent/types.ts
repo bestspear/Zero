@@ -141,6 +141,13 @@ export interface SessionLastRunConfig {
   locale?: "zh-CN" | "en-US";
 }
 
+export interface PendingInterjection {
+  id: string;
+  prompt: string;
+  attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
+  createdAt: number;
+}
+
 export interface AgentSessionRecord {
   id: string;
   title: string;
@@ -149,12 +156,14 @@ export interface AgentSessionRecord {
   depth: number;
   workspacePath: string;
   originalUserRequest: string;
+  latestUserPrompt?: string;
   currentPlan: PlanStep[];
   pinnedOverrides?: PinnedCoreOverrides;
   compactedSummary: string;
   compactionCount: number;
   middleMessages: MiddleMessage[];
   pendingCallbacks: CallbackEnvelope[];
+  pendingInterjections?: PendingInterjection[];
   skillAuthoringActive: boolean;
   lastOutput?: string;
   status?: "idle" | "running" | "paused" | "interrupted" | "completed" | "failed" | "cancelled";

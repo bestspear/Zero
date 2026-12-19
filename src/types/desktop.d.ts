@@ -98,6 +98,14 @@ export interface ZeroDesktopAPI {
       conversationId: string,
       runId?: string
     ) => Promise<{ abortedRuns: number; cancelledTaskIds: string[] } | void>;
+    interjectSession: (
+      conversationId: string,
+      payload: {
+        id: string;
+        prompt: string;
+        attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
+      }
+    ) => Promise<{ ok: boolean; mode: "interjected" | "run_now" }>;
     listTasks: (conversationId?: string) => Promise<TrackedTaskSnapshot[]>;
     cancelTask: (taskId: string) => Promise<boolean>;
     listResumableSessions: () => Promise<ResumableSessionInfo[]>;
