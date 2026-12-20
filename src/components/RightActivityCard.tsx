@@ -144,24 +144,40 @@ export const RightActivityCard: React.FC = () => {
           <>
             {/* Section 1: Running Commands & MCP (multi-command aware) */}
             <div className="border-b border-[var(--border-subtle)] px-2 py-1.5">
-              <button
-                type="button"
-                onClick={() => openCommandInSidePane(activeCommands[0]?.id ?? null)}
-                className="flex w-full items-center justify-between rounded-md px-1 py-0.5 text-left transition hover:bg-[var(--bg-hover)]"
-              >
-                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                  {activeCommands.length > 0 ? (
-                    <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
-                  ) : (
-                    <Terminal className="h-3 w-3 text-[var(--text-muted)]" />
-                  )}
-                  <span>{isZh ? "进行中命令" : "Commands"}</span>
-                </span>
-                <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[var(--text-muted)]">
-                  <span>{activeCommands.length}</span>
-                  <ChevronRight className="h-3 w-3 opacity-60" />
-                </span>
-              </button>
+              <div className="flex items-center justify-between gap-1">
+                <button
+                  type="button"
+                  onClick={() => openCommandInSidePane(activeCommands[0]?.id ?? null)}
+                  className="flex min-w-0 flex-1 items-center justify-between rounded-md px-1 py-0.5 text-left transition hover:bg-[var(--bg-hover)]"
+                >
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                    {activeCommands.length > 0 ? (
+                      <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
+                    ) : (
+                      <Terminal className="h-3 w-3 text-[var(--text-muted)]" />
+                    )}
+                    <span>{isZh ? "进行中命令" : "Commands"}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[var(--text-muted)]">
+                    <span>{activeCommands.length}</span>
+                    <ChevronRight className="h-3 w-3 opacity-60" />
+                  </span>
+                </button>
+                {activeCommands.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      for (const tk of activeCommands) void cancelTask(tk.id);
+                    }}
+                    title={isZh ? "全部停止" : "Stop all"}
+                    aria-label={isZh ? "全部停止" : "Stop all"}
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded border border-[var(--border-subtle)] text-[var(--text-muted)] transition hover:border-rose-500/30 hover:bg-rose-500/15 hover:text-rose-400"
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" />
+                  </button>
+                )}
+              </div>
 
               {activeCommands.length > 0 ? (
                 <div className="mt-1 max-h-28 space-y-0.5 overflow-y-auto">

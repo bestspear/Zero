@@ -566,11 +566,17 @@ export class AgentLoopEngine {
         session.skillAuthoringActive = true;
       }
 
-      // Preserve existing `session.currentPlan` across follow-up / queued turns so the Agent
-      // itself decides whether to continue/update, replace (`plan.set`), or clear (`plan.clear`)
-      // the plan based on the new user directive while maintaining full context continuity.
+      // Clear any already-finished plan from the previous turn so the new turn never inherits
+      // or displays stale completed goals. Preserve ONLY plans that still have unfinished steps
+      // so the Agent can decide whether to continue, update, replace, or clear them.
       if (!input.isCallbackWakeup) {
         session.latestUserPrompt = userContent;
+        const hasUnfinishedPrevPlan = session.currentPlan.some(
+          (s) => s.status === "pending" || s.status === "in_progress"
+        );
+        if (session.currentPlan.length > 0 && !hasUnfinishedPrevPlan) {
+          session.currentPlan = [];
+        }
       }
       const hasExistingPlanOnNewTurn = !input.isCallbackWakeup && session.currentPlan.length > 0;
 
@@ -1319,6 +1325,21 @@ export class AgentLoopEngine {
             prompt: item.prompt,
             attachments: item.attachments ?? [],
             continuationRunId: nextRunId,
+          });
+        }
+      }
+
+      if (
+        session.currentPlan.length > 0 &&
+        !session.currentPlan.some((s) => s.status === "pending" || s.status === "in_progress")
+      ) {
+        session.currentPlan = [];
+        if (emitToUi) {
+          hooks.emit({
+            ...currentBase(),
+            type: "steps_updated",
+            blockId: `${activeRunId}-plan`,
+            steps: [],
           });
         }
       }

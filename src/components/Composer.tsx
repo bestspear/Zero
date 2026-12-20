@@ -69,9 +69,6 @@ export const Composer: React.FC = () => {
   const dispatchNextQueuedPrompt = useAppStore((s) => s.dispatchNextQueuedPrompt);
   const cancelActiveRun = useAppStore((s) => s.cancelActiveRun);
   const resumeActiveSession = useAppStore((s) => s.resumeActiveSession);
-  const cancelTask = useAppStore((s) => s.cancelTask);
-  const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
-  const openCommandInSidePane = useAppStore((s) => s.openCommandInSidePane);
   const subagents = useAppStore((s) => s.subagentsById);
   const runningTasks = useAppStore((s) => s.runningTasks);
   const resumableSessions = useAppStore((s) => s.resumableSessions);
@@ -116,6 +113,9 @@ export const Composer: React.FC = () => {
     }
     return [];
   }, [activeConv]);
+  const hasActiveGoalDock =
+    activePlan.some((s) => s.status === "pending" || s.status === "in_progress") &&
+    (isBusy || sessionTasks.length > 0 || Boolean(resumableInfo));
   const isZh = locale === "zh-CN";
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -126,14 +126,6 @@ export const Composer: React.FC = () => {
     null
   );
   const [editingModelCtxKey, setEditingModelCtxKey] = useState<string | null>(null);
-  const [nowTick, setNowTick] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (sessionTasks.length === 0) return;
-    setNowTick(Date.now());
-    const id = setInterval(() => setNowTick(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [sessionTasks.length]);
 
   const [slashIndex, setSlashIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
@@ -373,94 +365,9 @@ export const Composer: React.FC = () => {
     <div className="@container w-full min-w-0 shrink-0 px-[clamp(8px,4%,32px)] pb-4">
       <div className="relative mx-auto w-full max-w-[760px]">
       <div className="max-h-[33vh] overflow-y-auto">
-      {/* Pinned Current Goal / Plan Dock (always visible above Composer whenever goals exist) */}
-      {activePlan.length > 0 && (
+      {/* Pinned Current Goal / Plan Dock (shown only while unfinished goals are active or paused) */}
+      {hasActiveGoalDock && (
         <PinnedGoalDock steps={activePlan} isZh={isZh} isRunning={isActivelyRunning} waitingApproval={activeConv?.status === "waiting_approval"} className="mb-2" />
-      )}
-
-      {/* Running Tasks Tray (only visible when active commands / MCP / subagents are running) */}
-      {sessionTasks.length > 0 && (
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px]">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-            {sessionTasks.map((task) => {
-              const kindLabel =
-                task.kind === "subagent"
-                  ? isZh
-                    ? "子 Agent"
-                    : "Subagent"
-                  : task.kind === "mcp"
-                    ? "MCP"
-                    : isZh
-                      ? "命令"
-                      : "Cmd";
-              return (
-                <div
-                  key={task.id}
-                  className="inline-flex max-w-[min(340px,100%)] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[var(--text-secondary)]"
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (task.kind === "subagent" && task.subagentSessionId) {
-                        openSubagentInSidePane(task.subagentSessionId);
-                      } else {
-                        openCommandInSidePane(task.id);
-                      }
-                    }}
-                    title={
-                      task.kind === "subagent"
-                        ? isZh
-                          ? "点击在右侧查看子 Agent 对话详情"
-                          : "Click to inspect subagent conversation in right pane"
-                        : isZh
-                          ? "点击在右侧查看命令实时输出"
-                          : "Click to inspect live command output in right pane"
-                    }
-                    className="flex min-w-0 cursor-pointer items-center gap-1.5 text-left hover:text-[var(--text-primary)]"
-                  >
-                    <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" />
-                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
-                      {kindLabel}
-                    </span>
-                    <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
-                      {task.label}
-                    </span>
-                    <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-                      {(() => {
-                        const sec = Math.max(0, Math.floor((nowTick - task.startedAt) / 1000));
-                        const m = Math.floor(sec / 60);
-                        const s = sec % 60;
-                        return m > 0 ? `${m}:${String(s).padStart(2, "0")}` : `${sec}s`;
-                      })()}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void cancelTask(task.id)}
-                    title={isZh ? "停止该任务" : "Stop this task"}
-                    aria-label={`${isZh ? "停止" : "Stop"} ${task.label}`}
-                    className="ml-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
-                  >
-                    <Square className="h-2.5 w-2.5 fill-current" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-          {sessionTasks.length > 1 && (
-            <button
-              type="button"
-              onClick={() => {
-                for (const tk of sessionTasks) void cancelTask(tk.id);
-              }}
-              title={isZh ? "全部停止" : "Stop all"}
-              aria-label={isZh ? "全部停止" : "Stop all"}
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] text-[var(--text-muted)] transition hover:border-rose-500/30 hover:bg-rose-500/15 hover:text-rose-400"
-            >
-              <Square className="h-2.5 w-2.5 fill-current" />
-            </button>
-          )}
-        </div>
       )}
 
       {/* Pending Mid-Run Interjection & Queued Prompts Tray */}

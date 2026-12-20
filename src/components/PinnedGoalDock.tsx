@@ -54,6 +54,10 @@ export const PinnedGoalDock: React.FC<PinnedGoalDockProps> = ({
   const unfinishedCount = steps.filter(
     (s) => s.status === "pending" || s.status === "in_progress"
   ).length;
+  // Once all goals are completed/resolved (no remaining pending or in_progress steps),
+  // hide the sticky bottom dock cleanly; completed checklists remain in message history.
+  if (unfinishedCount === 0) return null;
+
   const resolvedCount = doneCount + skippedCount;
   const total = steps.length;
   const pct = total > 0 ? Math.round((resolvedCount / total) * 100) : 0;

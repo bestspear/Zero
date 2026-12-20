@@ -2776,8 +2776,13 @@ export const useAppStore = create<AppState>((set, get) => ({
               liveFocus: TRANSLATIONS[s.locale].store.initializingLoop,
               providerId: resolvedModel?.providerId ?? c.providerId,
               modelId: resolvedModel?.modelId ?? c.modelId,
-              // Preserve `currentPlan` across follow-up / queued turns so the Agent decides
-              // whether to continue, update, replace (`plan.set`), or clear (`plan.clear`).
+              // Clear any already-completed plan from the previous turn when starting a new turn;
+              // preserve only unfinished plans so the Agent can continue/update/replace/clear them.
+              currentPlan: c.currentPlan?.some(
+                (step) => step.status === "pending" || step.status === "in_progress"
+              )
+                ? c.currentPlan
+                : [],
               messages: [...c.messages, userMsg, assistantMsg],
             }
           : c
@@ -4307,11 +4312,15 @@ export const useAppStore = create<AppState>((set, get) => ({
               status: "done",
               blocks: sanitizeFinishedBlocks(msg.blocks),
             });
+            const keepUnfinishedPlan = conv.currentPlan?.some(
+              (step) => step.status === "pending" || step.status === "in_progress"
+            );
             return {
               ...conv,
               status: "idle" as const,
               liveFocus: undefined,
               activeRunId: undefined,
+              currentPlan: keepUnfinishedPlan ? conv.currentPlan : [],
               updatedAt: event.timestamp,
               messages: hasMatchingMsg
                 ? updateAssistant(finalizeMsg)
