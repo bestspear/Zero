@@ -72,6 +72,10 @@ export interface ZeroDesktopAPI {
     listSessions: (limit?: number) => Promise<SessionSummaryRecord[]>;
     listSubagentSessions: (parentConversationId?: string) => Promise<SubagentSessionRecord[]>;
     deleteSession: (conversationId: string) => Promise<{ deletedIds: string[] }>;
+    attachRenderer: () => Promise<{
+      activeRuns: Array<{ conversationId: string; runId: string }>;
+      events: AgentEvent[];
+    }>;
     listActiveRuns: () => Promise<Array<{ conversationId: string; runId: string }>>;
     listMcpServers: () => Promise<McpServerStatus[]>;
     upsertMcpServer: (server: {
@@ -108,6 +112,10 @@ export interface ZeroDesktopAPI {
         attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
       }
     ) => Promise<{ ok: boolean; mode: "interjected" | "run_now" }>;
+    cancelInterjection: (
+      conversationId: string,
+      interjectionId: string
+    ) => Promise<{ ok: boolean; removed: boolean }>;
     listTasks: (conversationId?: string) => Promise<TrackedTaskSnapshot[]>;
     cancelTask: (taskId: string) => Promise<boolean>;
     listResumableSessions: () => Promise<ResumableSessionInfo[]>;

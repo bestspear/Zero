@@ -143,7 +143,7 @@ export async function fetchProviderModels(params: {
     );
     const url = base.endsWith("/models")
       ? base
-      : /\/v\d+$/i.test(base)
+      : /\/(v\d+|openai)$/i.test(base)
         ? `${base}/models`
         : `${base}/v1/models`;
 
@@ -154,10 +154,10 @@ export async function fetchProviderModels(params: {
 
     let res = await fetch(url, { headers, signal: controller.signal });
     // Some non-standard OpenAI proxies mount directly at `{base}/models` without `/v1`
-    if (!res.ok && !/\/v\d+\/models$/i.test(base) && url.endsWith("/v1/models")) {
-      const alt = `${base}/models`;
-      const altRes = await fetch(alt, { headers, signal: controller.signal }).catch(() => null);
-      if (altRes?.ok) res = altRes;
+    const alt = `${base}/models`;
+    if ((res.status === 404 || res.status === 405) && url === `${base}/v1/models`) {
+      void res.body?.cancel().catch(() => {});
+      res = await fetch(alt, { headers, signal: controller.signal });
     }
 
     if (!res.ok) {
@@ -165,9 +165,19 @@ export async function fetchProviderModels(params: {
     }
 
     const json = (await res.json()) as {
+      error?: { message?: string } | string;
       data?: Array<{ id: string; name?: string; context_length?: number; max_model_len?: number }>;
       models?: Array<{ id?: string; name?: string; context_length?: number }>;
     };
+    if (json.error) {
+      const message = typeof json.error === "string"
+        ? json.error
+        : json.error.message || JSON.stringify(json.error);
+      throw new Error(`Models API error: ${message.slice(0, 240)}`);
+    }
+    if (!Array.isArray(json.data) && !Array.isArray(json.models)) {
+      throw new Error("Invalid models response: expected a data or models array");
+    }
 
     const rawList = Array.isArray(json.data)
       ? json.data
@@ -183,7 +193,8 @@ export async function fetchProviderModels(params: {
     const seen = new Set<string>();
     const models: ConfiguredModel[] = [];
     const sorted = rawList
-      .filter((m) => Boolean(m.id))
+      .filter((m) => typeof m?.id === "string" && m.id.trim())
+      .map((m) => ({ ...m, id: m.id.trim() }))
       .sort((a, b) => a.id.localeCompare(b.id));
 
     for (const item of sorted) {

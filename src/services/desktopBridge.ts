@@ -382,6 +382,8 @@ export const agentDesktopBridge = {
     if (!window.zeroDesktop) return { deletedIds: [] };
     return window.zeroDesktop.agent.deleteSession(conversationId);
   },
+  attachRenderer: async () =>
+    window.zeroDesktop ? window.zeroDesktop.agent.attachRenderer() : { activeRuns: [], events: [] },
   listActiveRuns: async (): Promise<Array<{ conversationId: string; runId: string }>> => {
     if (!window.zeroDesktop) return [];
     return window.zeroDesktop.agent.listActiveRuns();
@@ -404,6 +406,13 @@ export const agentDesktopBridge = {
   ): Promise<{ ok: boolean; mode: "interjected" | "run_now" }> => {
     if (!window.zeroDesktop) return { ok: false, mode: "run_now" };
     return window.zeroDesktop.agent.interjectSession(conversationId, payload);
+  },
+  cancelInterjection: async (
+    conversationId: string,
+    interjectionId: string
+  ): Promise<{ ok: boolean; removed: boolean }> => {
+    if (!window.zeroDesktop) return { ok: false, removed: false };
+    return window.zeroDesktop.agent.cancelInterjection(conversationId, interjectionId);
   },
   listResumableSessions: async (): Promise<ResumableSessionInfo[]> => {
     if (!window.zeroDesktop) return [];

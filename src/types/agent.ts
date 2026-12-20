@@ -146,6 +146,9 @@ export type AssistantBlock =
   | TextBlock;
 
 export interface QueuedPromptItem {
+  mode?: AgentMode;
+  /** Pause survives unrelated turns, maintenance commands and process restarts. */
+  held?: boolean;
   id: string;
   prompt: string;
   attachments: AttachmentRef[];
@@ -207,6 +210,7 @@ export interface Conversation {
 }
 
 export interface SessionSummaryRecord {
+  pendingInterjections?: QueuedPromptItem[];
   id: string;
   title: string;
   role: "primary" | "subagent";
@@ -379,6 +383,7 @@ export type AgentEvent = (
       requestFeedback: boolean;
     }
   | { type: "text_delta"; runId: string; conversationId: string; timestamp: number; blockId: string; delta: string }
+  | { type: "block_reset"; runId: string; conversationId: string; timestamp: number; blockId: string }
   | { type: "context_updated"; runId: string; conversationId: string; timestamp: number; breakdown: ContextBreakdown }
   | { type: "callback_received"; runId: string; conversationId: string; timestamp: number; callback: CallbackEnvelope }
   | {
@@ -495,7 +500,7 @@ export interface ResumableSessionInfo {
   title: string;
   workspacePath: string;
   status: "paused" | "interrupted";
-  stopReason: "user_paused" | "process_shutdown";
+  stopReason: "user_paused" | "process_shutdown" | "error";
   canAutoResume: boolean;
   planProgress: string;
   updatedAt: number;

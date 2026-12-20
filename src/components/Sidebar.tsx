@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import type { Messages } from "../i18n/translations";
 import { isMacDesktop } from "../services/desktopBridge";
+import { backgroundActivity } from "../store/conversationActivity";
 import { useAppStore, useI18n } from "../store/useAppStore";
 import type { Conversation, Project } from "../types/agent";
 
@@ -87,6 +88,10 @@ export const Sidebar: React.FC = () => {
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
+  const activity = useMemo(
+    () => backgroundActivity(runningTasks, subagentsById),
+    [runningTasks, subagentsById]
+  );
 
   const pinnedConversations = useMemo(
     () =>
@@ -132,12 +137,8 @@ export const Sidebar: React.FC = () => {
   const renderConversationRow = (conv: Conversation, indented: boolean) => {
     const isActive = conv.id === activeConversationId;
     const isEditing = editingId === conv.id;
-    const hasBgRunning =
-      runningTasks.some((tk) => tk.callbackSessionId === conv.id && tk.status === "running") ||
-      Object.values(subagentsById).some(
-        (sub) => sub.parentConversationId === conv.id && sub.status === "running"
-      );
-    const isSessionRunning = conv.status === "running" || hasBgRunning;
+    const waitingApproval = conv.status === "waiting_approval" || activity.waitingApproval.has(conv.id);
+    const isSessionRunning = conv.status === "running" || activity.running.has(conv.id);
 
     return (
       <div
@@ -152,12 +153,12 @@ export const Sidebar: React.FC = () => {
             : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         }`}
       >
-        {(isSessionRunning || conv.status === "waiting_approval") && (
+        {(isSessionRunning || waitingApproval) && (
           <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-            {isSessionRunning ? (
+            {!waitingApproval ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--text-secondary)]" />
             ) : (
-              <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+              <span title={locale === "zh-CN" ? "等待审批" : "Awaiting approval"} className="h-2 w-2 rounded-full bg-amber-400" />
             )}
           </span>
         )}

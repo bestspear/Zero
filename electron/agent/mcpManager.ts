@@ -1,8 +1,9 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { killProcessTree } from "./processTree";
 import type { CoreToolSchema } from "./types";
 
 /**
@@ -86,6 +87,21 @@ interface LiveConnection {
     options?: { timeoutMs?: number; signal?: AbortSignal; notification?: boolean }
   ) => Promise<unknown>;
   close: () => void;
+}
+
+interface PendingConnection {
+  controller: AbortController;
+  promise: Promise<McpServerStatus>;
+  waiters: number;
+}
+
+// Cancelling a request should stop server-side work too, without tearing
+// down a shared MCP transport used by the user's other conversations.
+function notifyCancelled(callRpc: LiveConnection["callRpc"], requestId: number): void {
+  void callRpc("notifications/cancelled", { requestId, reason: "Cancelled by client" }, {
+    notification: true,
+    timeoutMs: 3000,
+  }).catch(() => {});
 }
 
 function extractInitDescription(initResult: unknown): string | undefined {
@@ -434,7 +450,8 @@ async function readSseJsonRpc(
  * Connects to a Streamable HTTP MCP server (`POST <url>` supporting both JSON & SSE replies + `Mcp-Session-Id`).
  */
 async function connectStreamableHttp(
-  server: McpServerRecord
+  server: McpServerRecord,
+  signal: AbortSignal
 ): Promise<LiveConnection> {
   if (!server.url?.trim()) {
     throw new Error(`MCP server "${server.name}" is missing url`);
@@ -469,7 +486,12 @@ async function connectStreamableHttp(
     const timeoutMs = options?.timeoutMs ?? 20 * 60 * 1000;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref?.();
-    const onAbort = () => controller.abort();
+    const onAbort = () => {
+      controller.abort();
+      if (method === "tools/call" && id !== undefined && options?.signal?.aborted) {
+        notifyCancelled(callRpc, id);
+      }
+    };
     if (options?.signal?.aborted) {
       clearTimeout(timer);
       throw new Error("MCP call aborted");
@@ -544,15 +566,15 @@ async function connectStreamableHttp(
       capabilities: {},
       clientInfo: { name: "Zero", version: "0.1.0" },
     },
-    { timeoutMs: 20_000 }
+    { timeoutMs: 20_000, signal }
   );
 
   // Best-effort notifications/initialized (some servers ignore or 202 it)
-  await callRpc("notifications/initialized", {}, { timeoutMs: 10_000, notification: true }).catch(
+  await callRpc("notifications/initialized", {}, { timeoutMs: 10_000, notification: true, signal }).catch(
     () => {}
   );
 
-  const toolsResult = (await callRpc("tools/list", {}, { timeoutMs: 20_000 })) as {
+  const toolsResult = (await callRpc("tools/list", {}, { timeoutMs: 20_000, signal })) as {
     tools?: Array<{
       name: string;
       description?: string;
@@ -590,6 +612,7 @@ async function connectStreamableHttp(
  */
 async function connectLegacySse(
   server: McpServerRecord,
+  signal: AbortSignal,
   onClosed?: () => void
 ): Promise<LiveConnection> {
   if (!server.url?.trim()) {
@@ -614,7 +637,7 @@ async function connectLegacySse(
         Accept: "text/event-stream",
         ...(server.headers || {}),
       },
-      signal: streamCtrl.signal,
+      signal: AbortSignal.any([streamCtrl.signal, signal]),
     });
   } catch (err) {
     clearTimeout(connectTimer);
@@ -817,7 +840,7 @@ async function connectLegacySse(
         }, timeoutMs);
         timer.unref?.();
         onWaitAbort = () => {
-          pending.delete(String(id));
+          if (pending.delete(String(id)) && method === "tools/call") notifyCancelled(callRpc, id);
           if (timer) clearTimeout(timer);
           reject(new Error("MCP call aborted"));
         };
@@ -888,13 +911,13 @@ async function connectLegacySse(
         capabilities: {},
         clientInfo: { name: "Zero", version: "0.1.0" },
       },
-      { timeoutMs: 20_000 }
+      { timeoutMs: 20_000, signal }
     );
-    await callRpc("notifications/initialized", {}, { timeoutMs: 10_000, notification: true }).catch(
+    await callRpc("notifications/initialized", {}, { timeoutMs: 10_000, notification: true, signal }).catch(
       () => {}
     );
 
-    const toolsResult = (await callRpc("tools/list", {}, { timeoutMs: 20_000 })) as {
+    const toolsResult = (await callRpc("tools/list", {}, { timeoutMs: 20_000, signal })) as {
       tools?: Array<{
         name: string;
         description?: string;
@@ -923,55 +946,12 @@ async function connectLegacySse(
   }
 }
 
-function killStdioChild(child: ChildProcess) {
-  const pid = child.pid;
-  if (pid && process.platform !== "win32") {
-    try {
-      process.kill(-pid, "SIGTERM");
-    } catch {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-    }
-    const hardKill = setTimeout(() => {
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-      }
-    }, 1500);
-    hardKill.unref?.();
-    child.once("exit", () => clearTimeout(hardKill));
-  } else if (pid) {
-    try {
-      execFile("taskkill", ["/PID", String(pid), "/T", "/F"], () => {});
-    } catch {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-    }
-  } else {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-  }
-}
-
 /**
  * Connects to a local Stdio MCP server (newline-delimited JSON-RPC 2.0 over stdin/stdout).
  */
 async function connectStdio(
   server: McpServerRecord,
+  signal: AbortSignal,
   onClosed?: () => void
 ): Promise<LiveConnection> {
   if (!server.command?.trim()) {
@@ -1111,6 +1091,7 @@ async function connectStdio(
         if (settled) return;
         settled = true;
         cleanup();
+        if (method === "tools/call") notifyCancelled(callRpc, id);
         reject(new Error("MCP call aborted"));
       };
       options?.signal?.addEventListener("abort", onAbort, { once: true });
@@ -1148,11 +1129,11 @@ async function connectStdio(
         capabilities: {},
         clientInfo: { name: "Zero", version: "0.1.0" },
       },
-      { timeoutMs: 20_000 }
+      { timeoutMs: 20_000, signal }
     );
-    await callRpc("notifications/initialized", {}, { notification: true }).catch(() => {});
+    await callRpc("notifications/initialized", {}, { notification: true, signal }).catch(() => {});
 
-    const toolsResult = (await callRpc("tools/list", {}, { timeoutMs: 20_000 })) as {
+    const toolsResult = (await callRpc("tools/list", {}, { timeoutMs: 20_000, signal })) as {
       tools?: Array<{
         name: string;
         description?: string;
@@ -1172,12 +1153,12 @@ async function connectStdio(
       lastConnectedAt: Date.now(),
       callRpc,
       close: () => {
-        killStdioChild(child);
+        killProcessTree(child);
         failAll("MCP stdio disconnected");
       },
     };
   } catch (err) {
-    killStdioChild(child);
+    killProcessTree(child);
     failAll("MCP stdio initialize failed");
     throw err;
   }
@@ -1197,7 +1178,7 @@ export class McpManager {
   private nativeToolSchemas = new Map<string, CoreToolSchema>();
   private errors = new Map<string, string>();
   private connecting = new Set<string>();
-  private inFlightConnects = new Map<string, Promise<McpServerStatus>>();
+  private inFlightConnects = new Map<string, PendingConnection>();
   private serverEpochs = new Map<string, number>();
   private disposed = false;
   private listeners = new Set<() => void>();
@@ -1212,6 +1193,7 @@ export class McpManager {
     const next = (this.serverEpochs.get(serverId) ?? 0) + 1;
     this.serverEpochs.set(serverId, next);
     // Clear any superseded in-flight connect & connecting badge immediately
+    this.inFlightConnects.get(serverId)?.controller.abort();
     this.inFlightConnects.delete(serverId);
     this.connecting.delete(serverId);
     return next;
@@ -1239,8 +1221,14 @@ export class McpManager {
       const list = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as McpServerRecord[];
       if (Array.isArray(list)) {
         for (const s of list) {
-          if (s?.id && s?.name && s?.transport) {
-            this.servers.set(s.id, s);
+          if (s?.id && s?.name && (s.transport === "http" || s.transport === "sse" || s.transport === "stdio")) {
+            this.servers.set(s.id, {
+              ...s,
+              enabled: s.enabled !== false,
+              args: Array.isArray(s.args) ? s.args.map(String) : undefined,
+              headers: s.headers && typeof s.headers === "object" ? s.headers : undefined,
+              env: s.env && typeof s.env === "object" ? s.env : undefined,
+            });
           }
         }
       }
@@ -1336,7 +1324,7 @@ export class McpManager {
    * Imports standard `{ "mcpServers": { "<name>": { url/command/headers/args/env } } }` JSON
    * (also accepts unwrapped `{ "<name>": { ... } }`).
    */
-  importConfigJson(rawJson: string): McpServerRecord[] {
+  importConfigJson(rawJson: string, options?: { disableStdio?: boolean }): McpServerRecord[] {
     const parsed = JSON.parse(rawJson) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object") {
       throw new Error("Invalid MCP JSON config");
@@ -1414,7 +1402,7 @@ export class McpManager {
           command,
           args,
           env: Object.keys(env).length > 0 ? env : undefined,
-          enabled: cfg.disabled === true ? false : true,
+          enabled: cfg.disabled !== true && cfg.enabled !== false && !(options?.disableStdio && transport === "stdio"),
         })
       );
     }
@@ -1456,7 +1444,25 @@ export class McpManager {
     return true;
   }
 
-  async connectServer(idOrName: string): Promise<McpServerStatus> {
+  private joinConnection(id: string, pending: PendingConnection, signal?: AbortSignal): Promise<McpServerStatus> {
+    pending.waiters++;
+    if (!signal) return pending.promise;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        if (--pending.waiters === 0 && this.inFlightConnects.get(id) === pending) {
+          this.bumpEpoch(id);
+          this.notify();
+        }
+        reject(new Error("MCP connection aborted"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      pending.promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+      if (signal.aborted) onAbort();
+    });
+  }
+
+  async connectServer(idOrName: string, signal?: AbortSignal): Promise<McpServerStatus> {
+    signal?.throwIfAborted();
     if (this.disposed) {
       throw new Error("McpManager has been disposed");
     }
@@ -1468,7 +1474,7 @@ export class McpManager {
     // Deduplicate concurrent connection attempts to the same server
     const existingFlight = this.inFlightConnects.get(s.id);
     if (existingFlight) {
-      return existingFlight;
+      return this.joinConnection(s.id, existingFlight, signal);
     }
 
     const epoch = this.bumpEpoch(s.id);
@@ -1491,22 +1497,24 @@ export class McpManager {
       }
     };
 
+    const controller = new AbortController();
     let flight!: Promise<McpServerStatus>;
     flight = (async (): Promise<McpServerStatus> => {
       try {
         let conn: LiveConnection;
         if (s.transport === "stdio") {
-          conn = await connectStdio(s, handleRuntimeClose);
+          conn = await connectStdio(s, controller.signal, handleRuntimeClose);
         } else if (s.transport === "sse") {
-          conn = await connectLegacySse(s, handleRuntimeClose);
+          conn = await connectLegacySse(s, controller.signal, handleRuntimeClose);
         } else {
           try {
-            conn = await connectStreamableHttp(s);
+            conn = await connectStreamableHttp(s, controller.signal);
           } catch (httpErr) {
+            controller.signal.throwIfAborted();
             // If server rejects POST with 405 or expects legacy SSE, automatically fall back to SSE
             const msg = httpErr instanceof Error ? httpErr.message : String(httpErr);
             if (/405|404|Method Not Allowed|text\/event-stream/i.test(msg)) {
-              conn = await connectLegacySse(s, handleRuntimeClose);
+              conn = await connectLegacySse(s, controller.signal, handleRuntimeClose);
             } else {
               throw httpErr;
             }
@@ -1538,7 +1546,7 @@ export class McpManager {
         }
         throw err;
       } finally {
-        if (this.inFlightConnects.get(s.id) === flight) {
+        if (this.inFlightConnects.get(s.id)?.promise === flight) {
           this.inFlightConnects.delete(s.id);
         }
         if (this.serverEpochs.get(s.id) === epoch) {
@@ -1552,18 +1560,21 @@ export class McpManager {
       return st;
     })();
 
-    this.inFlightConnects.set(s.id, flight);
-    return flight;
+    const pending = { controller, promise: flight, waiters: 0 };
+    this.inFlightConnects.set(s.id, pending);
+    return this.joinConnection(s.id, pending, signal);
   }
 
-  async ensureConnected(idOrName: string): Promise<LiveConnection> {
+  async ensureConnected(idOrName: string, signal?: AbortSignal): Promise<LiveConnection> {
+    signal?.throwIfAborted();
     const s = this.findServer(idOrName);
     if (!s) {
       throw new Error(`MCP server "${idOrName}" not found`);
     }
     const existing = this.connections.get(s.id);
     if (existing) return existing;
-    await this.connectServer(s.id);
+    if (!s.enabled) throw new Error(`MCP server "${s.name}" is disabled. Connect it explicitly first.`);
+    await this.connectServer(s.id, signal);
     const fresh = this.connections.get(s.id);
     if (!fresh) {
       throw new Error(`Failed to connect MCP server "${s.name}"`);
@@ -1571,18 +1582,18 @@ export class McpManager {
     return fresh;
   }
 
-  async listTools(idOrName?: string): Promise<Array<{ server: string; tools: McpToolSpec[] }>> {
+  async listTools(idOrName?: string, signal?: AbortSignal): Promise<Array<{ server: string; tools: McpToolSpec[] }>> {
     if (idOrName?.trim()) {
       const s = this.findServer(idOrName);
       if (!s) throw new Error(`MCP server "${idOrName}" not found`);
-      const conn = await this.ensureConnected(s.id);
+      const conn = await this.ensureConnected(s.id, signal);
       return [{ server: s.name, tools: conn.tools }];
     }
     const results: Array<{ server: string; tools: McpToolSpec[] }> = [];
     for (const s of this.servers.values()) {
-      if (!s.enabled) continue;
+      if (!s.enabled && !this.connections.has(s.id)) continue;
       try {
-        const conn = await this.ensureConnected(s.id);
+        const conn = await this.ensureConnected(s.id, signal);
         results.push({ server: s.name, tools: conn.tools });
       } catch (err) {
         results.push({
@@ -1607,7 +1618,9 @@ export class McpManager {
     timeoutMs?: number;
     signal?: AbortSignal;
   }): Promise<unknown> {
-    const conn = await this.ensureConnected(params.server);
+    const conn = await this.ensureConnected(params.server, params.signal);
+    if (this.connections.get(conn.serverId) !== conn) throw new Error("MCP connection superseded");
+    const epoch = this.serverEpochs.get(conn.serverId);
     try {
       return await conn.callRpc(
         "tools/call",
@@ -1626,6 +1639,10 @@ export class McpManager {
       const msg = err instanceof Error ? err.message : String(err);
       if (
         !(err instanceof McpRpcError) &&
+        // Disconnect, replacement or removal intentionally invalidates this
+        // transport. Never reconnect it to replay an in-flight operation.
+        !this.disposed &&
+        this.serverEpochs.get(conn.serverId) === epoch &&
         !params.signal?.aborted &&
         !/aborted|timed out/i.test(msg) &&
         /(not running|exited|EPIPE|ECONNRESET|MCP HTTP 404|MCP HTTP connection closed|MCP SSE connection closed|MCP stdio)/i.test(
@@ -1634,7 +1651,7 @@ export class McpManager {
       ) {
         const s = this.findServer(params.server);
         if (s) {
-          await this.connectServer(s.id);
+          await this.connectServer(s.id, params.signal);
           const fresh = this.connections.get(s.id);
           if (fresh) {
             return await fresh.callRpc(
@@ -1660,7 +1677,8 @@ export class McpManager {
     this.nativeToolSchemas.clear();
     const usedNames = new Set<string>();
     for (const s of this.servers.values()) {
-      if (!s.enabled) continue;
+      // An explicitly approved one-off connection is usable even when
+      // startup auto-connection is disabled.
       const conn = this.connections.get(s.id);
       if (!conn) continue;
       for (const tool of conn.tools) {
@@ -1696,7 +1714,7 @@ export class McpManager {
 
     const scoped = Array.from(this.servers.values()).filter(
       (s) =>
-        s.enabled &&
+        (s.enabled || this.connections.has(s.id)) &&
         (!filterSet || filterSet.has(s.id.toLowerCase()) || filterSet.has(s.name.toLowerCase()))
     );
 

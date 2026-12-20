@@ -24,6 +24,8 @@ import {
 } from "../services/desktopBridge";
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
 import type { AgentMode, FileEntry, StepItem, ThinkingEffort } from "../types/agent";
+import { composerFor } from "../store/conversationInput";
+import { resolveRootConversationId } from "../store/conversationActivity";
 import { PinnedGoalDock } from "./PinnedGoalDock";
 
 const MODE_ICONS: Record<AgentMode, React.FC<{ className?: string }>> = {
@@ -35,12 +37,10 @@ const MODE_ICONS: Record<AgentMode, React.FC<{ className?: string }>> = {
 export const Composer: React.FC = () => {
   const t = useI18n();
   const locale = useAppStore((s) => s.locale);
-  const composerDraft = useAppStore((s) => s.composerDraft);
+  const { text: composerDraft, attachments, mode: agentMode } = useAppStore(composerFor);
   const setComposerDraft = useAppStore((s) => s.setComposerDraft);
-  const attachments = useAppStore((s) => s.composerAttachments);
   const addAttachment = useAppStore((s) => s.addAttachment);
   const removeAttachment = useAppStore((s) => s.removeAttachment);
-  const agentMode = useAppStore((s) => s.agentMode);
   const setAgentMode = useAppStore((s) => s.setAgentMode);
   const agentConfig = useAppStore((s) => s.agentConfig);
   const updateAgentConfig = useAppStore((s) => s.updateAgentConfig);
@@ -48,10 +48,11 @@ export const Composer: React.FC = () => {
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const workspace = useAppStore((s) => s.workspace);
   const sendPrompt = useAppStore((s) => s.sendPrompt);
-  const compactActiveSession = useAppStore((s) => s.compactActiveSession);
   const enqueuePrompt = useAppStore((s) => s.enqueuePrompt);
   const interjectPrompt = useAppStore((s) => s.interjectPrompt);
   const promoteQueuedToInterject = useAppStore((s) => s.promoteQueuedToInterject);
+  const cancelPendingInterjection = useAppStore((s) => s.cancelPendingInterjection);
+  const editPendingInterjection = useAppStore((s) => s.editPendingInterjection);
   const removeQueuedPrompt = useAppStore((s) => s.removeQueuedPrompt);
   const editQueuedPrompt = useAppStore((s) => s.editQueuedPrompt);
   const dispatchNextQueuedPrompt = useAppStore((s) => s.dispatchNextQueuedPrompt);
@@ -60,6 +61,7 @@ export const Composer: React.FC = () => {
   const cancelTask = useAppStore((s) => s.cancelTask);
   const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
   const openCommandInSidePane = useAppStore((s) => s.openCommandInSidePane);
+  const subagents = useAppStore((s) => s.subagentsById);
   const runningTasks = useAppStore((s) => s.runningTasks);
   const resumableSessions = useAppStore((s) => s.resumableSessions);
   const queuedMessagesByConversation = useAppStore((s) => s.queuedMessagesByConversation);
@@ -85,9 +87,9 @@ export const Composer: React.FC = () => {
   const sessionTasks = useMemo(
     () =>
       runningTasks.filter(
-        (task) => task.callbackSessionId === activeConversationId && task.status === "running"
+        (task) => resolveRootConversationId(task.callbackSessionId, subagents) === activeConversationId && task.status === "running"
       ),
-    [runningTasks, activeConversationId]
+    [runningTasks, activeConversationId, subagents]
   );
   const activePlan = useMemo<StepItem[]>(() => {
     if (!activeConv) return [];
@@ -122,8 +124,13 @@ export const Composer: React.FC = () => {
   }, [sessionTasks.length]);
 
   const [slashIndex, setSlashIndex] = useState(0);
-  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
-  const [mentionResults, setMentionResults] = useState<FileEntry[]>([]);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
+  const mentionQuery = mentionDismissed ? null : composerDraft.match(/(?:^|\s)@([^\s@]*)$/)?.[1] ?? null;
+  const [mentionSearch, setMentionSearch] = useState<{
+    path: string; query: string; entries: FileEntry[];
+  } | null>(null);
+  const mentionReady = mentionSearch?.path === workspace.path && mentionSearch.query === mentionQuery;
+  const mentionResults = mentionReady ? mentionSearch.entries : [];
   const [mentionIndex, setMentionIndex] = useState(0);
 
   const slashCommands = useMemo(
@@ -180,37 +187,18 @@ export const Composer: React.FC = () => {
   }, [composerDraft]);
 
   useEffect(() => {
-    const match = composerDraft.match(/(?:^|\s)@([^\s@]*)$/);
-    if (match) {
-      setMentionQuery(match[1]);
-      setMentionIndex(0);
-    } else {
-      setMentionQuery(null);
-      setMentionResults([]);
-    }
-  }, [composerDraft]);
-
-  useEffect(() => {
-    setMentionResults([]);
-  }, [workspace.path]);
-
-  useEffect(() => {
+    setMentionIndex(0);
     if (mentionQuery === null) return;
     let cancelled = false;
-    const timer = setTimeout(() => {
-      searchWorkspaceFiles(workspace.path, mentionQuery, 8)
-        .then((res) => {
-          if (!cancelled) setMentionResults(res);
-        })
-        .catch(() => {
-          if (!cancelled) setMentionResults([]);
-        });
+    const timer = setTimeout(async () => {
+      const entries = await searchWorkspaceFiles(workspace.path, mentionQuery, 8).catch(() => []);
+      if (!cancelled) setMentionSearch({ path: workspace.path, query: mentionQuery, entries });
     }, 120);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [mentionQuery, workspace.path]);
+  }, [mentionQuery, workspace.path, activeConversationId]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -227,9 +215,7 @@ export const Composer: React.FC = () => {
     }
     if (cmd === "/compact") {
       setComposerDraft("");
-      if (!isBusy) {
-        void compactActiveSession();
-      }
+      void sendPrompt("/compact", { attachments: [], keepComposer: true });
       return;
     }
     setComposerDraft(`${cmd} `);
@@ -247,7 +233,7 @@ export const Composer: React.FC = () => {
       m.length > 0 && /\s/.test(m[0]) ? m[0] : ""
     );
     setComposerDraft(replaced);
-    setMentionQuery(null);
+    setMentionSearch(null);
     textareaRef.current?.focus();
   };
 
@@ -269,13 +255,22 @@ export const Composer: React.FC = () => {
           name,
           path: rel,
           kind: "file",
-        });
+        }, activeConversationId);
       }
       return;
     }
     setComposerDraft(composerDraft ? `${composerDraft} @` : "@");
     textareaRef.current?.focus();
   };
+
+  useEffect(() => {
+    setOpenMenu(null);
+    setMentionDismissed(false);
+    setMentionSearch(null);
+    setSlashIndex(0);
+    isComposingRef.current = false;
+    lastCompositionEndAtRef.current = 0;
+  }, [activeConversationId]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (
@@ -313,7 +308,11 @@ export const Composer: React.FC = () => {
     if (mentionQuery !== null) {
       if (e.key === "Escape") {
         e.preventDefault();
-        setMentionQuery(null);
+        setMentionDismissed(true);
+        return;
+      }
+      if (!mentionReady && ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab")) {
+        e.preventDefault();
         return;
       }
       if (mentionResults.length > 0) {
@@ -356,120 +355,12 @@ export const Composer: React.FC = () => {
   const ModeIcon = MODE_ICONS[agentMode];
 
   return (
-    <div className="w-full min-w-0 shrink-0 px-6 pb-4 sm:px-8">
+    <div className="@container w-full min-w-0 shrink-0 px-[clamp(8px,4%,32px)] pb-4">
       <div className="relative mx-auto w-full max-w-[760px]">
-      {/* Slash Command Menu */}
-      {filteredSlash.length > 0 && (
-        <div
-          style={{ boxShadow: "var(--shadow-popover)" }}
-          className="absolute right-0 bottom-full left-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5"
-        >
-          <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-            {t.composer.commandsHeader}
-          </div>
-          {filteredSlash.map((item, idx) => (
-            <button
-              key={item.cmd}
-              type="button"
-              onMouseDown={(e) => {
-                e.preventDefault();
-                applySlash(item.cmd);
-              }}
-              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-[12.5px] transition ${
-                idx === slashIndex
-                  ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
-                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                <Terminal className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                <span className="font-mono font-medium text-[var(--text-primary)]">
-                  {item.cmd}
-                </span>
-                <span className="text-[var(--text-muted)]">· {item.title}</span>
-              </div>
-              <span className="hidden text-[11.5px] text-[var(--text-muted)] sm:inline">
-                {item.desc}
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {/* @ File Mention Menu */}
-      {mentionQuery !== null && (
-        <div
-          style={{ boxShadow: "var(--shadow-popover)" }}
-          className="absolute right-0 bottom-full left-0 z-30 mb-2 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5"
-        >
-          <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-            {t.composer.mentionHeader} {mentionQuery ? `— "${mentionQuery}"` : ""}
-          </div>
-          {mentionResults.length > 0 ? (
-            mentionResults.map((entry, idx) => (
-              <button
-                key={entry.path}
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  applyMention(entry);
-                }}
-                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition ${
-                  idx === mentionIndex
-                    ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                }`}
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                  <span className="truncate font-medium text-[var(--text-primary)]">
-                    {entry.name}
-                  </span>
-                </div>
-                <span className="ml-3 truncate font-mono text-[11px] text-[var(--text-muted)]">
-                  {entry.path}
-                </span>
-              </button>
-            ))
-          ) : (
-            <div className="px-2.5 py-2 text-[12px] text-[var(--text-muted)]">
-              {t.composer.noMatchingFiles}
-            </div>
-          )}
-        </div>
-      )}
-
+      <div className="max-h-[33vh] overflow-y-auto">
       {/* Pinned Current Goal / Plan Dock (always visible above Composer whenever goals exist) */}
       {activePlan.length > 0 && (
-        <PinnedGoalDock steps={activePlan} isZh={isZh} isRunning={isActivelyRunning} className="mb-2" />
-      )}
-
-      {/* Resumable Snapshot Bar (shown when paused by user or interrupted; resumes silently without sending a chat message) */}
-      {!isBusy && resumableInfo && (
-        <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px]">
-          <span className="truncate text-[var(--text-secondary)]">
-            {resumableInfo.stopReason === "user_paused"
-              ? isZh
-                ? "任务已手动暂停（已保存执行快照）"
-                : "Task paused by user (snapshot saved)"
-              : isZh
-                ? "任务因进程关闭中断（可从快照恢复）"
-                : "Task interrupted by shutdown (snapshot available)"}
-            {resumableInfo.planProgress !== "none" && (
-              <span className="ml-1.5 font-mono text-[11px] text-[var(--text-muted)]">
-                · {resumableInfo.planProgress}
-              </span>
-            )}
-          </span>
-          <button
-            type="button"
-            onClick={() => void resumeActiveSession()}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-fg)] transition hover:opacity-90"
-          >
-            <Play className="h-3 w-3 fill-current" />
-            <span>{isZh ? "继续执行" : "Resume"}</span>
-          </button>
-        </div>
+        <PinnedGoalDock steps={activePlan} isZh={isZh} isRunning={isActivelyRunning} waitingApproval={activeConv?.status === "waiting_approval"} className="mb-2" />
       )}
 
       {/* Running Tasks Tray (only visible when active commands / MCP / subagents are running) */}
@@ -490,7 +381,7 @@ export const Composer: React.FC = () => {
               return (
                 <div
                   key={task.id}
-                  className="inline-flex max-w-[340px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[var(--text-secondary)]"
+                  className="inline-flex max-w-[min(340px,100%)] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[var(--text-secondary)]"
                 >
                   <button
                     type="button"
@@ -532,10 +423,10 @@ export const Composer: React.FC = () => {
                     type="button"
                     onClick={() => void cancelTask(task.id)}
                     title={isZh ? "停止该任务" : "Stop this task"}
-                    className="ml-0.5 inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
+                    aria-label={`${isZh ? "停止" : "Stop"} ${task.label}`}
+                    className="ml-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
                   >
                     <Square className="h-2.5 w-2.5 fill-current" />
-                    <span>{isZh ? "停止" : "Stop"}</span>
                   </button>
                 </div>
               );
@@ -547,9 +438,11 @@ export const Composer: React.FC = () => {
               onClick={() => {
                 for (const tk of sessionTasks) void cancelTask(tk.id);
               }}
-              className="shrink-0 rounded-md px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
+              title={isZh ? "全部停止" : "Stop all"}
+              aria-label={isZh ? "全部停止" : "Stop all"}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] text-[var(--text-muted)] transition hover:border-rose-500/30 hover:bg-rose-500/15 hover:text-rose-400"
             >
-              {isZh ? "全部停止" : "Stop all"}
+              <Square className="h-2.5 w-2.5 fill-current" />
             </button>
           )}
         </div>
@@ -563,20 +456,46 @@ export const Composer: React.FC = () => {
               {pendingInterjections.map((item) => (
                 <div
                   key={item.id}
-                  className="flex min-w-0 items-center gap-2 text-[12px]"
+                  className="flex min-w-0 items-center justify-between gap-2 text-[12px]"
                 >
-                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500 dark:bg-amber-400" />
-                    <span>{isZh ? "插队待注入" : "Steering next"}</span>
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-[var(--text-primary)]">
-                    {item.prompt}
-                  </span>
-                  {item.attachments.length > 0 && (
-                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
-                      +{item.attachments.length}
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500 dark:bg-amber-400" />
+                      <span>{isZh ? "插队待注入" : "Steering next"}</span>
                     </span>
-                  )}
+                    <span className="min-w-0 flex-1 truncate text-[var(--text-primary)]">
+                      {item.prompt}
+                    </span>
+                    {item.attachments.length > 0 && (
+                      <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
+                        +{item.attachments.length}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void editPendingInterjection(activeConversationId, item.id);
+                        textareaRef.current?.focus();
+                      }}
+                      title={isZh ? "取消插队并放回输入框编辑" : "Cancel steer & edit in composer"}
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void cancelPendingInterjection(activeConversationId, item.id)
+                      }
+                      title={isZh ? "取消插队" : "Cancel steering"}
+                      aria-label={isZh ? "取消插队" : "Cancel steering"}
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -592,7 +511,11 @@ export const Composer: React.FC = () => {
                       ? `排队待发 (${queuedItems.length})`
                       : `Queued (${queuedItems.length})`}
                   </span>
-                  {isBusy && (
+                  {queuedItems.some(item => item.held) ? (
+                    <span className="text-[11px] font-normal text-[var(--text-muted)]">
+                      · {isZh ? "已暂停" : "Paused"}
+                    </span>
+                  ) : isBusy && (
                     <span className="text-[11px] font-normal text-[var(--text-muted)]">
                       · {isZh ? "当前任务结束后自动发送" : "Auto-sends after current run"}
                     </span>
@@ -631,7 +554,7 @@ export const Composer: React.FC = () => {
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
-                      {isBusy && (
+                      {isBusy && !/^\/compact\b/i.test(item.prompt) && (
                         <button
                           type="button"
                           onClick={() =>
@@ -676,6 +599,89 @@ export const Composer: React.FC = () => {
         </div>
       )}
 
+      </div>
+      <div className="relative">
+      {/* Slash Command Menu */}
+      {filteredSlash.length > 0 && (
+        <div
+          style={{ boxShadow: "var(--shadow-popover)" }}
+          className="absolute right-0 bottom-full left-0 z-30 mb-2 max-h-[34vh] overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5"
+        >
+          <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+            {t.composer.commandsHeader}
+          </div>
+          {filteredSlash.map((item, idx) => (
+            <button
+              key={item.cmd}
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                applySlash(item.cmd);
+              }}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-[12.5px] transition ${
+                idx === slashIndex
+                  ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <Terminal className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <span className="font-mono font-medium text-[var(--text-primary)]">
+                  {item.cmd}
+                </span>
+                <span className="text-[var(--text-muted)]">· {item.title}</span>
+              </div>
+              <span className="hidden text-[11.5px] text-[var(--text-muted)] sm:inline">
+                {item.desc}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* @ File Mention Menu */}
+      {mentionQuery !== null && (
+        <div
+          style={{ boxShadow: "var(--shadow-popover)" }}
+          className="absolute right-0 bottom-full left-0 z-30 mb-2 max-h-[34vh] overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5"
+        >
+          <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+            {t.composer.mentionHeader} {mentionQuery ? `— "${mentionQuery}"` : ""}
+          </div>
+          {mentionResults.length > 0 ? (
+            mentionResults.map((entry, idx) => (
+              <button
+                key={entry.path}
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  applyMention(entry);
+                }}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition ${
+                  idx === mentionIndex
+                    ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                }`}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                  <span className="truncate font-medium text-[var(--text-primary)]">
+                    {entry.name}
+                  </span>
+                </div>
+                <span className="ml-3 truncate font-mono text-[11px] text-[var(--text-muted)]">
+                  {entry.path}
+                </span>
+              </button>
+            ))
+          ) : (
+            <div className="px-2.5 py-2 text-[12px] text-[var(--text-muted)]">
+              {mentionReady ? t.composer.noMatchingFiles : isZh ? "正在搜索文件…" : "Searching files…"}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Main Composer Box */}
       <div
         style={{ boxShadow: "var(--shadow-composer)" }}
@@ -686,7 +692,7 @@ export const Composer: React.FC = () => {
         }`}
       >
         {attachments.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-2.5">
+          <div className="flex max-h-[10vh] flex-wrap items-center gap-1.5 overflow-y-auto px-3.5 pt-2.5">
             {attachments.map((att) => (
               <span
                 key={att.id}
@@ -711,6 +717,7 @@ export const Composer: React.FC = () => {
           rows={1}
           value={composerDraft}
           onChange={(e) => {
+            setMentionDismissed(false);
             setComposerDraft(e.target.value);
             setSlashIndex(0);
           }}
@@ -731,11 +738,11 @@ export const Composer: React.FC = () => {
                 : "Running: Enter to queue, ⌘↵ to steer mid-run..."
               : t.composer.placeholder
           }
-          className="w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+          className="max-h-[min(200px,20vh)] w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
         />
 
         <div className="relative flex flex-wrap items-center justify-between gap-2 px-2.5 pt-0.5 pb-2.5">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+          <div className="flex min-w-0 basis-full flex-wrap items-center gap-1 @xl:flex-1">
             <button
               type="button"
               onClick={handleAttachClick}
@@ -746,7 +753,7 @@ export const Composer: React.FC = () => {
             </button>
 
             {/* Mode Selector */}
-            <div className="relative" onClick={(e) => e.stopPropagation()}>
+            <div className="@xl:relative" onClick={(e) => e.stopPropagation()}>
               <button
                 type="button"
                 onClick={() => setOpenMenu(openMenu === "mode" ? null : "mode")}
@@ -760,7 +767,7 @@ export const Composer: React.FC = () => {
               {openMenu === "mode" && (
                 <div
                   style={{ boxShadow: "var(--shadow-popover)" }}
-                  className="absolute bottom-full left-0 z-30 mb-1.5 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
+                  className="absolute bottom-full left-0 z-30 mb-1.5 max-w-full @xl:max-w-none w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
                 >
                   {(["planning", "fast", "auto"] as AgentMode[]).map((m) => {
                     const meta = t.composer.modes[m];
@@ -797,7 +804,7 @@ export const Composer: React.FC = () => {
             </div>
 
             {/* Permission Mode Selector (Full Access / Auto Approve / Manual) */}
-            <div className="relative" onClick={(e) => e.stopPropagation()}>
+            <div className="@xl:relative" onClick={(e) => e.stopPropagation()}>
               {(() => {
                 const autoApprove = agentConfig?.autoApprove ?? true;
                 const fullAccess = agentConfig?.fullAccess ?? true;
@@ -837,7 +844,7 @@ export const Composer: React.FC = () => {
                     {openMenu === "permission" && (
                       <div
                         style={{ boxShadow: "var(--shadow-popover)" }}
-                        className="absolute bottom-full left-0 z-30 mb-1.5 w-64 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
+                        className="absolute bottom-full left-0 z-30 mb-1.5 max-w-full @xl:max-w-none w-64 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
                       >
                         {(
                           [
@@ -902,7 +909,7 @@ export const Composer: React.FC = () => {
             </div>
 
             {/* Thinking Mode Selector */}
-            <div className="relative" onClick={(e) => e.stopPropagation()}>
+            <div className="@xl:relative" onClick={(e) => e.stopPropagation()}>
               {(() => {
                 const thinkingOn = agentConfig?.thinkingEnabled ?? true;
                 const effort: ThinkingEffort = agentConfig?.thinkingEffort ?? "medium";
@@ -948,7 +955,7 @@ export const Composer: React.FC = () => {
                     {openMenu === "thinking" && (
                       <div
                         style={{ boxShadow: "var(--shadow-popover)" }}
-                        className="absolute bottom-full left-0 z-30 mb-1.5 w-52 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
+                        className="absolute bottom-full left-0 z-30 mb-1.5 max-w-full @xl:max-w-none w-52 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
                       >
                         {(
                           [
@@ -1034,7 +1041,7 @@ export const Composer: React.FC = () => {
                 onClick={() => setOpenMenu(openMenu === "model" ? null : "model")}
                 className="inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span className="max-w-[200px] truncate font-mono text-[11.5px]">
+                <span className="max-w-[min(200px,65cqw)] truncate font-mono text-[11.5px]">
                   {activeModelDisplay
                     ? activeModelDisplay.modelId
                     : isZh
@@ -1124,7 +1131,14 @@ export const Composer: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div
+            className="ml-auto flex shrink-0 items-center gap-1.5"
+            onClickCapture={(event) => {
+              // These controls replace each other under the pointer. A double
+              // click on Stop must never send a draft or start Resume.
+              if (event.detail > 1) event.stopPropagation();
+            }}
+          >
             {isBusy ? (
               <>
                 {composerDraft.trim() && (
@@ -1158,11 +1172,49 @@ export const Composer: React.FC = () => {
                   onClick={() => void cancelActiveRun()}
                   title={t.composer.stopRun}
                   aria-label={t.composer.stopRun}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-2.5 text-[11.5px] font-medium text-[var(--accent-fg)] transition hover:opacity-85"
+                  className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--text-primary)] text-[var(--accent-fg)] transition hover:opacity-85"
                 >
                   <Square className="h-2.5 w-2.5 fill-current" />
-                  <span>{isZh ? "停止" : "Stop"}</span>
                 </button>
+              </>
+            ) : resumableInfo ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void resumeActiveSession()}
+                  title={
+                    resumableInfo.stopReason === "error"
+                      ? isZh
+                        ? "继续执行（从上次中断快照重试）"
+                        : "Resume from snapshot"
+                      : resumableInfo.planProgress !== "none"
+                        ? isZh
+                          ? `继续执行 (${resumableInfo.planProgress})`
+                          : `Resume (${resumableInfo.planProgress})`
+                        : isZh
+                          ? "继续执行"
+                          : "Resume"
+                  }
+                  aria-label={isZh ? "继续执行" : "Resume"}
+                  className={
+                    composerDraft.trim()
+                      ? "flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-primary)] transition hover:bg-[var(--bg-active)]"
+                      : "flex h-7 w-7 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-fg)] transition hover:opacity-90"
+                  }
+                >
+                  <Play className="h-3 w-3 translate-x-[0.5px] fill-current" />
+                </button>
+                {composerDraft.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => void sendPrompt()}
+                    title={t.composer.sendMessage}
+                    aria-label={t.composer.sendMessage}
+                    className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-fg)] transition hover:opacity-90"
+                  >
+                    <ArrowUp className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </>
             ) : (
               <button
@@ -1178,6 +1230,7 @@ export const Composer: React.FC = () => {
             )}
           </div>
         </div>
+      </div>
       </div>
       </div>
     </div>

@@ -263,17 +263,18 @@ export const ChatStage: React.FC = () => {
     programmaticScrollUntilRef.current = Date.now() + 150;
     if (!el || isEmpty) return;
     el.scrollTop = el.scrollHeight;
+    prevScrollTopRef.current = el.scrollTop;
     setShowJumpDown(false);
     if (turns.length > 0) {
       setActiveTurnId(turns[turns.length - 1].id);
     }
     const raf1 = requestAnimationFrame(() => {
-      if (scrollRef.current) {
+      if (scrollRef.current && isPinnedToBottomRef.current) {
         scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
       }
     });
     const raf2 = setTimeout(() => {
-      if (scrollRef.current) {
+      if (scrollRef.current && isPinnedToBottomRef.current) {
         scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
       }
     }, 60);
@@ -282,6 +283,23 @@ export const ChatStage: React.FC = () => {
       clearTimeout(raf2);
     };
   }, [activeConversationId, isEmpty]);
+
+  // The queue, editor, and side panels can resize the viewport without new tokens.
+  // Keep the latest output in view unless the reader has scrolled back.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const resize = new ResizeObserver(() => {
+      if (isPinnedToBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+        prevScrollTopRef.current = el.scrollTop;
+      }
+      setShowJumpDown(el.scrollHeight - el.scrollTop - el.clientHeight > 180);
+      updateActiveTurnFromScroll();
+    });
+    resize.observe(el);
+    return () => resize.disconnect();
+  }, [isEmpty, updateActiveTurnFromScroll]);
 
   // Immediately scroll all the way to the bottom whenever the user sends a new message
   useLayoutEffect(() => {
@@ -340,7 +358,10 @@ export const ChatStage: React.FC = () => {
     prevScrollTopRef.current = curTop;
 
     const dist = el.scrollHeight - curTop - el.clientHeight;
-    if (scrolledUp) {
+    if (dist <= 2) {
+      // A shrinking queue can clamp scrollTop upward even while pinned.
+      isPinnedToBottomRef.current = true;
+    } else if (scrolledUp) {
       // Any upward scroll (wheel, scrollbar thumb drag, trackpad, PageUp) immediately disengages auto-pin
       programmaticScrollUntilRef.current = 0;
       isPinnedToBottomRef.current = false;
@@ -355,7 +376,7 @@ export const ChatStage: React.FC = () => {
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     // Immediate disengagement if the user intentionally scrolls upward
-    if (e.deltaY < 0) {
+    if (e.deltaY < 0 && e.currentTarget.scrollTop > 0) {
       programmaticScrollUntilRef.current = 0;
       isPinnedToBottomRef.current = false;
     }
@@ -413,6 +434,8 @@ export const ChatStage: React.FC = () => {
 
           <div
             ref={scrollRef}
+            role="region"
+            aria-label={isZh ? "对话记录" : "Conversation history"}
             onScroll={handleScroll}
             onWheel={handleWheel}
             className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-6 py-6 sm:px-8"
@@ -426,7 +449,8 @@ export const ChatStage: React.FC = () => {
                 <div
                   key={msg.id}
                   ref={(el) => {
-                    messageNodeRefs.current[msg.id] = el;
+                    if (el) messageNodeRefs.current[msg.id] = el;
+                    else delete messageNodeRefs.current[msg.id];
                   }}
                   className="min-w-0 scroll-mt-4"
                 >

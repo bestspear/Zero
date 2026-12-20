@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Folder,
   Loader2,
@@ -10,6 +10,7 @@ import {
   Square,
 } from "lucide-react";
 import { isMacDesktop } from "../services/desktopBridge";
+import { backgroundActivity } from "../store/conversationActivity";
 import { useAppStore, useI18n } from "../store/useAppStore";
 
 export const TopBar: React.FC = () => {
@@ -26,8 +27,25 @@ export const TopBar: React.FC = () => {
   const workspace = useAppStore((s) => s.workspace);
   const conversations = useAppStore((s) => s.conversations);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
+  const runningTasks = useAppStore((s) => s.runningTasks);
+  const subagents = useAppStore((s) => s.subagentsById);
+  const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
 
   const activeConv = conversations.find((c) => c.id === activeConversationId);
+  const activity = useMemo(() => backgroundActivity(runningTasks, subagents), [runningTasks, subagents]);
+  const waitingSubagentId = activity.waitingApproval.get(activeConversationId);
+  const primaryWaiting = activeConv?.status === "waiting_approval";
+  const hasActivity = activeConv && (activeConv.status !== "idle" || activity.running.has(activeConv.id));
+  const isZh = locale === "zh-CN";
+  const showApproval = () => {
+    const sessionId = primaryWaiting ? activeConversationId : waitingSubagentId;
+    if (!sessionId) return;
+    if (!primaryWaiting) openSubagentInSidePane(sessionId);
+    requestAnimationFrame(() => {
+      document.querySelector(`[data-pending-approval="${CSS.escape(sessionId)}"]`)
+        ?.scrollIntoView({ block: "center" });
+    });
+  };
   const [editingTitle, setEditingTitle] = useState(false);
   const [draft, setDraft] = useState("");
 
@@ -51,7 +69,7 @@ export const TopBar: React.FC = () => {
   return (
     <header
       data-tauri-drag-region
-      className={`flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] pr-3 ${
+      className={`@container flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] pr-3 ${
         sidebarOpen ? "pl-3.5" : isMacDesktop() ? "pl-[76px]" : "pl-3"
       }`}
     >
@@ -106,40 +124,48 @@ export const TopBar: React.FC = () => {
         <button
           type="button"
           onClick={() => setSidePaneTab("files")}
-          className="hidden shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] lg:inline-flex"
+          className="hidden shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] @[680px]:inline-flex"
         >
           <Folder className="h-3 w-3" />
           <span className="max-w-[120px] truncate">{workspace.name}</span>
         </button>
       </div>
 
-      {/* Center: Live Focus Status Pill + Quick Stop (only when actually running or waiting_approval) */}
-      {(activeConv?.status === "running" ||
-        activeConv?.status === "waiting_approval") && (
-        <div className="no-drag hidden max-w-[340px] shrink-0 items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] py-0.5 pr-1 pl-2.5 text-[11.5px] text-[var(--text-secondary)] sm:flex">
-          {activeConv?.status === "waiting_approval" ? (
-            <PauseCircle className="h-3 w-3 shrink-0 text-amber-500 dark:text-amber-400" />
+      {/* Background commands can outlive the foreground turn. Always keep Stop reachable. */}
+      {hasActivity && (
+        <div className="no-drag flex max-w-[min(340px,64%)] shrink-0 items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] py-0.5 pr-1 pl-2.5 text-[11.5px] text-[var(--text-secondary)]">
+          {primaryWaiting || waitingSubagentId ? (
+            <button
+              type="button"
+              onClick={showApproval}
+              className="inline-flex min-w-0 items-center gap-1.5 text-amber-700 hover:underline dark:text-amber-400"
+            >
+              <PauseCircle className="h-3 w-3 shrink-0" />
+              <span className="truncate">
+                {primaryWaiting
+                  ? isZh ? "查看待审批操作" : "Review approval"
+                  : isZh ? "子 Agent 待审批" : "Review subagent approval"}
+              </span>
+            </button>
           ) : (
-            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--text-muted)]" />
+            <>
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--text-muted)]" />
+              <span className="truncate" title={activeConv.liveFocus}>
+                {activeConv.status === "idle"
+                  ? isZh ? "后台任务运行中" : "Background tasks running"
+                  : activeConv.liveFocus || (isZh ? "任务执行中..." : "Running...")}
+              </span>
+            </>
           )}
-          <span className="truncate">
-            {activeConv?.liveFocus ||
-              (activeConv?.status === "waiting_approval"
-                ? locale === "zh-CN"
-                  ? "等待审批..."
-                  : "Waiting for approval..."
-                : locale === "zh-CN"
-                  ? "任务执行中..."
-                  : "Running...")}
-          </span>
           <button
+            key={activeConv.id}
             type="button"
             onClick={() => void cancelActiveRun()}
             title={t.composer.stopRun}
-            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-rose-500/20 hover:text-rose-400"
+            aria-label={t.composer.stopRun}
+            className="no-drag flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--bg-elevated)] text-[var(--text-primary)] transition hover:bg-rose-500/20 hover:text-rose-400"
           >
             <Square className="h-2.5 w-2.5 fill-current" />
-            <span>{locale === "zh-CN" ? "停止" : "Stop"}</span>
           </button>
         </div>
       )}

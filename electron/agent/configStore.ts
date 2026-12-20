@@ -3,6 +3,7 @@ import path from "node:path";
 import type { AgentConfig, ProviderConfig, ResolvedLlmConfig } from "./types";
 
 export const MAX_CONTEXT_WINDOW_TOKENS = 1_000_000;
+export const CURRENT_CONFIG_SCHEMA_VERSION = 2;
 
 const LEGACY_RESTRICTIVE_CONSTRAINT =
   "所有文件读写与命令执行必须限定在当前项目工作区内，破坏性操作前必须明确确认。";
@@ -14,6 +15,7 @@ export const DEFAULT_HARD_CONSTRAINTS: string[] = [
 ];
 
 export const DEFAULT_AGENT_CONFIG: AgentConfig = {
+  schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
   providers: [],
   activeProviderId: null,
   activeModelId: null,
@@ -56,12 +58,70 @@ export class ConfigStore {
         model?: string;
       };
 
-      let providers: ProviderConfig[] = Array.isArray(raw.providers) ? raw.providers : [];
-      let activeProviderId: string | null = raw.activeProviderId ?? null;
-      let activeModelId: string | null = raw.activeModelId ?? null;
+      let needsMigrationPersist = false;
+      const rawVersion = typeof raw.schemaVersion === "number" ? raw.schemaVersion : 0;
+      if (rawVersion < CURRENT_CONFIG_SCHEMA_VERSION) {
+        needsMigrationPersist = true;
+      }
 
-      // Seamless migration if user saved legacy config
+      const VALID_PROTOCOLS = new Set(["openai", "anthropic", "gemini", "ollama"]);
+      let providers: ProviderConfig[] = [];
+      if (Array.isArray(raw.providers)) {
+        for (const rawProv of raw.providers) {
+          if (!rawProv || typeof rawProv !== "object" || typeof rawProv.id !== "string" || !rawProv.id.trim()) {
+            needsMigrationPersist = true;
+            continue;
+          }
+          const protocol = VALID_PROTOCOLS.has(String(rawProv.protocol))
+            ? rawProv.protocol
+            : "openai";
+          const seenModelIds = new Set<string>();
+          const models = Array.isArray(rawProv.models)
+            ? rawProv.models
+                .filter((m): m is ProviderConfig["models"][number] => Boolean(m && typeof m === "object" && typeof m.id === "string" && m.id.trim()))
+                .filter((m) => {
+                  if (seenModelIds.has(m.id.trim())) {
+                    needsMigrationPersist = true;
+                    return false;
+                  }
+                  seenModelIds.add(m.id.trim());
+                  return true;
+                })
+                .map((m) => ({
+                  id: m.id.trim(),
+                  name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : m.id.trim(),
+                  enabled: m.enabled !== false,
+                  ...(typeof m.contextWindowTokens === "number" &&
+                  Number.isFinite(m.contextWindowTokens) &&
+                  m.contextWindowTokens >= 4096
+                    ? { contextWindowTokens: Math.min(MAX_CONTEXT_WINDOW_TOKENS, Math.round(m.contextWindowTokens)) }
+                    : {}),
+                }))
+            : [];
+          providers.push({
+            id: rawProv.id.trim(),
+            name: typeof rawProv.name === "string" && rawProv.name.trim() ? rawProv.name.trim() : rawProv.id.trim(),
+            protocol,
+            baseUrl: typeof rawProv.baseUrl === "string" ? rawProv.baseUrl : "",
+            apiKey: typeof rawProv.apiKey === "string" ? rawProv.apiKey : "",
+            enabled: rawProv.enabled !== false,
+            models,
+            ...(typeof rawProv.lastFetchedAt === "number" ? { lastFetchedAt: rawProv.lastFetchedAt } : {}),
+          });
+        }
+      }
+      let activeProviderId: string | null =
+        typeof raw.activeProviderId === "string" && raw.activeProviderId.trim()
+          ? raw.activeProviderId.trim()
+          : null;
+      let activeModelId: string | null =
+        typeof raw.activeModelId === "string" && raw.activeModelId.trim()
+          ? raw.activeModelId.trim()
+          : null;
+
+      // Seamless migration if user saved legacy single-provider config
       if (providers.length === 0 && raw.provider && (raw.apiKey || raw.provider === "ollama")) {
+        needsMigrationPersist = true;
         const migratedId = `prov-${raw.provider}`;
         const modelId = raw.model || "gpt-4.1";
         providers = [
@@ -79,7 +139,29 @@ export class ConfigStore {
         activeModelId = modelId;
       }
 
-      return {
+      // Repair stale/deleted activeProviderId / activeModelId after upgrades or provider edits
+      const activeProv = activeProviderId
+        ? providers.find((p) => p.id === activeProviderId && p.enabled && p.models.some((m) => m.enabled))
+        : undefined;
+      if (!activeProv) {
+        const fallbackProv = providers.find((p) => p.enabled && p.models.some((m) => m.enabled));
+        const nextProvId = fallbackProv?.id ?? null;
+        const nextModId = fallbackProv?.models.find((m) => m.enabled)?.id ?? null;
+        if (nextProvId !== activeProviderId || nextModId !== activeModelId) {
+          needsMigrationPersist = true;
+          activeProviderId = nextProvId;
+          activeModelId = nextModId;
+        }
+      } else if (!activeModelId || !activeProv.models.some((m) => m.id === activeModelId && m.enabled)) {
+        const nextModId = activeProv.models.find((m) => m.enabled)?.id ?? null;
+        if (nextModId !== activeModelId) {
+          needsMigrationPersist = true;
+          activeModelId = nextModId;
+        }
+      }
+
+      const migrated: AgentConfig = {
+        schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
         providers,
         activeProviderId,
         activeModelId,
@@ -128,13 +210,25 @@ export class ConfigStore {
           typeof raw.fullAccess === "boolean"
             ? raw.fullAccess
             : DEFAULT_AGENT_CONFIG.fullAccess,
-        hardConstraints:
-          Array.isArray(raw.hardConstraints) && raw.hardConstraints.length > 0
+        hardConstraints: (() => {
+          const filtered = Array.isArray(raw.hardConstraints)
             ? raw.hardConstraints
                 .map((s) => String(s).trim())
                 .filter((s) => Boolean(s) && s !== LEGACY_RESTRICTIVE_CONSTRAINT)
-            : [...DEFAULT_HARD_CONSTRAINTS],
+            : [];
+          return filtered.length > 0 ? filtered : [...DEFAULT_HARD_CONSTRAINTS];
+        })(),
       };
+      if (needsMigrationPersist) {
+        try {
+          const tmpPath = `${this.filePath}.tmp`;
+          fs.writeFileSync(tmpPath, JSON.stringify(migrated, null, 2), "utf8");
+          fs.renameSync(tmpPath, this.filePath);
+        } catch {
+          // ignore migration persist error; in-memory config is still clean
+        }
+      }
+      return migrated;
     } catch {
       try {
         if (fs.existsSync(this.filePath)) {
@@ -316,7 +410,10 @@ export class ConfigStore {
 
     // If modelId was explicitly requested WITHOUT an explicit providerId (or that provider is gone),
     // find an enabled provider owning that enabled model.
-    if (override?.modelId && (!override.providerId || !prov)) {
+    if (
+      override?.modelId &&
+      (!prov || (!override.providerId && !prov.models.some((m) => m.enabled && m.id === override.modelId)))
+    ) {
       const owner = this.config.providers.find(
         (p) => p.enabled && p.models.some((m) => m.id === override.modelId && m.enabled)
       );

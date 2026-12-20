@@ -1,0 +1,801 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { after, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { build } from "esbuild";
+
+const bundleDir = mkdtempSync(join(tmpdir(), "zero-runtime-"));
+const outfile = join(bundleDir, "runtime.cjs");
+after(() => rmSync(bundleDir, { recursive: true, force: true }));
+await build({
+  stdin: {
+    contents:
+      [
+        "agentLoop",
+        "configStore",
+        "coreTools",
+        "sessionStore",
+        "skillStore",
+        "taskManager",
+        "messageSanitizer",
+        "mcpManager",
+      ]
+        .map((file) => `export * from "./${file}.ts";`)
+        .join("\n") + '\nexport { AgentBridge } from "../agentBridge.ts"; export { app } from "electron";',
+    resolveDir: resolve("electron/agent"),
+  },
+  bundle: true,
+  platform: "node",
+  outfile,
+  plugins: [
+    {
+      name: "isolated-electron",
+      setup(builder) {
+        builder.onResolve({ filter: /^electron$/ }, () => ({ path: "electron", namespace: "mock" }));
+        builder.onLoad({ filter: /.*/, namespace: "mock" }, () => ({ contents: "export const app = {}" }));
+      },
+    },
+  ],
+});
+const {
+  AgentBridge,
+  app,
+  AgentLoopEngine,
+  ConfigStore,
+  McpManager,
+  SessionStore,
+  SkillStore,
+  TaskManager,
+  executeCoreTool,
+  validateMessageProtocol,
+} = createRequire(import.meta.url)(outfile);
+
+const posixOnly = { skip: process.platform === "win32" };
+const textReply = (content) => ({ content });
+const calls = (...items) => ({
+  content: "",
+  tool_calls: items.map(([name, args], i) => ({
+    id: "call-" + i,
+    type: "function",
+    function: { name, arguments: JSON.stringify(args) },
+  })),
+});
+
+async function until(check, message, timeout = 3000) {
+  const end = Date.now() + timeout;
+  while (!check()) {
+    if (Date.now() > end) assert.fail(message);
+    await delay(10);
+  }
+}
+
+// Scripted loopback responses allow exact timing of Stop, resume and steering.
+// An omitted response holds a real stream open until the client aborts.
+async function setup(t, replies = []) {
+  const dir = mkdtempSync(join(tmpdir(), "zero-agent-test-"));
+  const requests = [],
+    events = [],
+    callbacks = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const next = replies.shift();
+    const payload = JSON.parse(body);
+    const reply = typeof next === "function" ? next(payload) : next;
+    requests.push({ body: payload, res });
+    if (reply?.error) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(reply));
+    } else if (reply) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: reply }] }));
+    } else {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n');
+    }
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const sessionStore = new SessionStore(dir);
+  const configStore = new ConfigStore(dir);
+  configStore.upsertProvider({
+    id: "mock",
+    name: "mock",
+    protocol: "openai",
+    enabled: true,
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: "test",
+    models: [{ id: "test", name: "test", enabled: true }],
+  });
+  configStore.updateConfig({ autoApprove: true, fullAccess: false, thinkingEnabled: false });
+  const taskManager = new TaskManager((event) => callbacks.push(event));
+  const deps = {
+    sessionStore,
+    configStore,
+    taskManager,
+    skillStore: new SkillStore(dir),
+    mcpManager: new McpManager(dir),
+    browserEngine: {},
+  };
+  const engine = new AgentLoopEngine(deps);
+  const hooks = {
+    emit: (ev) => events.push(ev),
+    requestApproval: async () => "rejected",
+    onSkillsChanged() {},
+  };
+  const run = (conversationId = "main", runId = "r", prompt = "start") =>
+    engine.run(
+      {
+        conversationId,
+        runId,
+        prompt,
+        mode: "auto",
+        workspacePath: dir,
+        locale: "en-US",
+      },
+      hooks
+    );
+  const steer = (id) => {
+    sessionStore.enqueueInterjection("main", { id, prompt: "steer " + id, createdAt: Date.now() });
+    engine.notifySessionInterjection("main");
+  };
+  const bridges = [];
+  function openBridge(browser = {}) {
+    app.getPath = () => dir;
+    const bridge = new AgentBridge(
+      {
+        isDestroyed: () => false,
+        webContents: {
+          on() {},
+          send(channel, event) {
+            if (channel === "agent://event") events.push(event);
+          },
+        },
+      },
+      browser
+    );
+    bridge.updateConfig(configStore.getConfig());
+    bridges.push(bridge);
+    return bridge;
+  }
+  t.after(async () => {
+    for (const bridge of bridges) bridge.dispose();
+    engine.prepareShutdown();
+    taskManager.disposeAll();
+    deps.mcpManager.disposeAll();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+    await delay(10);
+    sessionStore.flushSync();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { ...deps, dir, run, engine, events, requests, callbacks, hooks, steer, openBridge };
+}
+
+test("Stop during SSE is immediately resumable, doesn't cancel other sessions or restart on reload", async (t) => {
+  const { engine, run, events, hooks, sessionStore, dir, requests } = await setup(t, [
+    null,
+    null,
+    textReply("resumed"),
+  ]);
+  const first = run();
+  const other = run("other", "other-run");
+  await until(() => events.filter((e) => e.type === "text_delta").length === 2, "streams did not start");
+  engine.cancelSession("main", "other-run");
+  assert.equal(engine.isSessionRunning("main"), false);
+  assert.deepEqual(engine.listActiveRuns(), [{ conversationId: "other", runId: "other-run" }]);
+  sessionStore.flushSync();
+  const reloaded = new SessionStore(dir);
+  reloaded.markRunningAsInterrupted();
+  assert.equal(reloaded.listResumableSessions().find((s) => s.id === "main").canAutoResume, false);
+  const resumed = engine.resumeFromSnapshot(
+    { conversationId: "main", runId: "again", reason: "user_resume" },
+    hooks
+  );
+  await until(() => events.some((e) => e.runId === "again" && e.type === "run_completed"), "resume missed");
+  await Promise.all([first, resumed]);
+  assert.equal(sessionStore.get("main").lastOutput, "resumed");
+  assert.equal(sessionStore.get("main").middleMessages.filter((m) => m.role === "user").length, 1);
+  assert.match(JSON.stringify(requests[2].body), /Snapshot Resume/);
+  assert.equal(requests[2].body.messages.filter((m) => m.content === "partial").length, 1);
+  assert.deepEqual(validateMessageProtocol(sessionStore.get("main").middleMessages), []);
+  engine.cancel("other-run");
+  await other;
+});
+
+test("rapid Stop and Send ignores old terminal events while a new run is active", async (t) => {
+  const { engine, run, events, sessionStore } = await setup(t, [null, textReply("fresh")]);
+  const old = run();
+  await until(() => events.some((e) => e.type === "text_delta"), "no text");
+  engine.cancelSession("main");
+  const fresh = run("main", "second", "new input");
+  await Promise.all([old, fresh]);
+  assert.equal(sessionStore.get("main").status, "idle");
+  assert.equal(sessionStore.get("main").lastOutput, "fresh");
+  assert.equal(events.at(-1).runId, "second");
+  assert.deepEqual(engine.listActiveRuns(), []);
+});
+
+test("multiple steering messages interrupt stalled inference and chain run IDs in order", async (t) => {
+  const { engine, run, events, requests, sessionStore, steer } = await setup(t);
+  const pending = run();
+  await until(() => events.some((e) => e.type === "text_delta"), "no stream");
+  steer("one");
+  steer("two");
+  await until(() => requests.length === 2, "steering blocked on previous stream");
+  assert.deepEqual(
+    events.filter((e) => e.type === "interjection_absorbed").map((e) => [e.runId, e.continuationRunId]),
+    [
+      ["r", "r-int-1"],
+      ["r-int-1", "r-int-2"],
+    ]
+  );
+  assert.deepEqual(engine.listActiveRuns(), [{ conversationId: "main", runId: "r-int-2" }]);
+  const context = JSON.stringify(requests[1].body.messages);
+  for (const text of ["steer one", "steer two", "partial"]) assert.ok(context.includes(text));
+  engine.cancel("r");
+  await pending;
+  assert.equal(events.at(-1).type, "run_cancelled");
+  assert.equal(events.at(-1).runId, "r-int-2");
+  assert.equal(sessionStore.get("main").pendingInterjections.length, 0);
+});
+
+test("Stop while waiting for approval repairs tool history and a late approval cannot write", async (t) => {
+  const { hooks, configStore, engine, run, requests, sessionStore, dir } = await setup(t, [
+    calls(["fs", { action: "write", path: "late", content: "late" }]),
+    textReply("continued"),
+  ]);
+  let approve;
+  hooks.requestApproval = () =>
+    new Promise((done) => {
+      approve = done;
+    });
+  configStore.updateConfig({ autoApprove: false });
+  const pending = run();
+  await until(() => approve, "approval not requested");
+  engine.cancelSession("main");
+  await pending;
+  approve("approved");
+  assert.equal(sessionStore.get("main").status, "paused");
+  assert.deepEqual(validateMessageProtocol(sessionStore.get("main").middleMessages), []);
+  await engine.resumeFromSnapshot(
+    { conversationId: "main", runId: "resume", reason: "user_resume" },
+    hooks
+  );
+  assert.equal(existsSync(join(dir, "late")), false);
+  assert.match(JSON.stringify(requests[1].body), /Stopped by user/);
+});
+
+test(
+  "steering detaches an exec wait even with killOnTimeout and skips later stale writes",
+  posixOnly,
+  async (t) => {
+    const { run, steer, taskManager, dir, sessionStore, callbacks, requests } = await setup(t, [
+      calls(
+        ["exec", { command: "sleep 10", killOnTimeout: true }],
+        ["fs", { action: "write", path: "stale", content: "old" }]
+      ),
+      textReply("adjusted"),
+    ]);
+    const pending = run();
+    await until(() => taskManager.listRunningTasks().length, "command did not start");
+    steer("change");
+    await until(() => requests.length === 2, "wait did not detach");
+    await pending;
+    assert.equal(existsSync(join(dir, "stale")), false);
+    assert.deepEqual(validateMessageProtocol(sessionStore.get("main").middleMessages), []);
+    assert.equal(taskManager.listRunningTasks().length, 1);
+    const task = taskManager.listRunningTasks()[0];
+    assert.equal(taskManager.cancelTask(task.id), true);
+    await delay(20);
+    assert.deepEqual(callbacks, []);
+  }
+);
+
+test("blocking subagent detaches on steer and parent Stop cancels the whole tree", posixOnly, async (t) => {
+  const { run, steer, engine, taskManager, sessionStore, callbacks, requests } = await setup(t, [
+    calls(["subagent", { action: "spawn", blocking: true, task: "child" }]),
+    calls(["exec", { command: "sleep 10" }]),
+    null,
+  ]);
+  const pending = run();
+  await until(() => taskManager.listRunningTasks().length === 2, "missing child or command");
+  const child = sessionStore.listSubagentSessions("main")[0];
+  steer("change");
+  await until(() => requests.length === 3, "parent waiting on child");
+  engine.cancelSession("main");
+  await pending;
+  await until(() => sessionStore.get(child.id).status === "cancelled", "child still running");
+  assert.deepEqual(taskManager.listRunningTasks(), []);
+  assert.deepEqual(engine.listActiveRuns(), []);
+  assert.deepEqual(callbacks, []);
+});
+
+test(
+  "cancelling a command stops descendants that ignore SIGTERM after their shell exits",
+  posixOnly,
+  async (t) => {
+    const deps = await setup(t);
+    const { dir, sessionStore, taskManager } = deps;
+    const session = sessionStore.getOrCreate({ id: "main", workspacePath: dir, firstUserPrompt: "test" });
+    const result = await executeCoreTool(
+      "exec",
+      {
+        command: `/bin/sh -c 'trap "" TERM; echo $$ > child.pid; sleep 8' & wait`,
+        background: true,
+      },
+      { ...deps, session, workspacePath: dir, autoApprove: true, signal: new AbortController().signal }
+    );
+    const { taskId } = JSON.parse(result.output);
+    const pidFile = join(dir, "child.pid");
+    await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim(), "missing child pid");
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    assert.ok(pid > 1);
+    assert.equal(taskManager.cancelTask(taskId), true);
+    await until(() => {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch (e) {
+        return e.code === "ESRCH";
+      }
+    }, "a descendant is still alive");
+  }
+);
+
+test("steering during approval retracts stale approvals before continuing", async (t) => {
+  const { hooks, configStore, run, steer, requests, sessionStore, dir } = await setup(t, [
+    calls(["fs", { action: "write", path: "late", content: "old" }]),
+    textReply("changed course"),
+  ]);
+  let approval;
+  hooks.requestApproval = ({ signal }) =>
+    new Promise((done) => {
+      approval = signal;
+      signal.addEventListener("abort", () => done("rejected"), { once: true });
+    });
+  configStore.updateConfig({ autoApprove: false });
+  const pending = run();
+  await until(() => approval, "approval not requested");
+  steer("cancel write");
+  await until(() => requests.length === 2, "stale approval blocked steering");
+  await pending;
+  assert.equal(approval.aborted, true);
+  assert.equal(existsSync(join(dir, "late")), false);
+  assert.equal(sessionStore.get("main").lastOutput, "changed course");
+});
+
+test("subagent with a restricted empty tool scope cannot use a disallowed tool", async (t) => {
+  const { run, requests, dir, callbacks } = await setup(t, [
+    calls(["subagent", { action: "spawn", task: "child", allowedTools: [] }]),
+    calls(["fs", { action: "write", path: "unexpected", content: "wrong" }]),
+    textReply("child done"),
+    textReply("parent done"),
+  ]);
+  await run();
+  assert.equal(requests[1].body.tools?.length ?? 0, 0);
+  assert.equal(existsSync(join(dir, "unexpected")), false);
+  assert.match(JSON.stringify(requests[2].body), /not allowed/);
+  assert.deepEqual(callbacks, []);
+});
+
+test("Stop on an async subagent does not let its cancellation wake the parent", async (t) => {
+  const isChild = (body) => body.messages[0].content.includes("scoped Zero subagent");
+  const respond = (body) => (isChild(body) ? null : textReply("yield"));
+  const { engine, run, requests, sessionStore, callbacks, taskManager } = await setup(t, [
+    calls(["subagent", { action: "spawn", task: "child", blocking: false }]),
+    respond,
+    respond,
+  ]);
+  const parent = run();
+  await until(() => requests.length === 3, "child missing");
+  await parent;
+  const child = sessionStore.listSubagentSessions("main")[0];
+  engine.cancelSession(child.id);
+  await until(() => requests.find((r) => isChild(r.body))?.res.destroyed, "child stream still open");
+  assert.deepEqual(taskManager.listRunningTasks(), []);
+  assert.equal(sessionStore.get(child.id).status, "cancelled");
+  assert.equal(sessionStore.get("main").status, "idle");
+  assert.deepEqual(callbacks, []);
+});
+
+test("completion queued just before Stop cannot be delivered to the next run", async () => {
+  const callbacks = [];
+  const manager = new TaskManager((event) => callbacks.push(event));
+  for (const id of ["a", "b"]) {
+    const handle = manager.registerTask({
+      id,
+      callbackSessionId: id,
+      kind: "command",
+      label: id,
+      cancelFn() {},
+    });
+    handle.complete("completed");
+  }
+  manager.cancelSessionTasks("a");
+  await delay(0);
+  assert.deepEqual(
+    callbacks.map((event) => event.targetSessionId),
+    ["b"]
+  );
+});
+
+test("pending local MCP approvals stay disabled after Stop and restart", async (t) => {
+  const configs = { mcpServers: { a: { command: "mock-a" }, b: { command: "mock-b" } } };
+  const { hooks, configStore, engine, run, dir } = await setup(t, [
+    calls(["mcp", { action: "import_json", configJson: JSON.stringify(configs) }]),
+  ]);
+  let approval;
+  hooks.requestApproval = ({ signal }) =>
+    new Promise((done) => {
+      approval = signal;
+      signal.addEventListener("abort", () => done("rejected"), { once: true });
+    });
+  configStore.updateConfig({ autoApprove: false });
+  const pending = run();
+  await until(() => approval, "no MCP approval");
+  engine.cancelSession("main");
+  await pending;
+  const restarted = new McpManager(dir);
+  assert.deepEqual(
+    restarted.listServers().map((s) => s.enabled),
+    [false, false]
+  );
+  await assert.rejects(restarted.ensureConnected("a"), /disabled/);
+  restarted.disposeAll();
+});
+
+test("MCP handshake cancellation respects other waiters and closes an abandoned transport", async (t) => {
+  const { mcpManager } = await setup(t);
+  const connections = [];
+  const server = createServer((_req, res) => {
+    connections.push(res);
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  mcpManager.upsertServer({ name: "shared", url: `http://127.0.0.1:${server.address().port}/rpc` });
+  const a = new AbortController();
+  const b = new AbortController();
+  const first = mcpManager.connectServer("shared", a.signal);
+  const second = mcpManager.connectServer("shared", b.signal);
+  await until(() => connections.length, "handshake not started");
+  a.abort();
+  await assert.rejects(first, /aborted/);
+  assert.equal(mcpManager.listServers()[0].status, "connecting");
+  b.abort();
+  await assert.rejects(second, /aborted/);
+  assert.equal(mcpManager.listServers()[0].status, "disconnected");
+  await until(() => connections[0].destroyed, "abandoned handshake was left open");
+  assert.equal(connections.length, 1);
+});
+
+test("Stop sends MCP cancellation to the server and leaves the transport usable", async (t) => {
+  const { mcpManager, taskManager, run, engine, callbacks } = await setup(t, [
+    calls(["mcp", { action: "call", server: "local", tool: "slow" }]),
+  ]);
+  const rpc = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const message = JSON.parse(body);
+    rpc.push(message);
+    if (message.params?.name === "slow") return;
+    const result =
+      message.method === "tools/list" ? { tools: [{ name: "slow" }, { name: "fast" }] } : { ok: true };
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  mcpManager.upsertServer({ name: "local", url: `http://127.0.0.1:${server.address().port}/rpc` });
+  const pending = run();
+  await until(() => rpc.some((r) => r.params?.name === "slow"), "no long MCP call");
+  engine.cancelSession("main");
+  await pending;
+  await until(() => rpc.some((r) => r.method === "notifications/cancelled"), "MCP server not notified");
+  assert.equal(rpc.at(-1).params.requestId, rpc.find((r) => r.params?.name === "slow").id);
+  assert.deepEqual(taskManager.listRunningTasks(), []);
+  assert.deepEqual(callbacks, []);
+  assert.deepEqual(await mcpManager.callTool({ server: "local", tool: "fast" }), { ok: true });
+  assert.equal(rpc.filter((r) => r.method === "initialize").length, 1);
+});
+
+test("bridge restart resumes interrupted sessions once and never wakes user-paused work", async (t) => {
+  const { openBridge, events, requests, dir } = await setup(t, [null, null, textReply("recovered")]);
+  const before = openBridge();
+  for (const id of ["paused", "interrupted"]) {
+    before.startRun({ conversationId: id, runId: id, prompt: id, mode: "auto", workspacePath: dir });
+    await until(() => events.some((e) => e.runId === id && e.type === "text_delta"), "stream not ready");
+  }
+  before.cancelSession("paused");
+  before.prepareShutdown();
+  before.dispose();
+  const after = openBridge();
+  assert.deepEqual(after.triggerAutoResume().autoResumedIds, ["interrupted"]);
+  assert.deepEqual(after.triggerAutoResume().autoResumedIds, []);
+  await until(() => after.listActiveRuns().length === 0, "recovery did not complete");
+  assert.equal(requests.length, 3);
+  assert.match(JSON.stringify(requests[2].body), /desktop process restarted/);
+  assert.equal(requests[2].body.messages.filter((m) => m.content === "partial").length, 1);
+  assert.deepEqual(
+    after.listResumableSessions().map((s) => [s.id, s.canAutoResume]),
+    [["paused", false]]
+  );
+  assert.deepEqual(after.resumeSession("interrupted"), { started: false });
+  assert.equal(events.filter((e) => e.type === "run_started" && e.conversationId === "paused").length, 1);
+});
+
+test("Stop is durable even if the process exits before a debounced save", async (t) => {
+  const { engine, run, sessionStore, events, dir } = await setup(t);
+  const pending = run();
+  await until(() => events.some((e) => e.type === "text_delta"), "stream not ready");
+  sessionStore.flushSync();
+  engine.cancelSession("main");
+  const disk = new SessionStore(dir);
+  assert.deepEqual(disk.markRunningAsInterrupted(), []);
+  assert.equal(disk.get("main").status, "paused");
+  assert.equal(disk.get("main").middleMessages.at(-1).content, "partial");
+  await pending;
+});
+
+test("removed steering is never absorbed and never affects later actions", async (t) => {
+  const { openBridge, events, requests, dir, configStore } = await setup(t, [
+    calls(["browser", { action: "snapshot" }], ["fs", { action: "write", path: "allowed", content: "ok" }]),
+    textReply("done"),
+  ]);
+  configStore.updateConfig({ autoApprove: false });
+  let finish;
+  const bridge = openBridge({
+    executeTool: () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  });
+  bridge.startRun({
+    conversationId: "main",
+    runId: "r",
+    prompt: "original",
+    mode: "auto",
+    workspacePath: dir,
+  });
+  await until(() => finish, "no blocking tool");
+  assert.equal(bridge.interjectSession("main", { id: "drop", prompt: "never send" }).mode, "interjected");
+  assert.equal(bridge.listSessions()[0].pendingInterjections.length, 1);
+  assert.equal(bridge.cancelInterjection("main", "drop").removed, true);
+  finish({ ok: true, data: { ready: true } });
+  await until(() => events.some((e) => e.type === "approval_requested"), "approval silently discarded");
+  const { approvalId } = events.find((e) => e.type === "approval_requested");
+  bridge.resolveApproval("r", "main", approvalId, "approved");
+  await until(() => bridge.listActiveRuns().length === 0, "run did not finish");
+  assert.equal(readFileSync(join(dir, "allowed"), "utf8"), "ok");
+  assert.equal(
+    events.some((e) => e.type === "interjection_absorbed"),
+    false
+  );
+  assert.doesNotMatch(JSON.stringify(requests[1].body), /never send/);
+});
+
+test("only unabsorbed steering survives a shutdown and is delivered exactly once on restart", async (t) => {
+  const { openBridge, events, requests, dir } = await setup(t, [
+    calls(["browser", { action: "snapshot" }]),
+    textReply("resumed"),
+  ]);
+  let finish;
+  const before = openBridge({
+    executeTool: () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  });
+  before.startRun({
+    conversationId: "main",
+    runId: "r",
+    prompt: "original",
+    mode: "auto",
+    workspacePath: dir,
+  });
+  await until(() => finish, "no blocking tool");
+  before.interjectSession("main", { id: "gone", prompt: "never send" });
+  before.cancelInterjection("main", "gone");
+  before.interjectSession("main", { id: "keep", prompt: "new guidance" });
+  before.dispose();
+  finish({ ok: true, data: {} });
+  const after = openBridge();
+  assert.deepEqual(
+    after.listSessions()[0].pendingInterjections.map((item) => item.id),
+    ["keep"]
+  );
+  assert.deepEqual(after.triggerAutoResume().autoResumedIds, ["main"]);
+  await until(() => after.listActiveRuns().length === 0, "auto resume blocked");
+  const absorbed = events.filter((e) => e.type === "interjection_absorbed");
+  assert.deepEqual(
+    absorbed.map((e) => e.interjectionId),
+    ["keep"]
+  );
+  assert.deepEqual(after.listSessions()[0].pendingInterjections, []);
+  assert.match(JSON.stringify(requests[1].body), /new guidance/);
+  assert.doesNotMatch(JSON.stringify(requests[1].body), /never send/);
+});
+
+test("manual compaction never creates or reactivates an agent task", async (t) => {
+  const { engine, run, sessionStore, requests } = await setup(t, [
+    textReply("first answer"),
+    null,
+    null,
+    textReply("summary"),
+  ]);
+  await run("main", "empty", "/compact");
+  assert.equal(sessionStore.get("main"), null);
+  await run("main", "first", "original instruction");
+  const original = sessionStore.get("main");
+  assert.equal(original.originalUserRequest, "original instruction");
+  const before = structuredClone(original.middleMessages);
+  const compact = run("main", "compress", "/compact");
+  await until(() => requests.length === 2, "no compaction");
+  engine.cancelSession("main");
+  await compact;
+  assert.deepEqual(sessionStore.listResumableSessions(), []);
+  assert.deepEqual(original.middleMessages, before);
+  const follow = run("main", "follow", "next instruction");
+  await until(() => requests.length === 3, "no second turn");
+  engine.cancelSession("main");
+  await follow;
+  await run("main", "paused-compress", "/compact");
+  assert.equal(original.compactedSummary, "summary");
+  assert.equal(original.status, "paused");
+  assert.equal(original.stopReason, "user_paused");
+});
+
+test("Stop still reaches orphaned background work after more than 100 newer tasks", async () => {
+  const manager = new TaskManager(() => {});
+  const register = (id, callbackSessionId, subagentSessionId) =>
+    manager.registerTask({
+      id,
+      callbackSessionId,
+      subagentSessionId,
+      kind: subagentSessionId ? "subagent" : "command",
+      label: id,
+      cancelFn() {},
+      autoCallback: false,
+    });
+  const parent = register("child", "root", "child");
+  const nested = register("grandchild", "child", "grandchild");
+  register("background", "grandchild");
+  nested.complete("completed");
+  parent.complete("completed");
+  await delay(5);
+  for (let i = 0; i < 105; i++) register("done-" + i, "other").complete("completed");
+  assert.deepEqual(manager.cancelSessionTasks("root"), ["background"]);
+  assert.deepEqual(manager.listRunningTasks(), []);
+});
+
+test("Stop during emergency context compaction never commits a stale summary or retries", async (t) => {
+  const overflow = { error: { message: "maximum context length exceeded" } };
+  const { engine, run, sessionStore, requests } = await setup(t, [
+    textReply("first answer"),
+    overflow,
+    null,
+  ]);
+  await run();
+  const next = run("main", "second", "new instruction");
+  await until(() => requests.length === 3, "missing compaction attempt");
+  engine.cancelSession("main");
+  await next;
+  const saved = sessionStore.get("main");
+  assert.equal(saved.compactionCount, 0);
+  assert.equal(saved.status, "paused");
+  assert.equal(requests.length, 3);
+  assert.deepEqual(
+    saved.middleMessages.map((m) => m.content),
+    ["start", "first answer", "new instruction"]
+  );
+});
+
+test("context overflow compacts once and retries the current message without duplication", async (t) => {
+  const { run, requests, events, sessionStore } = await setup(t, [
+    textReply("answer one"),
+    { error: { message: "maximum context length exceeded" } },
+    textReply("summary from earlier turns"),
+    textReply("finished on retry"),
+  ]);
+  await run();
+  await run("main", "next", "specific follow-up");
+  assert.equal(requests.length, 4);
+  const retry = requests.at(-1).body.messages;
+  assert.match(JSON.stringify(retry), /summary from earlier turns/);
+  assert.match(JSON.stringify(retry), /specific follow-up/);
+  assert.equal(
+    sessionStore
+      .get("main")
+      .middleMessages.filter((m) => m.role === "user" && m.content === "specific follow-up").length,
+    1
+  );
+  assert.equal(sessionStore.get("main").lastOutput, "finished on retry");
+  assert.equal(events.at(-1).type, "run_completed");
+});
+
+test("two empty responses are a recoverable failure and never release the next turn", async (t) => {
+  const { run, requests, events, sessionStore } = await setup(t, [textReply(""), textReply("")]);
+  await run();
+  assert.equal(requests.length, 2);
+  assert.equal(events.at(-1).type, "run_error");
+  assert.match(events.at(-1).message, /empty response/);
+  assert.equal(sessionStore.get("main").status, "failed");
+});
+
+test("wait(any) consumes one result, protects other sessions and leaves remaining callbacks intact", async () => {
+  const callbacks = [];
+  const manager = new TaskManager((event) => callbacks.push(event));
+  const register = (id, callbackSessionId) =>
+    manager.registerTask({
+      id,
+      callbackSessionId,
+      kind: "command",
+      label: id,
+      cancelFn() {},
+    });
+  const first = register("fast", "main");
+  const second = register("slow", "main");
+  const other = register("other", "another");
+  const pending = manager.waitForTasks({
+    taskIds: ["fast", "slow", "other", "fast"],
+    callbackSessionId: "main",
+    mode: "any",
+  });
+  first.complete("completed");
+  const result = await pending;
+  assert.deepEqual(
+    result.completed.map((s) => s.id),
+    ["fast"]
+  );
+  assert.deepEqual(
+    result.stillRunning.map((s) => s.id),
+    ["slow"]
+  );
+  assert.deepEqual(result.missing, ["other"]);
+  second.complete("completed");
+  other.complete("completed");
+  await delay(0);
+  assert.deepEqual(
+    callbacks.map((s) => [s.taskId, s.targetSessionId]),
+    [
+      ["slow", "main"],
+      ["other", "another"],
+    ]
+  );
+});
+
+test("watchdog pauses during wait(all), re-arms after steering and stops on cancellation", async () => {
+  const callbacks = [];
+  const manager = new TaskManager((event) => callbacks.push(event));
+  manager.registerTask({
+    id: "rpc",
+    kind: "mcp",
+    label: "slow",
+    callbackSessionId: "main",
+    getLiveState: () => ({ elapsed: 1 }),
+    checkpointIntervalMs: 20,
+    cancelFn() {},
+  });
+  const result = manager.waitForTasks({ taskIds: [], callbackSessionId: "main" });
+  await delay(40);
+  assert.deepEqual(callbacks, []);
+  manager.notifySessionInterjection("main");
+  assert.equal((await result).interjected, true);
+  await until(() => callbacks.length, "no checkpoint after detach");
+  assert.equal(callbacks[0].status, "checkpoint");
+  assert.match(callbacks[0].payload.hint, /mcp\(\{ action: "cancel"/);
+  manager.cancelSessionTasks("main");
+  const count = callbacks.length;
+  await delay(50);
+  assert.equal(callbacks.length, count);
+});

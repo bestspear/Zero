@@ -42,6 +42,7 @@ const desktopApi = {
       ipcRenderer.invoke("agent:listSubagentSessions", parentConversationId),
     deleteSession: (conversationId: string) =>
       ipcRenderer.invoke("agent:deleteSession", conversationId),
+    attachRenderer: () => ipcRenderer.invoke("agent:attachRenderer"),
     listActiveRuns: () => ipcRenderer.invoke("agent:listActiveRuns"),
     listMcpServers: () => ipcRenderer.invoke("agent:listMcpServers"),
     upsertMcpServer: (server: Record<string, unknown>) =>
@@ -60,6 +61,8 @@ const desktopApi = {
         attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
       }
     ) => ipcRenderer.invoke("agent:interjectSession", conversationId, payload),
+    cancelInterjection: (conversationId: string, interjectionId: string) =>
+      ipcRenderer.invoke("agent:cancelInterjection", conversationId, interjectionId),
     cancelRun: (runId: string, conversationId?: string) =>
       ipcRenderer.invoke("agent:cancelRun", runId, conversationId),
     cancelSession: (conversationId: string, runId?: string) =>

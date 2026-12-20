@@ -39,6 +39,8 @@ export interface ResolvedLlmConfig {
 }
 
 export interface AgentConfig {
+  /** Persisted config schema version for automatic forward migration */
+  schemaVersion?: number;
   /** All user-configured model providers */
   providers: ProviderConfig[];
   /** Currently active provider ID */
@@ -157,6 +159,8 @@ export interface PendingInterjection {
 }
 
 export interface AgentSessionRecord {
+  /** Persisted session schema version for automatic forward migration */
+  schemaVersion?: number;
   id: string;
   title: string;
   role: "primary" | "subagent";

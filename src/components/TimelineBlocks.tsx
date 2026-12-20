@@ -372,7 +372,7 @@ const ApprovalView: React.FC<{
   }
 
   return (
-    <div className="my-3 min-w-0 max-w-full overflow-hidden rounded-xl border border-amber-500/35 bg-amber-500/[0.05]">
+    <div data-pending-approval={conversationId} className="my-3 min-w-0 max-w-full overflow-hidden rounded-xl border border-amber-500/35 bg-amber-500/[0.05]">
       <div className="flex items-start gap-2.5 p-3.5">
         <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
         <div className="min-w-0 flex-1">
@@ -388,11 +388,11 @@ const ApprovalView: React.FC<{
             {block.description}
           </p>
           {block.command && (
-            <pre className="mt-2.5 max-w-full overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono text-[11.5px] text-[var(--text-primary)]">
+            <pre className="mt-2.5 max-h-48 max-w-full overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono text-[11.5px] whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--text-primary)]">
               {block.command}
             </pre>
           )}
-          <div className="mt-3 flex items-center justify-end gap-2">
+          <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
             <button
               type="button"
               onClick={() =>

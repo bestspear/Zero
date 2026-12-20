@@ -15,6 +15,10 @@
   "main": "dist-electron/main.cjs",
   "scripts": {
     "dev": "vite",
+    "test": "npm run test:unit && npm run test:desktop",
+    "test:unit": "tsc -p tsconfig.electron.json && node --test tests/*.test.mjs",
+    "test:desktop": "npm run build && node tests/desktop/providers.mjs && node tests/desktop/flows.mjs && node tests/desktop/reload.mjs && node tests/desktop/activity.mjs && node tests/desktop/tools.mjs && node tests/desktop/workspace.mjs",
+    "test:relay": "npm run build && node tests/desktop/live.mjs",
     "build:web": "tsc --noEmit && vite build",
     "build:electron": "node scripts/build-electron.mjs",
     "build": "npm run build:web && npm run build:electron",
@@ -93,6 +97,7 @@
     "electron": "^35.1.5",
     "electron-builder": "^26.18.0",
     "esbuild": "^0.25.2",
+    "playwright-core": "^1.62.1",
     "tailwindcss": "^4.1.8",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"

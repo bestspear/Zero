@@ -45,9 +45,17 @@ export class SkillStore {
       if (!fs.existsSync(this.filePath)) return;
       const list = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as SkillRecord[];
       if (Array.isArray(list)) {
+        const now = Date.now();
         for (const item of list) {
           if (item?.id && item?.domain && item?.summary) {
-            this.skills.set(item.id, item);
+            this.skills.set(item.id, {
+              id: String(item.id),
+              domain: String(item.domain),
+              summary: String(item.summary),
+              content: typeof item.content === "string" ? item.content : String(item.summary),
+              createdAt: typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : now,
+              updatedAt: typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt) ? item.updatedAt : now,
+            });
           }
         }
       }

@@ -31,13 +31,19 @@ import {
   X,
 } from "lucide-react";
 import { browserBridge } from "../services/desktopBridge";
+import {
+  commandHistory,
+  conversationCommands,
+  conversationSubagents,
+  isSubagentWaitingApproval,
+  resolveRootConversationId,
+} from "../store/conversationActivity";
 import { useAppStore, useI18n } from "../store/useAppStore";
 import type {
   FileEntry,
   SidePaneTab,
   SidePaneTabItem,
   SubagentViewState,
-  ToolCallBlock,
 } from "../types/agent";
 import { BrowserPane } from "./BrowserPane";
 import { MarkdownRenderer } from "./MarkdownRenderer";
@@ -96,33 +102,13 @@ function getTraceEventKey(ev: object): string {
   return `trace-${id}`;
 }
 
-function resolveRootConversationId(
-  sub: SubagentViewState,
-  subagentsById: Record<string, SubagentViewState>
-): string {
-  let cursor = sub.parentConversationId;
-  const visited = new Set<string>([sub.id]);
-  while (cursor && subagentsById[cursor] && !visited.has(cursor)) {
-    visited.add(cursor);
-    cursor = subagentsById[cursor].parentConversationId;
-  }
-  return cursor;
-}
-
-function isSubagentWaitingApproval(sub: SubagentViewState): boolean {
-  const msg = sub.messages[0];
-  if (!msg) return false;
-  if (msg.status === "waiting_approval") return true;
-  return msg.blocks.some((b) => b.kind === "approval" && b.status === "pending");
-}
-
 const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) => {
   const locale = useAppStore((s) => s.locale);
   const isZh = locale === "zh-CN";
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const subagentsById = useAppStore((s) => s.subagentsById);
   const activeSubagentId = useAppStore((s) => s.activeSubagentId);
-  const selectSubagent = useAppStore((s) => s.selectSubagent);
+  const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
   const stopSubagent = useAppStore((s) => s.stopSubagent);
   const loadSubagentsForConversation = useAppStore((s) => s.loadSubagentsForConversation);
 
@@ -134,26 +120,14 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
   const isPinnedRef = useRef(true);
   const prevScrollTopRef = useRef(0);
 
-  const subagents: SubagentViewState[] = useMemo(
-    () =>
-      Object.values(subagentsById)
-        .filter(
-          (s) =>
-            !activeConversationId ||
-            resolveRootConversationId(s, subagentsById) === activeConversationId
-        )
-        .sort((a, b) => {
-          if (a.status === "running" && b.status !== "running") return -1;
-          if (b.status === "running" && a.status !== "running") return 1;
-          return b.updatedAt - a.updatedAt;
-        }),
+  const subagents = useMemo(
+    () => conversationSubagents(activeConversationId, subagentsById),
     [subagentsById, activeConversationId]
   );
 
   const preferredSubagentId = tabSubagentId || activeSubagentId;
   const activeSub =
     subagents.find((s) => s.id === preferredSubagentId) ??
-    (preferredSubagentId ? subagentsById[preferredSubagentId] : undefined) ??
     subagents[0] ??
     null;
 
@@ -283,7 +257,7 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
             <button
               key={sub.id}
               type="button"
-              onClick={() => selectSubagent(sub.id)}
+              onClick={() => openSubagentInSidePane(sub.id)}
               className={`inline-flex max-w-[180px] shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] transition ${
                 selected
                   ? "border-[var(--border-focus)] bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
@@ -335,17 +309,19 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
                 {activeSub.status === "running" && (
                   <button
                     type="button"
+                    key={activeSub.id}
+                    title={`${isZh ? "停止" : "Stop"} ${activeSub.title}`}
+                    aria-label={`${isZh ? "停止" : "Stop"} ${activeSub.title}`}
                     onClick={() => void stopSubagent(activeSub.id)}
-                    className="inline-flex items-center gap-1 rounded-md bg-[var(--text-primary)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-fg)] transition hover:opacity-85"
+                    className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--text-primary)] text-[var(--accent-fg)] transition hover:opacity-85"
                   >
                     <Square className="h-2.5 w-2.5 fill-current" />
-                    <span>{isZh ? "停止" : "Stop"}</span>
                   </button>
                 )}
               </div>
             </div>
 
-            {activeSub.liveFocus && activeSub.status === "running" && (
+            {activeSub.liveFocus && activeSub.status === "running" && !isSubagentWaitingApproval(activeSub) && (
               <div className="mt-1.5 flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)]">
                 <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--text-muted)]" />
                 <span className="truncate">{activeSub.liveFocus}</span>
@@ -353,7 +329,7 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
             )}
 
             {showConfig && (
-              <div className="mt-2 space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] p-2.5 text-[11px] text-[var(--text-secondary)]">
+              <div className="mt-2 max-h-36 space-y-1.5 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] p-2.5 text-[11px] [overflow-wrap:anywhere] text-[var(--text-secondary)]">
                 <div className="font-mono text-[10.5px] text-[var(--text-muted)]">
                   Session: {activeSub.id}
                 </div>
@@ -399,7 +375,9 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
               const el = scrollRef.current;
               if (!el) return;
               const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-              if (el.scrollTop < prevScrollTopRef.current - 4) {
+              if (dist <= 2) {
+                isPinnedRef.current = true;
+              } else if (el.scrollTop < prevScrollTopRef.current - 4) {
                 isPinnedRef.current = false;
               } else if (dist < 48) {
                 isPinnedRef.current = true;
@@ -462,7 +440,8 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
               <PinnedGoalDock
                 steps={activeSub.plan}
                 isZh={isZh}
-                isRunning={activeSub.status === "running"}
+                isRunning={activeSub.status === "running" && !isSubagentWaitingApproval(activeSub)}
+                waitingApproval={isSubagentWaitingApproval(activeSub)}
                 compact
               />
             </div>
@@ -871,6 +850,7 @@ const CommandsTab: React.FC = () => {
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const conversations = useAppStore((s) => s.conversations);
   const runningTasks = useAppStore((s) => s.runningTasks);
+  const subagentsById = useAppStore((s) => s.subagentsById);
   const activeCommandTaskId = useAppStore((s) => s.activeCommandTaskId);
   const openCommandInSidePane = useAppStore((s) => s.openCommandInSidePane);
   const cancelTask = useAppStore((s) => s.cancelTask);
@@ -881,14 +861,8 @@ const CommandsTab: React.FC = () => {
   const cmdTabsRef = useHorizontalWheelScroll();
 
   const activeCommands = useMemo(
-    () =>
-      runningTasks.filter(
-        (t) =>
-          t.callbackSessionId === activeConversationId &&
-          t.status === "running" &&
-          (t.kind === "command" || t.kind === "mcp")
-      ),
-    [runningTasks, activeConversationId]
+    () => conversationCommands(activeConversationId, runningTasks, subagentsById),
+    [activeConversationId, runningTasks, subagentsById]
   );
 
   const selectedTask =
@@ -907,23 +881,10 @@ const CommandsTab: React.FC = () => {
     };
   }, [activeCommands.length, refreshRunningTasks]);
 
-  const recentCommandBlocks = useMemo<ToolCallBlock[]>(() => {
+  const recentCommandBlocks = useMemo(() => {
     const conv = conversations.find((c) => c.id === activeConversationId);
-    if (!conv) return [];
-    const list: ToolCallBlock[] = [];
-    for (const msg of conv.messages) {
-      if (msg.role !== "assistant") continue;
-      for (const b of msg.blocks) {
-        if (
-          b.kind === "tool_call" &&
-          (b.name === "exec" || b.category === "terminal" || b.category === "mcp")
-        ) {
-          list.push(b);
-        }
-      }
-    }
-    return list.reverse().slice(0, 30);
-  }, [conversations, activeConversationId]);
+    return commandHistory(conv, activeCommands).slice(0, 30);
+  }, [conversations, activeConversationId, activeCommands]);
 
   const live = selectedTask?.liveState ?? {};
   const stdoutTail = typeof live.stdoutTail === "string" ? live.stdoutTail : "";
@@ -973,9 +934,11 @@ const CommandsTab: React.FC = () => {
               onClick={() => {
                 for (const t of activeCommands) void cancelTask(t.id);
               }}
-              className="shrink-0 rounded-md px-2 py-1 text-[11px] text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
+              title={isZh ? "全部停止" : "Stop all"}
+              aria-label={isZh ? "全部停止" : "Stop all"}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] text-[var(--text-muted)] transition hover:border-rose-500/30 hover:bg-rose-500/15 hover:text-rose-400"
             >
-              {isZh ? "全部停止" : "Stop all"}
+              <Square className="h-2.5 w-2.5 fill-current" />
             </button>
           )}
         </div>
@@ -1007,11 +970,13 @@ const CommandsTab: React.FC = () => {
               </div>
               <button
                 type="button"
+                key={selectedTask.id}
+                title={`${isZh ? "停止" : "Stop"} ${selectedTask.label}`}
+                aria-label={`${isZh ? "停止" : "Stop"} ${selectedTask.label}`}
                 onClick={() => void cancelTask(selectedTask.id)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--text-primary)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-fg)] transition hover:opacity-85"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[var(--text-primary)] text-[var(--accent-fg)] transition hover:opacity-85"
               >
                 <Square className="h-2.5 w-2.5 fill-current" />
-                <span>{isZh ? "停止" : "Stop"}</span>
               </button>
             </div>
 
@@ -1103,11 +1068,7 @@ const CommandsTab: React.FC = () => {
                       <div className="flex min-w-0 flex-1 items-center gap-1.5">
                         <span
                           className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                            blk.status === "running"
-                              ? "animate-pulse bg-emerald-400"
-                              : blk.status === "success"
-                                ? "bg-emerald-400/70"
-                                : "bg-rose-400"
+                            blk.status === "success" ? "bg-emerald-400/70" : "bg-rose-400"
                           }`}
                         />
                         <span className="min-w-0 truncate font-mono text-[11px] text-[var(--text-primary)]">
@@ -1366,45 +1327,19 @@ const LauncherTabView: React.FC = () => {
   }, [activeConversationId, loadSubagentsForConversation, refreshRunningTasks]);
 
   const activeCommands = useMemo(
-    () =>
-      runningTasks.filter(
-        (tk) =>
-          tk.callbackSessionId === activeConversationId &&
-          tk.status === "running" &&
-          (tk.kind === "command" || tk.kind === "mcp")
-      ),
-    [runningTasks, activeConversationId]
+    () => conversationCommands(activeConversationId, runningTasks, subagentsById),
+    [activeConversationId, runningTasks, subagentsById]
   );
 
   const convSubagents = useMemo(
-    () =>
-      Object.values(subagentsById)
-        .filter((s) => resolveRootConversationId(s, subagentsById) === activeConversationId)
-        .sort((a, b) => {
-          if (a.status === "running" && b.status !== "running") return -1;
-          if (b.status === "running" && a.status !== "running") return 1;
-          return b.updatedAt - a.updatedAt;
-        }),
+    () => conversationSubagents(activeConversationId, subagentsById),
     [subagentsById, activeConversationId]
   );
 
-  const recentCommandBlocks = useMemo<ToolCallBlock[]>(() => {
+  const recentCommandBlocks = useMemo(() => {
     const conv = conversations.find((c) => c.id === activeConversationId);
-    if (!conv) return [];
-    const list: ToolCallBlock[] = [];
-    for (const msg of conv.messages) {
-      if (msg.role !== "assistant") continue;
-      for (const b of msg.blocks) {
-        if (
-          b.kind === "tool_call" &&
-          (b.name === "exec" || b.category === "terminal" || b.category === "mcp")
-        ) {
-          list.push(b);
-        }
-      }
-    }
-    return list.reverse();
-  }, [conversations, activeConversationId]);
+    return commandHistory(conv, activeCommands);
+  }, [conversations, activeConversationId, activeCommands]);
 
   const hasLive = activeCommands.length > 0 || convSubagents.some((s) => s.status === "running");
 
@@ -1559,13 +1494,12 @@ const LauncherTabView: React.FC = () => {
         typeof blk.input?.command === "string"
           ? blk.input.command
           : blk.summary || blk.name;
-      if (blk.status === "running" && items.some((x) => x.label === label)) continue;
       items.push({
         id: `hist-${blk.id}`,
         taskId: null,
         label,
         kind: blk.category === "mcp" ? "mcp" : "command",
-        running: blk.status === "running",
+        running: false,
         elapsed:
           typeof blk.durationMs === "number"
             ? blk.durationMs >= 1000
@@ -1864,7 +1798,8 @@ export const SidePane: React.FC = () => {
   const isZh = locale === "zh-CN";
   const sidePaneOpen = useAppStore((s) => s.sidePaneOpen);
   const sidePaneWidth = useAppStore((s) => s.sidePaneWidth);
-  const sidePaneTabs = useAppStore((s) => s.sidePaneTabs);
+  const leftWidth = useAppStore((s) => s.sidebarOpen ? s.sidebarWidth + 3 : 0);
+  const tabs = useAppStore((s) => s.sidePaneTabs);
   const activeSidePaneTabId = useAppStore((s) => s.activeSidePaneTabId);
   const activateSidePaneTab = useAppStore((s) => s.activateSidePaneTab);
   const closeSidePaneTab = useAppStore((s) => s.closeSidePaneTab);
@@ -1880,15 +1815,18 @@ export const SidePane: React.FC = () => {
 
   if (!sidePaneOpen || browserFullView) return null;
 
+  // A pinned subagent from a different conversation cannot be inspected or stopped here.
+  // Keep the selected panel open as the current conversation's generic subagent list.
+  const sidePaneTabs = tabs.flatMap<SidePaneTabItem>((tab) => {
+    if (!tab.subagentId || resolveRootConversationId(tab.subagentId, subagentsById) === activeConversationId) {
+      return [tab];
+    }
+    return tab.id === activeSidePaneTabId ? [{ id: tab.id, kind: "subagents" }] : [];
+  });
   const activeTab: SidePaneTabItem | null =
     sidePaneTabs.find((tb) => tb.id === activeSidePaneTabId) ?? sidePaneTabs[0] ?? null;
 
-  const hasRunningCommands = runningTasks.some(
-    (tk) =>
-      tk.callbackSessionId === activeConversationId &&
-      tk.status === "running" &&
-      (tk.kind === "command" || tk.kind === "mcp")
-  );
+  const hasRunningCommands = conversationCommands(activeConversationId, runningTasks, subagentsById).length > 0;
 
   const renderTabLabel = (tab: SidePaneTabItem): string => {
     if (tab.kind === "launcher") {
@@ -1908,7 +1846,7 @@ export const SidePane: React.FC = () => {
       }
       return Object.values(subagentsById).some(
         (s) =>
-          resolveRootConversationId(s, subagentsById) === activeConversationId &&
+          resolveRootConversationId(s.id, subagentsById) === activeConversationId &&
           s.status === "running"
       );
     }
@@ -1917,8 +1855,12 @@ export const SidePane: React.FC = () => {
 
   return (
     <aside
-      style={{ width: sidePaneWidth }}
-      className="flex h-full shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-app)]"
+      style={{
+        width: sidePaneWidth,
+        // Keep the chat and its Stop button accessible even after resizing the window.
+        maxWidth: `max(300px, calc(100% - ${leftWidth + 3 + 380}px))`,
+      }}
+      className="flex h-full min-w-0 shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-app)]"
     >
       {/* Dynamic Closable Pill Tabs + "+" Launcher Trigger */}
       <div

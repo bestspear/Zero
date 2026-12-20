@@ -12,7 +12,8 @@ export interface TurnNavItem {
 }
 
 function stripMarkdown(md: string): string {
-  return md
+  // Only three lines are visible. Keep parsing costs bounded as long replies stream.
+  return md.slice(0, 1024)
     .replace(/```[\s\S]*?```/g, " [code] ")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/!\[[^\]]*\]\([^)]+\)/g, "")
@@ -21,6 +22,14 @@ function stripMarkdown(md: string): string {
     .replace(/[*_~>]+/g, "")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function statusPreview(status: AssistantMessage["status"] | undefined, isZh: boolean) {
+  if (status === "cancelled") return isZh ? "已停止生成" : "Stopped by user";
+  if (status === "error") return isZh ? "执行失败" : "Run failed";
+  if (status === "waiting_approval") return isZh ? "等待审批" : "Awaiting approval";
+  if (status === "streaming") return isZh ? "正在生成回复…" : "Generating response…";
+  return "";
 }
 
 function formatTimeHHMM(ts: number): string {
@@ -39,12 +48,12 @@ export function buildTurnNavItems(messages: ChatMessage[], isZh: boolean): TurnN
       const promptText = cur.content.replace(/\s+/g, " ").trim() || (isZh ? "（附件消息）" : "(Attachment)");
       let respText = "";
       let toolCount = 0;
-      let isStreaming = false;
+      let latestStatus: AssistantMessage["status"] | undefined;
       let j = i + 1;
       while (j < messages.length && messages[j].role === "assistant") {
         const asst = messages[j];
         if (asst.role === "assistant") {
-          if (asst.status === "streaming") isStreaming = true;
+          latestStatus = asst.status;
           for (const b of asst.blocks) {
             if (b.kind === "text" && b.content.trim()) {
               respText = respText ? `${respText} ${b.content}` : b.content;
@@ -58,17 +67,14 @@ export function buildTurnNavItems(messages: ChatMessage[], isZh: boolean): TurnN
       const cleanResp = stripMarkdown(respText);
       const preview =
         cleanResp ||
-        (isStreaming
+        statusPreview(latestStatus, isZh) ||
+        (toolCount > 0
           ? isZh
-            ? "正在生成回复…"
-            : "Generating response…"
-          : toolCount > 0
-            ? isZh
-              ? `执行了 ${toolCount} 次工具调用`
-              : `Executed ${toolCount} tool calls`
-            : isZh
-              ? "等待回复"
-              : "Awaiting response");
+            ? `执行了 ${toolCount} 次工具调用`
+            : `Executed ${toolCount} tool calls`
+          : isZh
+            ? "等待回复"
+            : "Awaiting response");
 
       turns.push({
         id: cur.id,
@@ -93,7 +99,7 @@ export function buildTurnNavItems(messages: ChatMessage[], isZh: boolean): TurnN
         id: cur.id,
         anchorMessageId: cur.id,
         prompt: firstSummary || (isZh ? "异步回调 / 续跑" : "Async Callback"),
-        responsePreview: stripMarkdown(respText) || firstSummary || "…",
+        responsePreview: stripMarkdown(respText) || statusPreview(cur.status, isZh) || firstSummary || "…",
         createdAt: cur.createdAt,
       });
       i++;

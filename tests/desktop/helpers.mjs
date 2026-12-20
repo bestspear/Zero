@@ -1,0 +1,99 @@
+import { _electron } from "playwright-core";
+import assert from "node:assert/strict";
+import { realpathSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import electron from "electron";
+
+export async function desktop(test) {
+  const root = mkdtempSync(path.join(realpathSync(tmpdir()), "zero-e2e-"));
+  const workspace = path.join(root, "workspace");
+  mkdirSync(path.join(root, "Zero"));
+  mkdirSync(workspace);
+  writeFileSync(path.join(root, ".test-profile"), "");
+  writeFileSync(path.join(workspace, "sample.txt"), "Local test token 7419");
+  const errors = [];
+  let app;
+  async function launch() {
+    const env = { ...process.env, ZERO_E2E_ROOT: root, HOME: root };
+    delete env.ELECTRON_RUN_AS_NODE;
+    delete env.VITE_DEV_SERVER_URL;
+    app = await _electron.launch({
+      executablePath: electron,
+      args: [fileURLToPath(new URL("./launch.cjs", import.meta.url))],
+      env,
+      cwd: workspace,
+      timeout: 15000,
+    });
+    const page = await app.firstWindow();
+    page.setDefaultTimeout(6500);
+    page.on("pageerror", (e) => errors.push(String(e)));
+    page.on("console", (m) => {
+      if (m.type() === "error") errors.push(m.text());
+    });
+    await page.locator("textarea").first().waitFor();
+    const dataPath = await app.evaluate(({ app }) => app.getPath("userData"));
+    assert.equal(dataPath, path.join(root, "Zero"));
+    const dir = await page.evaluate(() => window.zeroDesktop.workspace.getDefault());
+    assert.equal(dir.path, workspace);
+    return { app, page, workspace };
+  }
+  try {
+    await test(await launch(), async () => {
+      await app.close();
+      return launch();
+    });
+    assert.deepEqual(errors, []);
+  } catch (err) {
+    console.error(
+      "UI",
+      await app
+        ?.windows()[0]
+        ?.locator("body")
+        .innerText({ timeout: 1500 })
+        .catch(() => ""),
+      errors
+    );
+    throw err;
+  } finally {
+    await app?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+export const button = (p, name) => p.getByRole("button", { name, exact: true });
+export const topStop = (p) => button(p.locator("header"), "停止");
+export const draft = (p) => p.locator("main textarea").first();
+export const shortcut = process.platform === "darwin" ? "Meta" : "Control";
+
+export async function send(p, prompt, key = "Enter") {
+  await draft(p).fill(prompt);
+  await draft(p).press(key);
+}
+export async function untilIdle(p, timeout = 30000) {
+  await topStop(p).waitFor({ state: "hidden", timeout });
+  assert.deepEqual(await p.evaluate(() => window.zeroDesktop.agent.listActiveRuns()), []);
+}
+export async function configure(p, url, model) {
+  await p.keyboard.press(shortcut + "+,");
+  await button(p, "添加供应商").click();
+  await p.getByText("自定义 OpenAI 兼容", { exact: true }).click();
+  await p.getByText("供应商名称", { exact: true }).locator("..").locator("input").fill("qwenwork");
+  assert.equal(await p.locator("select").first().inputValue(), "openai");
+  await p.getByPlaceholder("https://api.openai.com/v1").fill(url);
+  await p.getByPlaceholder("sk-...").fill("sk-local");
+  await p.getByLabel("启用该供应商").check();
+  await button(p, "拉取模型").click();
+  await p.getByText(/已拉取 \d+ 个模型/).waitFor({ timeout: 15000 });
+  const row = p.getByText(model, { exact: true }).locator("../..");
+  await row.getByRole("checkbox").check();
+  if (!(await row.getByText("默认模型").count())) await button(row, "设为默认").click();
+  await row.getByText("默认模型").waitFor();
+  await p.keyboard.press("Escape");
+  await p.keyboard.press(shortcut + "+n");
+  await p.getByText(model, { exact: true }).waitFor();
+  const info = await p.evaluate(() => window.zeroDesktop.agent.getRuntimeInfo());
+  assert.equal(info.providerName, "qwenwork");
+  assert.equal(info.model, model);
+  console.log("PASS", info.providerName, info.provider, info.model, url);
+}

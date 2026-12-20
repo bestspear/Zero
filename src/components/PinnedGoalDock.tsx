@@ -17,6 +17,7 @@ interface PinnedGoalDockProps {
   isZh: boolean;
   /** True only while the owning session/subagent is actively executing */
   isRunning?: boolean;
+  waitingApproval?: boolean;
   defaultCollapsed?: boolean;
   compact?: boolean;
   className?: string;
@@ -30,6 +31,7 @@ export const PinnedGoalDock: React.FC<PinnedGoalDockProps> = ({
   steps,
   isZh,
   isRunning = true,
+  waitingApproval = false,
   defaultCollapsed = false,
   compact = false,
   className = "",
@@ -57,14 +59,14 @@ export const PinnedGoalDock: React.FC<PinnedGoalDockProps> = ({
   const pct = total > 0 ? Math.round((resolvedCount / total) * 100) : 0;
   const nextPendingStep = steps.find((s) => s.status === "pending");
   const allResolved = total > 0 && unfinishedCount === 0 && failedCount === 0;
-  const isPausedMidPlan = !isRunning && Boolean(inProgressStep);
+  const isPausedMidPlan = !isRunning && unfinishedCount > 0;
   const activeHeadline =
     inProgressStep?.title ||
     nextPendingStep?.title ||
     (allResolved
-      ? isZh
-        ? "全部目标已完成"
-        : "All goals completed"
+      ? skippedCount
+        ? isZh ? "计划已结束" : "Plan finished"
+        : isZh ? "全部目标已完成" : "All goals completed"
       : steps[steps.length - 1]?.title || "");
 
   return (
@@ -73,12 +75,13 @@ export const PinnedGoalDock: React.FC<PinnedGoalDockProps> = ({
     >
       <button
         type="button"
+        aria-expanded={!collapsed}
         onClick={() => setCollapsed((v) => !v)}
         className={`flex w-full min-w-0 items-center justify-between gap-2 text-left transition hover:bg-[var(--bg-hover)] ${
           compact ? "px-2.5 py-1.5" : "px-3 py-1.5"
         }`}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
           {inProgressStep && isRunning ? (
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--text-primary)]" />
           ) : isPausedMidPlan ? (
@@ -113,7 +116,9 @@ export const PinnedGoalDock: React.FC<PinnedGoalDockProps> = ({
 
           {isPausedMidPlan && (
             <span className="shrink-0 rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-400">
-              {isZh ? "已暂停" : "Paused"}
+              {waitingApproval
+                ? isZh ? "等待审批" : "Awaiting approval"
+                : isZh ? "已暂停" : "Paused"}
             </span>
           )}
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   Check,
@@ -222,7 +222,10 @@ export const SettingsModal: React.FC = () => {
     [providers, selectedProviderId]
   );
 
-  useEffect(() => {
+  // Avoid showing the previous provider's fields (especially a revealed key)
+  // for a frame after selecting a different provider.
+  useLayoutEffect(() => {
+    fetchSeqRef.current += 1;
     if (!open || !selectedProvider) return;
     setProvName(selectedProvider.name);
     setProvProtocol(selectedProvider.protocol);
@@ -231,10 +234,19 @@ export const SettingsModal: React.FC = () => {
     setProvEnabled(selectedProvider.enabled);
     setProvModels(selectedProvider.models);
     setModelSearch("");
+    setManualModelId("");
+    setManualModelCtx("");
+    setProvSaved(false);
     setFetchStatus(null);
     setFetchingModels(false);
     setShowApiKey(false);
   }, [open, selectedProvider?.id]);
+
+  // A fetch can finish while this provider is closed and then re-opened.
+  // Synchronize its model list without discarding unsaved connection fields.
+  useEffect(() => {
+    if (open && selectedProvider?.lastFetchedAt) setProvModels(selectedProvider.models);
+  }, [open, selectedProvider?.id, selectedProvider?.lastFetchedAt]);
 
   // Escape key closes preset dropdown first, then the modal; outside click closes preset dropdown
   useEffect(() => {
@@ -289,46 +301,52 @@ export const SettingsModal: React.FC = () => {
     setAddingPresetOpen(false);
   };
 
+  const providerDraft = selectedProvider && {
+    ...selectedProvider,
+    name: provName.trim() || selectedProvider.name,
+    protocol: provProtocol,
+    baseUrl: provBaseUrl.trim(),
+    apiKey: provApiKey.trim(),
+    enabled: provEnabled,
+    models: provModels,
+  };
+
   const persistCurrentProvider = async (nextModels?: ConfiguredModel[]) => {
-    if (!selectedProvider) return;
-    const modelsToSave = nextModels ?? provModels;
-    await upsertProvider({
-      ...selectedProvider,
-      name: provName.trim() || selectedProvider.name,
-      protocol: provProtocol,
-      baseUrl: provBaseUrl.trim(),
-      apiKey: provApiKey.trim(),
-      enabled: provEnabled,
-      models: modelsToSave,
-    });
-    setProvSaved(true);
-    setTimeout(() => setProvSaved(false), 1400);
+    if (!providerDraft) return;
+    const seq = ++fetchSeqRef.current;
+    setFetchingModels(false);
+    setFetchStatus(null);
+    setProvSaved(false);
+    try {
+      await upsertProvider({ ...providerDraft, models: nextModels ?? provModels });
+      if (fetchSeqRef.current !== seq) return;
+      setProvSaved(true);
+      setTimeout(() => {
+        if (fetchSeqRef.current === seq) setProvSaved(false);
+      }, 1400);
+    } catch (err) {
+      if (fetchSeqRef.current !== seq) return;
+      if (nextModels && selectedProvider) setProvModels(selectedProvider.models);
+      setFetchStatus({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+    }
   };
 
   const handleFetchModels = async () => {
-    if (!selectedProvider) return;
-    const targetProvId = selectedProvider.id;
+    if (!providerDraft) return;
+    const targetProvId = providerDraft.id;
     const seq = ++fetchSeqRef.current;
-    // Save latest baseUrl / apiKey / protocol before fetching
-    await upsertProvider({
-      ...selectedProvider,
-      name: provName.trim() || selectedProvider.name,
-      protocol: provProtocol,
-      baseUrl: provBaseUrl.trim(),
-      apiKey: provApiKey.trim(),
-      enabled: provEnabled,
-      models: provModels,
-    });
-
+    setProvSaved(false);
     setFetchingModels(true);
     setFetchStatus(null);
     try {
+      await upsertProvider(providerDraft);
+      if (fetchSeqRef.current !== seq || selectedProviderIdRef.current !== targetProvId) return;
       const res = await fetchProviderModels({
         providerId: targetProvId,
-        protocol: provProtocol,
-        baseUrl: provBaseUrl.trim(),
-        apiKey: provApiKey.trim(),
-        existingModels: provModels,
+        protocol: providerDraft.protocol,
+        baseUrl: providerDraft.baseUrl,
+        apiKey: providerDraft.apiKey,
+        existingModels: providerDraft.models,
       });
       if (fetchSeqRef.current !== seq || selectedProviderIdRef.current !== targetProvId) {
         return;
@@ -737,6 +755,7 @@ export const SettingsModal: React.FC = () => {
                           {isZh ? "供应商名称" : "Provider Name"}
                         </label>
                         <input
+                          aria-label={isZh ? "供应商名称" : "Provider Name"}
                           value={provName}
                           onChange={(e) => setProvName(e.target.value)}
                           className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
@@ -747,6 +766,7 @@ export const SettingsModal: React.FC = () => {
                           {isZh ? "接口协议" : "Protocol"}
                         </label>
                         <select
+                          aria-label={isZh ? "接口协议" : "Protocol"}
                           value={provProtocol}
                           onChange={(e) => setProvProtocol(e.target.value as LlmProvider)}
                           className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
@@ -765,6 +785,7 @@ export const SettingsModal: React.FC = () => {
                         API Base URL
                       </label>
                       <input
+                        aria-label="API Base URL"
                         value={provBaseUrl}
                         onChange={(e) => setProvBaseUrl(e.target.value)}
                         placeholder="https://api.openai.com/v1"
@@ -783,6 +804,7 @@ export const SettingsModal: React.FC = () => {
                       </label>
                       <div className="flex items-center gap-1.5">
                         <input
+                          aria-label="API Key"
                           type={showApiKey ? "text" : "password"}
                           value={provApiKey}
                           onChange={(e) => setProvApiKey(e.target.value)}
@@ -791,6 +813,7 @@ export const SettingsModal: React.FC = () => {
                         />
                         <button
                           type="button"
+                          aria-label={showApiKey ? (isZh ? "隐藏 API Key" : "Hide API key") : (isZh ? "显示 API Key" : "Show API key")}
                           onClick={() => setShowApiKey((v) => !v)}
                           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                         >
@@ -989,7 +1012,7 @@ export const SettingsModal: React.FC = () => {
                                       {isZh ? "默认模型" : "Default"}
                                     </span>
                                   ) : (
-                                    m.enabled && (
+                                    m.enabled && provEnabled && selectedProvider.enabled && (
                                       <button
                                         type="button"
                                         onClick={() =>
@@ -1003,6 +1026,7 @@ export const SettingsModal: React.FC = () => {
                                   )}
                                   <button
                                     type="button"
+                                    aria-label={isZh ? `移除模型 ${m.id}` : `Remove model ${m.id}`}
                                     onClick={() => void handleRemoveModel(m.id)}
                                     className="rounded p-1 text-[var(--text-muted)] hover:text-rose-400"
                                   >

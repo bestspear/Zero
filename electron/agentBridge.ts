@@ -44,12 +44,18 @@ export class AgentBridge {
   private loopEngine: AgentLoopEngine;
   private autoResumeTriggered = false;
   private disposed = false;
+  private shuttingDown = false;
+  private reconnect: {
+    activeRuns: ReturnType<AgentLoopEngine["listActiveRuns"]>;
+    events: Record<string, unknown>[];
+  } | null = null;
   private pendingApprovals = new Map<
     string,
     {
       runId: string;
       conversationId: string;
       parentConversationId?: string;
+      event: Record<string, unknown>;
       resolve: (decision: "approved" | "rejected") => void;
     }
   >();
@@ -78,10 +84,11 @@ export class AgentBridge {
       mcpManager: this.mcpManager,
     });
 
-    // Reject dangling approval prompts if the renderer reloads or crashes so tool loops never deadlock
-    this.mainWindow.webContents.on("did-start-navigation", (_e, _url, isInPlace, isMainFrame) => {
-      if (isMainFrame && !isInPlace) {
-        this.rejectAllPendingApprovals();
+    // Reload replaces the renderer without stopping its agent. Keep events
+    // from the navigation boundary until the new UI has subscribed.
+    this.mainWindow.webContents.on("did-start-navigation", (details) => {
+      if (details.isMainFrame && !details.isSameDocument) {
+        this.reconnect ??= { activeRuns: this.listActiveRuns(), events: [] };
       }
     });
     this.mainWindow.webContents.on("render-process-gone", () => {
@@ -97,6 +104,7 @@ export class AgentBridge {
   }
 
   prepareShutdown() {
+    this.shuttingDown = true;
     this.rejectAllPendingApprovals();
     this.loopEngine.prepareShutdown();
   }
@@ -112,10 +120,37 @@ export class AgentBridge {
 
   private emit(payload: Record<string, unknown>) {
     if (this.disposed || this.mainWindow.isDestroyed()) return;
-    this.mainWindow.webContents.send(AGENT_EVENT_CHANNEL, {
-      timestamp: Date.now(),
-      ...payload,
-    });
+    const event: Record<string, unknown> = { timestamp: Date.now(), ...payload };
+    if (this.reconnect) {
+      // Pending approvals are replayed from the authoritative map on attach.
+      if (event.type === "approval_requested") return;
+      const events = this.reconnect.events;
+      const last = events.at(-1);
+      if (last && event.type === last.type && event.runId === last.runId &&
+          event.conversationId === last.conversationId) {
+        if ((event.type === "text_delta" || event.type === "thinking_delta") &&
+            event.blockId === last.blockId) {
+          last.delta = String(last.delta) + String(event.delta);
+          return;
+        }
+        if (event.type === "tool_output_delta" && event.toolCallId === last.toolCallId) {
+          events.pop(); // Tool output is a complete snapshot.
+        }
+      }
+      events.push(event);
+      if (events.length > 4096) events.shift();
+      return;
+    }
+    this.mainWindow.webContents.send(AGENT_EVENT_CHANNEL, event);
+  }
+
+  attachRenderer() {
+    const snapshot = this.reconnect ?? { activeRuns: this.listActiveRuns(), events: [] };
+    this.reconnect = null;
+    return {
+      activeRuns: snapshot.activeRuns,
+      events: [...snapshot.events, ...Array.from(this.pendingApprovals.values(), item => item.event)],
+    };
   }
 
   private notifySkillsChanged() {
@@ -196,13 +231,8 @@ export class AgentBridge {
           const onAbort = () => finish("rejected");
           info.signal?.addEventListener("abort", onAbort, { once: true });
 
-          this.pendingApprovals.set(approvalId, {
-            runId: info.runId,
-            conversationId: info.conversationId,
-            parentConversationId: info.parentConversationId,
-            resolve: finish,
-          });
-          this.emit({
+          const event = {
+            timestamp: Date.now(),
             runId: info.runId,
             conversationId: info.conversationId,
             type: "approval_requested",
@@ -219,7 +249,15 @@ export class AgentBridge {
                   subagentTitle: info.subagentTitle,
                 }
               : {}),
+          };
+          this.pendingApprovals.set(approvalId, {
+            runId: info.runId,
+            conversationId: info.conversationId,
+            parentConversationId: info.parentConversationId,
+            resolve: finish,
+            event,
           });
+          this.emit(event);
         });
       },
       onSkillsChanged: () => this.notifySkillsChanged(),
@@ -241,7 +279,9 @@ export class AgentBridge {
       return { started: false };
     }
     const sess = this.sessionStore.get(conversationId);
-    if (!sess) return { started: false };
+    if (!sess || !this.sessionStore.listResumableSessions().some(item => item.id === conversationId)) {
+      return { started: false };
+    }
     const runId = `run-res-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
     void this.loopEngine
       .resumeFromSnapshot(
@@ -350,11 +390,18 @@ export class AgentBridge {
         attachments: payload.attachments,
         createdAt: Date.now(),
       });
-      // Immediately wake any blocking `wait` tool in this session without killing running tasks
-      this.taskManager.notifySessionInterjection(conversationId);
+      this.loopEngine.notifySessionInterjection(conversationId);
       return { ok: true, mode: "interjected" };
     }
     return { ok: true, mode: "run_now" };
+  }
+
+  cancelInterjection(
+    conversationId: string,
+    interjectionId: string
+  ): { ok: boolean; removed: boolean } {
+    const removed = this.sessionStore.removeInterjection(conversationId, interjectionId);
+    return { ok: true, removed };
   }
 
   /**
@@ -364,9 +411,10 @@ export class AgentBridge {
    * - If that session is idle, wakes up that exact session with a dedicated callback run!
    */
   private handleAsyncCallback(envelope: CallbackEnvelope) {
-    if (this.disposed) return;
+    if (this.disposed || this.shuttingDown || envelope.status === "cancelled") return;
     const target = this.sessionStore.get(envelope.targetSessionId);
-    if (!target) return;
+    if (!target || target.status === "paused" || target.status === "cancelled" ||
+        target.status === "interrupted" || target.stopReason === "user_paused") return;
 
     if (this.loopEngine.isSessionRunning(envelope.targetSessionId)) {
       this.emit({
@@ -401,7 +449,7 @@ export class AgentBridge {
     });
 
     // Target session is idle -> wake it up cleanly with the callback payload
-    const runId = `run-cb-${Date.now().toString(36)}`;
+    const runId = `run-cb-${Date.now().toString(36)}-${envelope.id}`;
     const kindLabel =
       envelope.kind === "subagent" ? "子Agent" : envelope.kind === "mcp" ? "MCP任务" : "后台命令";
     const wakeupPrompt =
@@ -480,24 +528,29 @@ export class AgentBridge {
     apiKey: string;
     existingModels?: ConfiguredModel[];
   }): Promise<FetchModelsResult & { config?: AgentConfig }> {
-    const result = await fetchProviderModels(params);
-    if (result.ok && params.providerId) {
-      const existing = this.configStore
-        .getConfig()
-        .providers.find((p) => p.id === params.providerId);
-      if (existing) {
-        const config = this.configStore.upsertProvider({
-          ...existing,
-          protocol: params.protocol,
-          baseUrl: params.baseUrl,
-          apiKey: params.apiKey,
-          models: result.models,
-          lastFetchedAt: Date.now(),
-        });
-        return { ...result, config };
-      }
+    if (!params.providerId) return fetchProviderModels(params);
+    const findProvider = () => this.configStore.getConfig().providers.find((p) => p.id === params.providerId);
+    const original = findProvider();
+    const result = await fetchProviderModels({ ...params, existingModels: original?.models ?? params.existingModels });
+    if (!result.ok) return result;
+
+    // Discovery may outlive the editor. Never restore a deleted provider, old
+    // credentials, or a model selection changed while the request was in flight.
+    const current = findProvider();
+    if (!current || current.protocol !== params.protocol || current.baseUrl !== params.baseUrl.trim() ||
+        current.apiKey !== params.apiKey.trim() || current.lastFetchedAt !== original?.lastFetchedAt ||
+        JSON.stringify(current.models) !== JSON.stringify(original?.models)) {
+      return {
+        ok: false,
+        error: "Provider changed while fetching models. Refresh the list again.",
+        models: current?.models ?? [],
+        latencyMs: result.latencyMs,
+      };
     }
-    return result;
+    const config = this.configStore.upsertProvider({
+      ...current, models: result.models, lastFetchedAt: Date.now(),
+    });
+    return { ...result, config };
   }
 
   listCoreTools() {
@@ -537,7 +590,11 @@ export class AgentBridge {
   }
 
   listSessions(limit = 30) {
-    return this.sessionStore.listSessions(limit);
+    // Only the renderer needs the pending input tray, not the model-facing session tool.
+    return this.sessionStore.listSessions(limit).map(s => ({
+      ...s,
+      pendingInterjections: this.sessionStore.get(s.id)?.pendingInterjections,
+    }));
   }
 
   listSubagentSessions(parentConversationId?: string) {
@@ -627,11 +684,9 @@ export class AgentBridge {
     decision: "approved" | "rejected"
   ) {
     const item = this.pendingApprovals.get(approvalId);
-    const parentConversationId = item?.parentConversationId;
-    if (item) {
-      this.pendingApprovals.delete(approvalId);
-      item.resolve(decision);
-    }
+    if (!item || item.conversationId !== conversationId || item.runId !== runId) return;
+    const parentConversationId = item.parentConversationId;
+    item.resolve(decision);
     const sess = this.sessionStore.get(conversationId);
     const isSub = Boolean(parentConversationId || sess?.role === "subagent");
     this.emit({

@@ -10,6 +10,7 @@ import {
   type WebContents,
 } from "electron";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 /**
  * Single persistent Chromium partition shared by BOTH:
@@ -106,6 +107,7 @@ interface InternalTab {
   canGoBack: boolean;
   canGoForward: boolean;
   debuggerAttached: boolean;
+  navigation?: AbortController;
   consoleLogs: BrowserConsoleEntry[];
   networkLogs: BrowserNetworkEntry[];
   lastScreenshot?: string;
@@ -428,6 +430,18 @@ function makeTabId(mode: BrowserTabMode): string {
     .slice(2, 6)}`;
 }
 
+// Stop waiting on a shared debugger operation without detaching the debugger
+// or terminating page scripts owned by other tabs or conversations.
+function abortable<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return operation;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    operation.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    if (signal.aborted) onAbort();
+  });
+}
+
 export class BrowserEngine {
   private mainWindow: BrowserWindow;
   private sharedSession: Session;
@@ -591,6 +605,9 @@ export class BrowserEngine {
     wc.on("will-navigate", (event, navUrl) => {
       if (!isAllowedBrowserUrl(navUrl)) {
         event.preventDefault();
+      } else {
+        // A page-initiated navigation no longer belongs to an older tool.
+        tab.navigation?.abort();
       }
     });
 
@@ -913,9 +930,11 @@ export class BrowserEngine {
           }),
         ]);
 
-      await withTimeout(dbg.sendCommand("Page.enable"), 2000);
-      await withTimeout(dbg.sendCommand("Runtime.enable"), 2000);
-      await withTimeout(dbg.sendCommand("Network.enable"), 2000);
+      // A fresh offscreen tab may not acknowledge commands until its first
+      // load. Send all three now, with Network first for initial requests.
+      await Promise.all(["Network.enable", "Page.enable", "Runtime.enable"].map(
+        (method) => withTimeout(dbg.sendCommand(method), 500)
+      ));
     })().finally(() => {
       if (this.debuggerPromises.get(tab.id) === promise) {
         this.debuggerPromises.delete(tab.id);
@@ -930,15 +949,18 @@ export class BrowserEngine {
     tab: InternalTab,
     method: string,
     params?: Record<string, unknown>,
-    timeoutMs = 30_000
+    timeoutMs = 30_000,
+    signal?: AbortSignal
   ): Promise<T> {
-    await this.ensureDebugger(tab);
+    signal?.throwIfAborted();
+    await abortable(this.ensureDebugger(tab), signal);
+    signal?.throwIfAborted();
     if (tab.webContents.isDestroyed()) {
       throw new Error("Target browser tab has been closed");
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      return (await Promise.race([
+      return (await abortable(Promise.race([
         tab.webContents.debugger.sendCommand(method, params || {}),
         new Promise<never>((_, reject) => {
           timer = setTimeout(
@@ -947,7 +969,7 @@ export class BrowserEngine {
           );
           timer.unref?.();
         }),
-      ])) as T;
+      ]), signal)) as T;
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -956,7 +978,8 @@ export class BrowserEngine {
   private async evalInPage<T = unknown>(
     tab: InternalTab,
     expression: string,
-    awaitPromise = true
+    awaitPromise = true,
+    signal?: AbortSignal
   ): Promise<T> {
     const res = await this.sendCDP<{
       result?: { value?: T; description?: string; type?: string };
@@ -966,7 +989,7 @@ export class BrowserEngine {
       returnByValue: true,
       awaitPromise,
       userGesture: true,
-    });
+    }, undefined, signal);
 
     if (res.exceptionDetails) {
       const msg =
@@ -982,8 +1005,10 @@ export class BrowserEngine {
     url: string,
     tabId?: string,
     mode?: BrowserTabMode,
-    timeoutMs = 20000
+    timeoutMs = 20000,
+    signal?: AbortSignal
   ): Promise<{ tabId: string; mode: BrowserTabMode; url: string; title: string }> {
+    signal?.throwIfAborted();
     const tab = this.resolveTab(tabId, mode);
     if (tab.webContents.isDestroyed()) {
       throw new Error("Target browser tab has been closed");
@@ -991,91 +1016,17 @@ export class BrowserEngine {
     const normalized = normalizeUrl(url);
     const clampedTimeout = Math.min(60_000, Math.max(1_000, timeoutMs));
 
-    // Attach CDP debugger BEFORE loadURL so initial page network/XHR requests are captured
-    await this.ensureDebugger(tab).catch(() => {});
-
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          cleanup();
-          resolve(); // Return current partial state on slow pages rather than crashing
-        }
-      }, clampedTimeout);
-      timer.unref?.();
-
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve();
-      };
-
-      const onInPage = (_e: unknown, _url: string, isMainFrame: boolean) => {
-        if (isMainFrame) finish();
-      };
-
-      const onDestroyed = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error("Target browser tab was closed during navigation"));
-      };
-
-      const onFail = (_e: unknown, code: number, desc: string, _url: string, isMainFrame: boolean) => {
-        if (!isMainFrame || code === -3) return; // Ignore subframes & ERR_ABORTED redirects
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error(`Navigation failed (${code}): ${desc}`));
-      };
-
-      const cleanup = () => {
-        clearTimeout(timer);
-        if (!tab.webContents.isDestroyed()) {
-          tab.webContents.removeListener("did-finish-load", finish);
-          tab.webContents.removeListener("did-navigate-in-page", onInPage);
-          tab.webContents.removeListener("did-fail-load", onFail);
-          tab.webContents.removeListener("destroyed", onDestroyed);
-        }
-      };
-
-      tab.webContents.once("did-finish-load", finish);
-      tab.webContents.on("did-navigate-in-page", onInPage);
-      tab.webContents.on("did-fail-load", onFail);
-      tab.webContents.once("destroyed", onDestroyed);
-
-      tab.webContents.loadURL(normalized).then(
-        () => {
-          // Resolves immediately on same-URL hash navigations without hanging for 20s
-          finish();
-        },
-        (err) => {
-          if (String(err).includes("ERR_ABORTED")) {
-            // Allow client-side redirect to settle briefly, then resolve instead of hanging 20s
-            setTimeout(() => {
-              if (!settled && !tab.webContents.isDestroyed() && !tab.webContents.isLoading()) {
-                finish();
-              }
-            }, 300).unref?.();
-            return;
-          }
-          if (!settled) {
-            settled = true;
-            cleanup();
-            reject(err);
-          }
-        }
-      );
-    });
+    await this.waitForTabNavigation(
+      tab, () => tab.webContents.loadURL(normalized), signal, clampedTimeout, true
+    );
 
     if (tab.webContents.isDestroyed()) {
       throw new Error("Target browser tab was closed during navigation");
     }
 
     // Attach CDP debugger once the renderer process is live so network/DOM tools are ready
-    await this.ensureDebugger(tab).catch(() => {});
+    await abortable(this.ensureDebugger(tab).catch(() => {}), signal);
+    signal?.throwIfAborted();
 
     if (!tab.webContents.isDestroyed()) {
       tab.url = tab.webContents.getURL() || normalized;
@@ -1091,36 +1042,80 @@ export class BrowserEngine {
     };
   }
 
-  private async waitForTabNavigation(tab: InternalTab, trigger: () => void, timeoutMs = 15_000): Promise<void> {
-    if (tab.webContents.isDestroyed()) return;
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (!tab.webContents.isDestroyed()) {
-          tab.webContents.removeListener("did-finish-load", done);
-          tab.webContents.removeListener("did-navigate-in-page", onInPage);
-          tab.webContents.removeListener("did-fail-load", onFail);
-          tab.webContents.removeListener("destroyed", done);
+  private async waitForTabNavigation(
+    tab: InternalTab,
+    trigger: () => void | Promise<void>,
+    signal?: AbortSignal,
+    timeoutMs = 15_000,
+    loadUrl = false
+  ): Promise<void> {
+    signal?.throwIfAborted();
+    const wc = tab.webContents;
+    if (wc.isDestroyed()) throw new Error("Target browser tab has been closed");
+    const previous = tab.navigation;
+    const owner = new AbortController();
+    tab.navigation = owner;
+    previous?.abort();
+    const request = signal ? AbortSignal.any([signal, owner.signal]) : owner.signal;
+
+    try {
+      if (loadUrl) await abortable(this.ensureDebugger(tab).catch(() => {}), request);
+      request.throwIfAborted();
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let redirectTimer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (error?: unknown) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          clearTimeout(redirectTimer);
+          request.removeEventListener("abort", onAbort);
+          wc.removeListener("did-finish-load", done);
+          wc.removeListener("did-navigate-in-page", onInPage);
+          wc.removeListener("did-fail-load", onFail);
+          wc.removeListener("destroyed", onDestroyed);
+          if (error) reject(error);
+          else resolve();
+        };
+        const done = () => finish();
+        const onDestroyed = () => finish(new Error("Target browser tab was closed during navigation"));
+        const onInPage = (_e: unknown, _url: string, main: boolean) => {
+          if (main) done();
+        };
+        const onFail = (_e: unknown, code: number, desc: string, _url: string, main: boolean) => {
+          if (!main || (loadUrl && code === -3)) return;
+          finish(loadUrl ? new Error(`Navigation failed (${code}): ${desc}`) : undefined);
+        };
+        const onAbort = () => {
+          finish(request.reason);
+          // A newer tool or a user navigation on the same tab may already
+          // have taken over. Only stop the load started by this operation.
+          if (signal?.aborted && tab.navigation === owner && !wc.isDestroyed()) wc.stop();
+        };
+        const timer = setTimeout(done, timeoutMs);
+        timer.unref?.();
+        request.addEventListener("abort", onAbort, { once: true });
+        wc.once("did-finish-load", done);
+        wc.on("did-navigate-in-page", onInPage);
+        wc.on("did-fail-load", onFail);
+        wc.once("destroyed", onDestroyed);
+        try {
+          trigger()?.then(done, (err) => {
+            if (settled) return;
+            if (!String(err).includes("ERR_ABORTED")) return finish(err);
+            // Allow a client-side redirect to settle before reporting success.
+            redirectTimer = setTimeout(() => {
+              if (!wc.isDestroyed() && !wc.isLoading()) done();
+            }, 300);
+            redirectTimer.unref?.();
+          });
+        } catch (err) {
+          finish(err);
         }
-        resolve();
-      };
-      const onInPage = (_e: unknown, _u: string, isMainFrame: boolean) => {
-        if (isMainFrame) done();
-      };
-      const onFail = (_e: unknown, _c: number, _d: string, _u: string, isMainFrame: boolean) => {
-        if (isMainFrame) done();
-      };
-      const timer = setTimeout(done, timeoutMs);
-      timer.unref?.();
-      tab.webContents.once("did-finish-load", done);
-      tab.webContents.on("did-navigate-in-page", onInPage);
-      tab.webContents.on("did-fail-load", onFail);
-      tab.webContents.once("destroyed", done);
-      trigger();
-    });
+      });
+    } finally {
+      if (tab.navigation === owner) tab.navigation = undefined;
+    }
   }
 
   async captureScreenshot(
@@ -1222,7 +1217,8 @@ export class BrowserEngine {
 
   private async resolveElementCenter(
     tab: InternalTab,
-    target: { ref?: string; selector?: string; x?: number; y?: number }
+    target: { ref?: string; selector?: string; x?: number; y?: number },
+    signal?: AbortSignal
   ): Promise<{ x: number; y: number; tag?: string; text?: string }> {
     if (typeof target.x === "number" && typeof target.y === "number") {
       return { x: target.x, y: target.y };
@@ -1256,7 +1252,8 @@ export class BrowserEngine {
           text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 80)
         };
       })()`,
-      false
+      false,
+      signal
     );
 
     if (!info?.found) {
@@ -1267,14 +1264,18 @@ export class BrowserEngine {
 
   async executeTool(
     name: string,
-    args: Record<string, unknown> = {}
+    args: Record<string, unknown> = {},
+    signal?: AbortSignal
   ): Promise<BrowserToolResult> {
     const start = Date.now();
     const tabId = typeof args.tabId === "string" ? args.tabId : undefined;
     const mode =
       args.mode === "webview" || args.mode === "headless" ? args.mode : undefined;
 
+    const sendInput = (tab: InternalTab, method: string, params: Record<string, unknown>) =>
+      this.sendCDP(tab, method, params, undefined, signal);
     try {
+      signal?.throwIfAborted();
       switch (name) {
         case "browser_navigate": {
           const url = String(args.url || "");
@@ -1283,7 +1284,8 @@ export class BrowserEngine {
             url,
             tabId,
             mode,
-            typeof args.timeoutMs === "number" ? args.timeoutMs : 20000
+            typeof args.timeoutMs === "number" ? args.timeoutMs : 20000,
+            signal
           );
           return { ok: true, tool: name, tabId: res.tabId, mode: res.mode, data: res, durationMs: Date.now() - start };
         }
@@ -1293,7 +1295,7 @@ export class BrowserEngine {
           const initialUrl = typeof args.url === "string" ? args.url : undefined;
           const tab = this.createTab(targetMode);
           if (initialUrl) {
-            await this.navigateTab(initialUrl, tab.id, targetMode);
+            await this.navigateTab(initialUrl, tab.id, targetMode, undefined, signal);
           }
           return {
             ok: true,
@@ -1337,7 +1339,7 @@ export class BrowserEngine {
           const tab = this.resolveTab(tabId, mode);
           const canGo = tab.webContents.navigationHistory.canGoBack();
           if (canGo) {
-            await this.waitForTabNavigation(tab, () => tab.webContents.navigationHistory.goBack());
+            await this.waitForTabNavigation(tab, () => tab.webContents.navigationHistory.goBack(), signal);
           }
           const curUrl = !tab.webContents.isDestroyed() ? tab.webContents.getURL() : tab.url;
           return {
@@ -1354,7 +1356,7 @@ export class BrowserEngine {
           const tab = this.resolveTab(tabId, mode);
           const canGo = tab.webContents.navigationHistory.canGoForward();
           if (canGo) {
-            await this.waitForTabNavigation(tab, () => tab.webContents.navigationHistory.goForward());
+            await this.waitForTabNavigation(tab, () => tab.webContents.navigationHistory.goForward(), signal);
           }
           const curUrl = !tab.webContents.isDestroyed() ? tab.webContents.getURL() : tab.url;
           return {
@@ -1369,7 +1371,7 @@ export class BrowserEngine {
 
         case "browser_reload": {
           const tab = this.resolveTab(tabId, mode);
-          await this.waitForTabNavigation(tab, () => tab.webContents.reload());
+          await this.waitForTabNavigation(tab, () => tab.webContents.reload(), signal);
           const curUrl = !tab.webContents.isDestroyed() ? tab.webContents.getURL() : tab.url;
           return {
             ok: true,
@@ -1445,7 +1447,8 @@ export class BrowserEngine {
                 text,
               };
             })()`,
-            false
+            false,
+            signal
           );
 
           return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data, durationMs: Date.now() - start };
@@ -1458,24 +1461,24 @@ export class BrowserEngine {
             selector: typeof args.selector === "string" ? args.selector : undefined,
             x: typeof args.x === "number" ? args.x : undefined,
             y: typeof args.y === "number" ? args.y : undefined,
-          });
+          }, signal);
           const button =
             args.button === "right" || args.button === "middle" ? args.button : "left";
           const clickCount = typeof args.clickCount === "number" ? args.clickCount : 1;
 
-          await this.sendCDP(tab, "Input.dispatchMouseEvent", {
+          await sendInput(tab, "Input.dispatchMouseEvent", {
             type: "mouseMoved",
             x: pos.x,
             y: pos.y,
           });
-          await this.sendCDP(tab, "Input.dispatchMouseEvent", {
+          await sendInput(tab, "Input.dispatchMouseEvent", {
             type: "mousePressed",
             x: pos.x,
             y: pos.y,
             button,
             clickCount,
           });
-          await this.sendCDP(tab, "Input.dispatchMouseEvent", {
+          await sendInput(tab, "Input.dispatchMouseEvent", {
             type: "mouseReleased",
             x: pos.x,
             y: pos.y,
@@ -1496,15 +1499,15 @@ export class BrowserEngine {
             const pos = await this.resolveElementCenter(tab, {
               ref: typeof args.ref === "string" ? args.ref : undefined,
               selector: typeof args.selector === "string" ? args.selector : undefined,
-            });
-            await this.sendCDP(tab, "Input.dispatchMouseEvent", {
+            }, signal);
+            await sendInput(tab, "Input.dispatchMouseEvent", {
               type: "mousePressed",
               x: pos.x,
               y: pos.y,
               button: "left",
               clickCount: 1,
             });
-            await this.sendCDP(tab, "Input.dispatchMouseEvent", {
+            await sendInput(tab, "Input.dispatchMouseEvent", {
               type: "mouseReleased",
               x: pos.x,
               y: pos.y,
@@ -1520,7 +1523,8 @@ export class BrowserEngine {
                   el.focus({ preventScroll: true });
                 }
               })()`,
-              false
+              false,
+              signal
             );
           }
 
@@ -1550,23 +1554,24 @@ export class BrowserEngine {
                   document.execCommand('delete', false);
                 }
               })()`,
-              false
+              false,
+              signal
             );
           }
 
           if (text.length > 0) {
-            await this.sendCDP(tab, "Input.insertText", { text });
+            await sendInput(tab, "Input.insertText", { text });
           }
 
           if (args.pressEnter) {
-            await this.sendCDP(tab, "Input.dispatchKeyEvent", {
+            await sendInput(tab, "Input.dispatchKeyEvent", {
               type: "keyDown",
               key: "Enter",
               code: "Enter",
               windowsVirtualKeyCode: 13,
               text: "\r",
             });
-            await this.sendCDP(tab, "Input.dispatchKeyEvent", {
+            await sendInput(tab, "Input.dispatchKeyEvent", {
               type: "keyUp",
               key: "Enter",
               code: "Enter",
@@ -1588,14 +1593,14 @@ export class BrowserEngine {
           const tab = this.resolveTab(tabId, mode);
           const key = String(args.key || "Enter");
           const mapped = KEY_CODE_MAP[key];
-          await this.sendCDP(tab, "Input.dispatchKeyEvent", {
+          await sendInput(tab, "Input.dispatchKeyEvent", {
             type: "keyDown",
             key,
             code: mapped?.code || key,
             windowsVirtualKeyCode: mapped?.keyCode || 0,
             text: mapped?.text || (key.length === 1 ? key : undefined),
           });
-          await this.sendCDP(tab, "Input.dispatchKeyEvent", {
+          await sendInput(tab, "Input.dispatchKeyEvent", {
             type: "keyUp",
             key,
             code: mapped?.code || key,
@@ -1623,7 +1628,8 @@ export class BrowserEngine {
               window.scrollBy(${dx}, ${dy});
               return { scrollX: window.scrollX, scrollY: window.scrollY };
             })()`,
-            false
+            false,
+            signal
           );
           return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: scrollState, durationMs: Date.now() - start };
         }
@@ -1632,7 +1638,7 @@ export class BrowserEngine {
           const tab = this.resolveTab(tabId, mode);
           if (typeof args.ms === "number" && !args.selector && !args.text) {
             const capped = Math.min(30000, Math.max(0, args.ms));
-            await new Promise((r) => setTimeout(r, capped));
+            await delay(capped, undefined, { signal });
             return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { waitedMs: capped }, durationMs: Date.now() - start };
           }
           const selector = typeof args.selector === "string" && args.selector.trim() ? args.selector : null;
@@ -1658,7 +1664,8 @@ export class BrowserEngine {
                   if (${text ? "true" : "false"} && !(document.body?.innerText || '').includes(${JSON.stringify(text)})) return false;
                   return true;
                 })()`,
-                false
+                false,
+                signal
               );
               if (matched) {
                 return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { matched: true }, durationMs: Date.now() - start };
@@ -1670,7 +1677,7 @@ export class BrowserEngine {
                 throw evalErr;
               }
             }
-            await new Promise((r) => setTimeout(r, 150));
+            await delay(150, undefined, { signal });
           }
           throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
         }
@@ -1678,7 +1685,7 @@ export class BrowserEngine {
         case "browser_evaluate": {
           const tab = this.resolveTab(tabId, mode);
           const expression = String(args.expression || "");
-          const result = await this.evalInPage(tab, expression, args.awaitPromise !== false);
+          const result = await this.evalInPage(tab, expression, args.awaitPromise !== false, signal);
           return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { result }, durationMs: Date.now() - start };
         }
 
@@ -1738,18 +1745,21 @@ export class BrowserEngine {
           if (typeof args.url === "string" && args.url) {
             const cookies = await this.sharedSession.cookies.get({ url: args.url });
             for (const c of cookies) {
+              signal?.throwIfAborted();
               const host = (c.domain || "").replace(/^\./, "");
               const removeUrl = host
                 ? `${c.secure ? "https" : "http"}://${host}${c.path || "/"}`
                 : args.url;
-              await this.sharedSession.cookies.remove(removeUrl, c.name).catch(() =>
-                this.sharedSession.cookies.remove(args.url as string, c.name)
-              );
+              await this.sharedSession.cookies.remove(removeUrl, c.name).catch(() => {
+                signal?.throwIfAborted();
+                return this.sharedSession.cookies.remove(args.url as string, c.name);
+              });
             }
           } else {
             await this.sharedSession.clearStorageData({ storages: ["cookies"] });
           }
           if (args.clearCache) {
+            signal?.throwIfAborted();
             await this.sharedSession.clearCache();
           }
           return {

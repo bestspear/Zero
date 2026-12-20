@@ -12,6 +12,7 @@ import {
   searchWorkspaceFiles,
 } from "../workspaceService";
 import type { McpManager, NativeMcpToolRef } from "./mcpManager";
+import { killProcessTree } from "./processTree";
 import type { SessionStore } from "./sessionStore";
 import type { SkillStore } from "./skillStore";
 import {
@@ -580,56 +581,6 @@ function parseObjectOrJsonString(val: unknown): Record<string, unknown> | undefi
   return undefined;
 }
 
-function killProcessTree(child: ReturnType<typeof spawn>): void {
-  const pid = child.pid;
-  if (!pid) {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-    return;
-  }
-  if (process.platform !== "win32") {
-    try {
-      process.kill(-pid, "SIGTERM");
-    } catch {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-    }
-    const hardKill = setTimeout(() => {
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-      }
-    }, 1500);
-    hardKill.unref?.();
-    // Clear SIGKILL timer as soon as child exits so we never signal a recycled PID
-    child.once("exit", () => clearTimeout(hardKill));
-  } else {
-    try {
-      spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      }).unref();
-    } catch {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-    }
-  }
-}
-
 function appendRollingBuffer(current: string, chunk: string, maxChars = 24 * 1024): string {
   const next = current + chunk;
   if (next.length <= maxChars) return next;
@@ -855,10 +806,11 @@ async function executeTrackedMcpToolCall(
   return {
     ok: true,
     category: "mcp",
-    summary: `MCP ${params.server}/${params.tool} 仍在运行（巡检 ${taskId}）`,
+    summary: waitRes.interjected ? "MCP 调用已转入后台" : `MCP ${params.server}/${params.tool} 仍在运行（巡检 ${taskId}）`,
     output: JSON.stringify(
       {
-        status: "running_checkpoint",
+        status: waitRes.interjected ? "running" : "running_checkpoint",
+        interjected: waitRes.interjected,
         taskId,
         server: params.server,
         tool: params.tool,
@@ -881,6 +833,13 @@ export async function executeCoreTool(
   ctx: ToolExecutionContext
 ): Promise<ToolExecutionOutput> {
   try {
+    const ensureCurrent = () => {
+      ctx.signal.throwIfAborted();
+      if (ctx.session.role === "primary" && ctx.session.pendingInterjections?.length) {
+        throw new Error("Skipped because the user sent a new instruction.");
+      }
+    };
+    ensureCurrent();
     // 1. Native MCP tool dispatch (`mcp__<server>__<tool>`)
     const nativeMcpRef: NativeMcpToolRef | null = ctx.mcpManager?.resolveNativeTool(name) ?? null;
     if (nativeMcpRef) {
@@ -921,7 +880,7 @@ export async function executeCoreTool(
           toolArgs.mode = "headless";
         }
 
-        const res = await ctx.browserEngine.executeTool(mapped, toolArgs);
+        const res = await ctx.browserEngine.executeTool(mapped, toolArgs, ctx.signal);
         const formatted = JSON.stringify(
           res.ok ? res.data : { error: res.error },
           (k, v) =>
@@ -1025,7 +984,7 @@ export async function executeCoreTool(
               return { ok: false, category: "edit", summary: `写入 ${rel}`, output: "Rejected by user" };
             }
           }
-          if (ctx.signal.aborted) {
+          if (ctx.signal.aborted || ctx.session.pendingInterjections?.length) {
             return { ok: false, category: "edit", summary: `写入 ${rel}`, output: "Cancelled" };
           }
           let before = "";
@@ -1034,7 +993,9 @@ export async function executeCoreTool(
           } catch {
             // New file
           }
+          ensureCurrent();
           await fsp.mkdir(path.dirname(full), { recursive: true });
+          ensureCurrent();
           await fsp.writeFile(full, content, "utf8");
           return {
             ok: true,
@@ -1083,7 +1044,7 @@ export async function executeCoreTool(
               return { ok: false, category: "edit", summary: `编辑 ${rel}`, output: "Rejected by user" };
             }
           }
-          if (ctx.signal.aborted) {
+          if (ctx.signal.aborted || ctx.session.pendingInterjections?.length) {
             return { ok: false, category: "edit", summary: `编辑 ${rel}`, output: "Cancelled" };
           }
           // Use replacer function so `$&`, `$$`, `` $` ``, `$'` in replacement are NEVER interpreted specially!
@@ -1100,6 +1061,7 @@ export async function executeCoreTool(
 
         if (action === "mkdir") {
           const full = await resolveSafeWritePath(ctx.workspacePath, rel, Boolean(ctx.fullAccess));
+          ensureCurrent();
           await fsp.mkdir(full, { recursive: true });
           return {
             ok: true,
@@ -1133,7 +1095,7 @@ export async function executeCoreTool(
               return { ok: false, category: "edit", summary: `删除 ${rel}`, output: "Rejected by user" };
             }
           }
-          if (ctx.signal.aborted) {
+          if (ctx.signal.aborted || ctx.session.pendingInterjections?.length) {
             return { ok: false, category: "edit", summary: `删除 ${rel}`, output: "Cancelled" };
           }
           await fsp.rm(full, { recursive: true, force: true });
@@ -1499,7 +1461,7 @@ export async function executeCoreTool(
           }
         }
 
-        if (ctx.signal.aborted) {
+        if (ctx.signal.aborted || ctx.session.pendingInterjections?.length) {
           return {
             ok: false,
             category: "terminal",
@@ -1715,7 +1677,9 @@ export async function executeCoreTool(
               : `--- stderr ---\n${r.stderr}`
             : "";
           const combined = [
-            `exitCode: ${r.exitCode ?? -1}${r.spawnError ? ` (SPAWN ERROR: ${r.spawnError})` : ""}`,
+            doneSnap.status === "cancelled"
+              ? "Cancelled. Do not restart this command unless the user asks."
+              : `exitCode: ${r.exitCode ?? -1}${r.spawnError ? ` (SPAWN ERROR: ${r.spawnError})` : ""}`,
             stdoutPart,
             stderrPart,
           ]
@@ -1731,7 +1695,7 @@ export async function executeCoreTool(
         }
 
         // Still running at checkpoint (default 20 min): keep alive unless `killOnTimeout` was requested!
-        if (killOnTimeout) {
+        if (killOnTimeout && waitRes.timedOut) {
           ctx.taskManager.cancelTask(taskId);
           return {
             ok: false,
@@ -1748,11 +1712,12 @@ export async function executeCoreTool(
         return {
           ok: true,
           category: "terminal",
-          summary: `命令仍在运行（已触发巡检 ${taskId}）`,
+          summary: waitRes.interjected ? "命令已转入后台" : `命令仍在运行（已触发巡检 ${taskId}）`,
           output: truncateText(
             JSON.stringify(
               {
-                status: "running_checkpoint",
+                status: waitRes.interjected ? "running" : "running_checkpoint",
+                interjected: waitRes.interjected,
                 taskId,
                 pid: child.pid ?? null,
                 elapsedMs: liveSnap.durationMs,
@@ -2036,9 +2001,9 @@ export async function executeCoreTool(
           return {
             ok: res.status === "completed" || res.status === "running",
             category: "mcp",
-            summary: blocking
-              ? `子 Agent「${title}」完成`
-              : `已后台派发子 Agent「${title}」`,
+            summary: res.status === "running"
+              ? `已后台派发子 Agent「${title}」`
+              : `子 Agent「${title}」${res.status === "completed" ? "完成" : "已终止"}`,
             output: truncateText(JSON.stringify(res, null, 2), 12000),
           };
         }
@@ -2150,8 +2115,19 @@ export async function executeCoreTool(
             throw new Error("configJson is required for mcp.import_json");
           }
           const added = ctx.mcpManager.importConfigJson(rawJson);
+          // Stage the entire batch before awaiting any one approval. A Stop
+          // must not leave the rest eligible for startup on the next launch.
+          if (!ctx.autoApprove) {
+            for (const srv of added) {
+              if (srv.enabled && srv.transport === "stdio") {
+                ctx.mcpManager.upsertServer({ ...srv, enabled: false });
+              }
+            }
+          }
           const connectedResults: Array<Record<string, unknown>> = [];
           for (const srv of added) {
+            ensureCurrent();
+            if (!srv.enabled) continue;
             if (srv.transport === "stdio" && !ctx.autoApprove) {
               const decision = await ctx.requestApproval({
                 title: `启动本地 Stdio MCP 服务：${srv.name}`,
@@ -2169,9 +2145,12 @@ export async function executeCoreTool(
                 });
                 continue;
               }
+              ensureCurrent();
+              ctx.mcpManager.upsertServer(srv);
             }
             try {
-              const st = await ctx.mcpManager.connectServer(srv.id);
+              ensureCurrent();
+              const st = await ctx.mcpManager.connectServer(srv.id, ctx.signal);
               connectedResults.push({
                 id: st.id,
                 name: st.name,
@@ -2223,6 +2202,7 @@ export async function executeCoreTool(
             enabled: true,
           });
           if (srv.transport === "stdio" && !ctx.autoApprove) {
+            ctx.mcpManager.upsertServer({ ...srv, enabled: false });
             const decision = await ctx.requestApproval({
               title: `启动本地 Stdio MCP 服务：${srv.name}`,
               description: `允许启动本地命令进程作为 MCP 服务？`,
@@ -2237,8 +2217,11 @@ export async function executeCoreTool(
                 output: "Rejected by user",
               };
             }
+            ensureCurrent();
+            ctx.mcpManager.upsertServer(srv);
           }
-          const status = await ctx.mcpManager.connectServer(srv.id);
+          ensureCurrent();
+          const status = await ctx.mcpManager.connectServer(srv.id, ctx.signal);
           return {
             ok: status.status === "connected",
             category: "mcp",
@@ -2269,7 +2252,8 @@ export async function executeCoreTool(
               };
             }
           }
-          const status = await ctx.mcpManager.connectServer(target);
+          ensureCurrent();
+          const status = await ctx.mcpManager.connectServer(target, ctx.signal);
           return {
             ok: status.status === "connected",
             category: "mcp",
@@ -2280,7 +2264,7 @@ export async function executeCoreTool(
 
         if (action === "list_tools") {
           const target = typeof args.server === "string" ? args.server.trim() : undefined;
-          const listed = await ctx.mcpManager.listTools(target || undefined);
+          const listed = await ctx.mcpManager.listTools(target || undefined, ctx.signal);
           return {
             ok: true,
             category: "mcp",

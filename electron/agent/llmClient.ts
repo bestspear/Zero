@@ -8,9 +8,31 @@ import type {
   ToolCallItem,
 } from "./types";
 
+export interface LlmRetryInfo {
+  attempt: number;
+  maxRetries: number;
+  delayMs: number;
+  reason: string;
+  hadPartialOutput: boolean;
+}
+
 export interface StreamCallbacks {
   onThinkingDelta?: (delta: string) => void;
   onTextDelta?: (delta: string) => void;
+  onRetry?: (info: LlmRetryInfo) => void;
+}
+
+export interface LlmRequestOptions {
+  /** Max wait for TCP connect + HTTP response headers (TTFB). Defaults to 120s. */
+  requestTimeoutMs?: number;
+  /** Max idle gap between SSE chunks / JSON body read. Defaults to 120s. */
+  streamInactivityTimeoutMs?: number;
+  /** Max automatic retries on timeout, 408/429/5xx, or transient transport errors. Defaults to 3. */
+  maxRetries?: number;
+  /** Base exponential backoff delay in ms. Defaults to 1500ms. */
+  retryBaseDelayMs?: number;
+  /** Cap for exponential backoff and Retry-After delays in ms. Defaults to 30000ms. */
+  retryMaxDelayMs?: number;
 }
 
 function thinkingBudgetTokens(effort: ThinkingEffort): number {
@@ -31,24 +53,60 @@ function thinkingCacheKey(
   provider: string,
   baseUrl: string,
   model: string,
-  effort: ThinkingEffort
+  effort: ThinkingEffort | "off"
 ): string {
   return `${provider}::${baseUrl}::${model}::${effort}`;
 }
 
-function isThinkingParamRejection(status: number, errText: string): boolean {
+export function isContextOverflowError(errText: string): boolean {
+  return /(context_length|maximum context|max.?context|too many tokens|token.?limit|prompt is too long|input is too long|exceeds the context|exceeds maximum|request too large|payload too large|上下文长度|超过最大|超出.*限制|HTTP 413|\(413\))/i.test(
+    errText
+  );
+}
+
+function isAuthOrQuotaError(errText: string): boolean {
+  return /(rate.?limit|quota|insufficient|unauthorized|invalid.?api.?key|authentication|forbidden|billing|payment|\(401\)|\(402\)|\(403\)|\(429\))/i.test(
+    errText
+  );
+}
+
+/**
+ * Matches opaque HTTP 400/422 `invalid_request` errors (e.g. MiniMax `mm-trace-id`
+ * `{"error":{"code":"invalid_request","message":"invalid request"}}`) that provide no
+ * field-level hint — often triggered by unsupported thinking params, oversized `max_tokens`,
+ * or exceeding a model's real server-side context window.
+ */
+export function isOpaqueInvalidRequest400(errText: string): boolean {
+  if (isAuthOrQuotaError(errText)) return false;
+  return (
+    /\((400|422)\)/.test(errText) &&
+    /(invalid_request|invalid request|bad_request|bad request)/i.test(errText)
+  );
+}
+
+function isThinkingParamRejection(
+  status: number,
+  errText: string,
+  allowOpaqueFallback = false
+): boolean {
   if (status !== 400 && status !== 422) return false;
   // Never confuse context length / quota / billing / auth errors with thinking param rejection
+  if (isContextOverflowError(errText) || isAuthOrQuotaError(errText)) {
+    return false;
+  }
   if (
-    /(context_length|maximum context|too many tokens|rate.?limit|quota|insufficient|unauthorized|invalid.?api.?key|authentication)/i.test(
+    /(reason|think|effort|budget|xhigh|max_tokens|max_completion_tokens|temperature|extra_forbidden|extra inputs are not permitted|unrecognized request argument|invalid.?param|unknown field|unsupported.?param|参数有误|参数错误|不支持的参数|\b1210\b)/i.test(
       errText
     )
   ) {
-    return false;
+    return true;
   }
-  return /(reason|think|effort|budget|xhigh|max_tokens|max_completion_tokens|temperature|extra_forbidden|extra inputs are not permitted|unrecognized request argument|invalid.?param|unknown field|unsupported.?param|参数有误|参数错误|不支持的参数|\b1210\b)/i.test(
-    errText
-  );
+  // Gateways like MiniMax return a generic `{"code":"invalid_request","message":"invalid request"}`
+  // when rejecting optional `reasoning_effort` / `thinking` / boosted `max_tokens` params.
+  if (allowOpaqueFallback && /(invalid_request|invalid request|bad_request|bad request)/i.test(errText)) {
+    return true;
+  }
+  return false;
 }
 
 function isAnthropicHistoryThinkingMismatch(errText: string): boolean {
@@ -199,19 +257,258 @@ function safeJsonParseWithError(raw: unknown): {
   }
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 const STREAM_INACTIVITY_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_RETRIES = 3;
+const DEFAULT_RETRY_BASE_DELAY_MS = 1_500;
+const DEFAULT_RETRY_MAX_DELAY_MS = 30_000;
+
+const RETRYABLE_HTTP_STATUSES = new Set([
+  408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529,
+]);
+
+export class LlmTimeoutError extends Error {
+  readonly phase: "request" | "stream";
+  constructor(message: string, phase: "request" | "stream") {
+    super(message);
+    this.name = "LlmTimeoutError";
+    this.phase = phase;
+  }
+}
+
+export class LlmHttpError extends Error {
+  readonly status: number;
+  readonly retryAfterMs?: number;
+  readonly rawBody: string;
+  constructor(prefix: string, status: number, rawBody: string, retryAfterMs?: number) {
+    super(`${prefix} (${status}): ${rawBody.slice(0, 400)}`);
+    this.name = "LlmHttpError";
+    this.status = status;
+    this.rawBody = rawBody;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+class LlmStreamError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LlmStreamError";
+  }
+}
+
+function makeAbortError(): Error {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === "object" && (err as { name?: string }).name === "AbortError");
+}
+
+function parseRetryAfterMs(headers: Headers | undefined, maxDelayMs: number): number | undefined {
+  if (!headers) return undefined;
+  const raw = headers.get("retry-after") || headers.get("x-ratelimit-reset-after");
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const asNum = Number(trimmed);
+  if (Number.isFinite(asNum) && asNum >= 0) {
+    return Math.min(maxDelayMs, Math.round(asNum * 1000));
+  }
+  const asDate = Date.parse(trimmed);
+  if (Number.isFinite(asDate)) {
+    return Math.min(maxDelayMs, Math.max(0, asDate - Date.now()));
+  }
+  return undefined;
+}
+
+interface TimedFetchHandle {
+  response: Response;
+  abortRequest: () => void;
+  cleanup: () => void;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: Omit<RequestInit, "signal">,
+  signal: AbortSignal,
+  timeoutMs: number
+): Promise<TimedFetchHandle> {
+  if (signal.aborted) throw makeAbortError();
+  const reqCtrl = new AbortController();
+  let timedOut = false;
+  const onCallerAbort = () => reqCtrl.abort();
+  signal.addEventListener("abort", onCallerAbort, { once: true });
+
+  const headerTimer = setTimeout(() => {
+    timedOut = true;
+    reqCtrl.abort();
+  }, timeoutMs);
+  headerTimer.unref?.();
+
+  const cleanup = () => {
+    clearTimeout(headerTimer);
+    signal.removeEventListener("abort", onCallerAbort);
+  };
+  const abortRequest = () => {
+    cleanup();
+    reqCtrl.abort();
+  };
+
+  try {
+    const response = await fetch(url, { ...init, signal: reqCtrl.signal });
+    clearTimeout(headerTimer);
+    if (signal.aborted) {
+      abortRequest();
+      throw makeAbortError();
+    }
+    return { response, abortRequest, cleanup };
+  } catch (err) {
+    cleanup();
+    if (signal.aborted) throw makeAbortError();
+    if (timedOut) {
+      throw new LlmTimeoutError(
+        `LLM request timed out after ${Math.round(timeoutMs / 1000)}s waiting for response`,
+        "request"
+      );
+    }
+    throw err;
+  }
+}
+
+async function readBodyWithTimeout<T>(
+  readPromise: Promise<T>,
+  signal: AbortSignal,
+  timeoutMs: number,
+  onTimeout?: () => void
+): Promise<T> {
+  if (signal.aborted) throw makeAbortError();
+  return await new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      onTimeout?.();
+      reject(makeAbortError());
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      onTimeout?.();
+      reject(
+        new LlmTimeoutError(
+          `LLM response body stalled for ${Math.round(timeoutMs / 1000)}s without data`,
+          "stream"
+        )
+      );
+    }, timeoutMs);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+    readPromise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(signal.aborted ? makeAbortError() : err);
+      }
+    );
+  });
+}
+
+async function sleepWithSignal(delayMs: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) throw makeAbortError();
+  if (delayMs <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(makeAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function classifyRetryableError(
+  err: unknown,
+  signal: AbortSignal,
+  emittedText: boolean,
+  hasOnRetry: boolean
+): { retryable: boolean; reason: string; retryAfterMs?: number } {
+  if (signal.aborted || isAbortError(err)) {
+    return { retryable: false, reason: "aborted" };
+  }
+  if (err instanceof LlmTimeoutError) {
+    return {
+      retryable: !emittedText || hasOnRetry,
+      reason: err.phase === "request" ? "request timeout" : "stream timeout",
+    };
+  }
+  if (err instanceof LlmHttpError) {
+    if (RETRYABLE_HTTP_STATUSES.has(err.status)) {
+      return {
+        retryable: true,
+        reason: err.status === 429 ? "HTTP 429 rate limit" : `HTTP ${err.status}`,
+        retryAfterMs: err.retryAfterMs,
+      };
+    }
+    return { retryable: false, reason: `HTTP ${err.status}` };
+  }
+  if (err instanceof LlmStreamError) {
+    // Explicit mid-stream application error after text already streamed must reject immediately
+    if (emittedText) return { retryable: false, reason: "stream error" };
+    if (
+      /(timeout|timed out|rate.?limit|overloaded|temporarily unavailable|server_error|internal_error|bad gateway|service unavailable|\b(408|429|500|502|503|504|529)\b)/i.test(
+        err.message
+      )
+    ) {
+      return { retryable: true, reason: "transient stream error" };
+    }
+    return { retryable: false, reason: "stream error" };
+  }
+
+  const errObj = err as { message?: string; code?: string; cause?: { code?: string; message?: string } };
+  const combined = `${errObj?.message || String(err)} ${errObj?.code || ""} ${errObj?.cause?.code || ""} ${errObj?.cause?.message || ""}`;
+  if (
+    /(fetch failed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET|socket hang up|network error|other side closed|\bterminated\b)/i.test(
+      combined
+    )
+  ) {
+    const code = errObj?.cause?.code || errObj?.code;
+    return {
+      retryable: !emittedText || hasOnRetry,
+      reason: code ? `network ${code}` : "network error",
+    };
+  }
+  return { retryable: false, reason: "non-retryable" };
+}
 
 type StreamReadChunk = Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>>;
 
 async function readStreamChunkWithTimeout(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   signal?: AbortSignal,
-  timeoutMs = STREAM_INACTIVITY_TIMEOUT_MS
+  timeoutMs = STREAM_INACTIVITY_TIMEOUT_MS,
+  onTimeout?: () => void
 ): Promise<StreamReadChunk> {
   if (signal?.aborted) {
-    const abortErr = new Error("Aborted");
-    abortErr.name = "AbortError";
-    throw abortErr;
+    throw makeAbortError();
   }
   return await new Promise<StreamReadChunk>((resolve, reject) => {
     let settled = false;
@@ -223,15 +520,19 @@ async function readStreamChunkWithTimeout(
       if (settled) return;
       settled = true;
       cleanup();
-      const abortErr = new Error("Aborted");
-      abortErr.name = "AbortError";
-      reject(abortErr);
+      reject(makeAbortError());
     };
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error(`LLM stream stalled for ${Math.round(timeoutMs / 1000)}s without data`));
+      onTimeout?.();
+      reject(
+        new LlmTimeoutError(
+          `LLM stream stalled for ${Math.round(timeoutMs / 1000)}s without data`,
+          "stream"
+        )
+      );
     }, timeoutMs);
     timer.unref?.();
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -246,10 +547,51 @@ async function readStreamChunkWithTimeout(
         if (settled) return;
         settled = true;
         cleanup();
-        reject(err);
+        reject(signal?.aborted ? makeAbortError() : err);
       }
     );
   });
+}
+
+// A protocol terminal event finishes a turn even if a proxy leaves the HTTP
+// response open. Check cancellation between events batched in one network read.
+async function readSseData(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  onData: (data: string) => "stop" | void,
+  streamTimeoutMs = STREAM_INACTIVITY_TIMEOUT_MS,
+  onTimeout?: () => void
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { done, value } = await readStreamChunkWithTimeout(
+        reader,
+        signal,
+        streamTimeoutMs,
+        onTimeout
+      );
+      signal.throwIfAborted();
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = done ? "" : lines.pop() ?? "";
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data) continue;
+        if (data === "[DONE]" || onData(data) === "stop") return;
+        signal.throwIfAborted();
+      }
+      if (done) return;
+    }
+  } finally {
+    // Never wait for a remote socket's FIN on Stop.
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 function sanitizeGeminiSchema(schema: unknown, depth = 0): unknown {
@@ -357,7 +699,7 @@ function sanitizeGeminiSchema(schema: unknown, depth = 0): unknown {
 }
 
 function normalizeBaseUrl(provider: ResolvedLlmConfig["provider"], baseUrl: string): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  const trimmed = baseUrl.trim().replace(/\/+$/, "").replace(/(\/(?:v\d+(?:beta)?|openai))\/models$/i, "$1");
   if (provider === "ollama") {
     if (!trimmed) return "http://127.0.0.1:11434/v1";
     return /\/v\d+$/i.test(trimmed) || trimmed.endsWith("/chat/completions")
@@ -373,24 +715,40 @@ function normalizeBaseUrl(provider: ResolvedLlmConfig["provider"], baseUrl: stri
 function toOpenAiMessages(
   systemPrompt: string,
   messages: MiddleMessage[],
-  options: { allowReasoningContent: boolean; requireReasoningContent: boolean }
+  options: {
+    allowReasoningContent: boolean;
+    requireReasoningContent: boolean;
+    omitReasoningContent?: boolean;
+  }
 ) {
   const safeMessages = sanitizeMiddleMessages(messages).messages;
+  // Find the last `role: "user"` turn boundary: DeepSeek / Kimi / MiniMax only need full
+  // `reasoning_content` inside the active tool-calling chain after the latest user turn;
+  // dropping huge historical scratchpad text from earlier completed turns saves 30-45% tokens!
+  let lastUserIdx = -1;
+  for (let i = safeMessages.length - 1; i >= 0; i--) {
+    if (safeMessages[i].role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
   const out: Record<string, unknown>[] = [{ role: "system", content: systemPrompt }];
-  for (const m of safeMessages) {
+  for (let i = 0; i < safeMessages.length; i++) {
+    const m = safeMessages[i];
     if (m.role === "user") {
       out.push({ role: "user", content: m.content || "(empty)" });
     } else if (m.role === "assistant") {
       const hasTools = Boolean(m.toolCalls && m.toolCalls.length > 0);
       const msg: Record<string, unknown> = {
         role: "assistant",
-        // Never emit `{ role: "assistant", content: null }` with zero tool_calls (rejected with HTTP 400 by strict APIs!)
-        content: m.content || (hasTools ? null : "(continued)"),
+        // Use empty string `""` (not `null`) on tool-calling turns so strict `str`-typed proxies
+        // (MiniMax / FastAPI / custom gateways) AND official OpenAI/DeepSeek APIs both accept it cleanly.
+        content: m.content || (hasTools ? "" : "(continued)"),
       };
-      // DeepSeek-reasoner / Kimi K2.5 / MiniMax M2.5 / GLM / Qwen require `reasoning_content`
-      // preserved on assistant tool-call turns regardless of thinking toggle or ladder fallback.
-      if (options.allowReasoningContent && hasTools) {
-        if (m.thinking) {
+      if (options.allowReasoningContent && !options.omitReasoningContent && hasTools) {
+        const isCurrentToolChain = i > lastUserIdx;
+        if (isCurrentToolChain && m.thinking) {
           msg.reasoning_content = m.thinking;
         } else if (options.requireReasoningContent) {
           msg.reasoning_content = "";
@@ -441,11 +799,32 @@ function buildOpenAiThinkingLadder(
     preserveReasoning: false,
     apply: () => {},
   };
-  if (!config.thinkingEnabled) return [off];
-
   const modelLower = config.model.toLowerCase();
   const baseLower = baseUrl.toLowerCase();
   const effort = config.thinkingEffort;
+  const usesThinkingToggle =
+    /(deepseek|glm-4\.[5-9]|glm-5|doubao|seed-thinking|kimi|minimax)/i.test(modelLower) ||
+    /(api\.deepseek\.com|volces\.com|bigmodel\.cn|moonshot\.|minimax\.)/i.test(baseLower);
+  const usesEnableThinking =
+    /(qwen|qwq|r1)/i.test(modelLower) || /(dashscope|siliconflow|11434)/i.test(baseLower);
+
+  if (!config.thinkingEnabled) {
+    // Several compatible gateways default to thinking ON when the toggle is absent.
+    // Keep the parameter-free fallback for proxies that reject vendor extensions.
+    if (usesThinkingToggle || usesEnableThinking) {
+      return [
+        {
+          ...off,
+          apply: (body) => {
+            if (usesThinkingToggle) body.thinking = { type: "disabled" };
+            else body.enable_thinking = false;
+          },
+        },
+        off,
+      ];
+    }
+    return [off];
+  }
 
   const budgetForLevel = (lvl: string): number => {
     if (lvl === "xhigh" || lvl === "max") return 32768;
@@ -474,10 +853,7 @@ function buildOpenAiThinkingLadder(
   // 2. DeepSeek / GLM / Volcano Ark / Doubao / Moonshot (Kimi) / MiniMax:
   //    try effort pass-through for smart proxies first, then cleanly step down to
   //    native binary toggle `thinking: { type: "enabled" }` (keeps thinking ON!)
-  if (
-    /(deepseek|glm-4\.[5-9]|glm-5|doubao|seed-thinking|kimi|minimax)/i.test(modelLower) ||
-    /(api\.deepseek\.com|volces\.com|bigmodel\.cn|moonshot\.|minimax\.)/i.test(baseLower)
-  ) {
+  if (usesThinkingToggle) {
     const effortTries: string[] = effort === "max" ? ["xhigh", "high"] : [effort];
     return [
       ...effortTries.map((lvl) => ({
@@ -502,10 +878,7 @@ function buildOpenAiThinkingLadder(
   }
 
   // 3. DashScope (Qwen3), SiliconFlow, Ollama, vLLM style `enable_thinking` + optional `thinking_budget`
-  if (
-    /(qwen|qwq|r1)/i.test(modelLower) ||
-    /(dashscope|siliconflow|11434)/i.test(baseLower)
-  ) {
+  if (usesEnableThinking) {
     const budgets =
       effort === "max" ? [32768, 12288] : [thinkingBudgetTokens(effort)];
     return [
@@ -551,8 +924,12 @@ async function callOpenAiCompatible(
   messages: MiddleMessage[],
   tools: CoreToolSchema[],
   signal: AbortSignal,
-  cb?: StreamCallbacks
+  cb?: StreamCallbacks,
+  opts?: Required<LlmRequestOptions>
 ): Promise<LlmResponse> {
+  const reqTimeoutMs = opts?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const streamTimeoutMs = opts?.streamInactivityTimeoutMs ?? STREAM_INACTIVITY_TIMEOUT_MS;
+  const retryMaxDelayMs = opts?.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS;
   const base = normalizeBaseUrl(config.provider, config.baseUrl);
   const url = base.endsWith("/chat/completions")
     ? base
@@ -567,6 +944,7 @@ async function callOpenAiCompatible(
   const modelLower = config.model.toLowerCase();
   const baseLower = base.toLowerCase();
   const isOpenAiReasoningSeries = /(^|\/)(o1|o3|o4|gpt-5)/i.test(modelLower);
+  const isMiniMaxEndpoint = /minimax/i.test(modelLower) || /minimax\./i.test(baseLower);
   const allowReasoningContentField = !baseLower.includes("api.openai.com");
   const requireReasoningContentField =
     allowReasoningContentField &&
@@ -576,14 +954,15 @@ async function callOpenAiCompatible(
       /(api\.deepseek\.com|moonshot\.|minimax\.|bigmodel\.cn)/i.test(baseLower));
 
   const ladder = buildOpenAiThinkingLadder(config, base);
-  const cacheKey = thinkingCacheKey(config.provider, base, config.model, config.thinkingEffort);
-  const cachedStart = config.thinkingEnabled
-    ? Math.min(thinkingCapabilityCache.get(cacheKey) ?? 0, ladder.length - 1)
-    : ladder.length - 1;
+  const cacheKey = thinkingCacheKey(
+    config.provider, base, config.model, config.thinkingEnabled ? config.thinkingEffort : "off"
+  );
+  const cachedStart = Math.min(thinkingCapabilityCache.get(cacheKey) ?? 0, ladder.length - 1);
 
   const buildBody = (
     candidate: OpenAiThinkingCandidate,
-    clampMaxTokens = false
+    clampMaxTokens = false,
+    omitReasoningContent = false
   ): Record<string, unknown> => {
     // When thinking is enabled, OpenAI-compatible reasoning models count thinking + answer tokens
     // together inside max_tokens/max_completion_tokens. Scale headroom to the candidate's actual tier,
@@ -600,6 +979,7 @@ async function callOpenAiCompatible(
       messages: toOpenAiMessages(systemPrompt, messages, {
         allowReasoningContent: allowReasoningContentField,
         requireReasoningContent: requireReasoningContentField,
+        omitReasoningContent,
       }),
       stream: true,
     };
@@ -608,7 +988,10 @@ async function callOpenAiCompatible(
       // OpenAI o1/o3/o4/gpt-5 series require `max_completion_tokens` and forbid `max_tokens` / `temperature`
       body.max_completion_tokens = effectiveMaxTokens;
     } else {
-      body.temperature = config.temperature;
+      // MiniMax strictly requires temperature in (0, 1.0] (rejects 0 or >1 with 400 invalid_request)
+      body.temperature = isMiniMaxEndpoint
+        ? Math.min(1.0, Math.max(0.01, config.temperature))
+        : config.temperature;
       body.max_tokens = effectiveMaxTokens;
     }
 
@@ -628,51 +1011,118 @@ async function callOpenAiCompatible(
     return body;
   };
 
-  let res: Response | null = null;
+  let activeHandle: TimedFetchHandle | null = null;
   let lastErrText = "";
   let lastStatus = 0;
+  let lastRetryAfterMs: number | undefined;
   let clampMaxTokens = false;
 
   for (let idx = cachedStart; idx < ladder.length; idx++) {
-    const attempt = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(buildBody(ladder[idx], clampMaxTokens)),
+    const candidate = ladder[idx];
+    const handle = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(buildBody(candidate, clampMaxTokens, false)),
+      },
       signal,
-    });
+      reqTimeoutMs
+    );
+    const attempt = handle.response;
     if (attempt.ok) {
-      if (config.thinkingEnabled) {
+      if (ladder.length > 1) {
         thinkingCapabilityCache.set(cacheKey, idx);
       }
-      res = attempt;
+      activeHandle = handle;
       break;
     }
     lastStatus = attempt.status;
-    lastErrText = await attempt.text().catch(() => "");
-    // If max_tokens was rejected on this tier, retry the SAME tier once with user's configured maxOutputTokens
-    if (
+    lastRetryAfterMs = parseRetryAfterMs(attempt.headers, retryMaxDelayMs);
+    lastErrText = await readBodyWithTimeout(
+      attempt.text(),
+      signal,
+      Math.min(reqTimeoutMs, 15_000),
+      handle.abortRequest
+    ).catch(() => "");
+    handle.cleanup();
+    // If boosted max_tokens was rejected (explicitly or via opaque 400 invalid_request),
+    // retry the SAME thinking tier once with user's configured maxOutputTokens before stepping down.
+    const boostedMaxTokens =
+      candidate.preserveReasoning &&
       !clampMaxTokens &&
-      ladder[idx].preserveReasoning &&
+      (candidate.budgetHintTokens ?? thinkingBudgetTokens(config.thinkingEffort)) + 4096 >
+        config.maxOutputTokens;
+    if (
+      boostedMaxTokens &&
       (lastStatus === 400 || lastStatus === 422) &&
-      /(max_tokens|max_completion_tokens)/i.test(lastErrText)
+      !isContextOverflowError(lastErrText) &&
+      !isAuthOrQuotaError(lastErrText) &&
+      (/(max_tokens|max_completion_tokens)/i.test(lastErrText) ||
+        /(invalid_request|invalid request)/i.test(lastErrText))
     ) {
       clampMaxTokens = true;
       idx -= 1;
       continue;
     }
-    if (idx < ladder.length - 1 && isThinkingParamRejection(lastStatus, lastErrText)) {
+    if (
+      idx < ladder.length - 1 &&
+      isThinkingParamRejection(lastStatus, lastErrText, true)
+    ) {
+      if (!/(max_tokens|max_completion_tokens)/i.test(lastErrText)) {
+        clampMaxTokens = false;
+      }
       continue;
     }
-    if (idx === cachedStart && cachedStart > 0) {
+    if (idx === cachedStart && cachedStart > 0 && !RETRYABLE_HTTP_STATUSES.has(lastStatus)) {
       thinkingCapabilityCache.delete(cacheKey);
     }
-    throw new Error(`LLM API error (${lastStatus}): ${lastErrText.slice(0, 400)}`);
+    // Final emergency fallback for strict OpenAI-compatible gateways that forbid `reasoning_content`
+    // on historical tool messages: try once with `omitReasoningContent: true` and clamped `max_tokens`.
+    const hasToolHistory = messages.some(
+      (m) => m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0
+    );
+    if (
+      idx === ladder.length - 1 &&
+      allowReasoningContentField &&
+      hasToolHistory &&
+      (lastStatus === 400 || lastStatus === 422) &&
+      !isContextOverflowError(lastErrText) &&
+      !isAuthOrQuotaError(lastErrText)
+    ) {
+      const strippedHandle = await fetchWithTimeout(
+        url,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(buildBody(ladder[ladder.length - 1], true, true)),
+        },
+        signal,
+        reqTimeoutMs
+      );
+      const strippedAttempt = strippedHandle.response;
+      if (strippedAttempt.ok) {
+        activeHandle = strippedHandle;
+        break;
+      }
+      lastStatus = strippedAttempt.status;
+      lastRetryAfterMs = parseRetryAfterMs(strippedAttempt.headers, retryMaxDelayMs);
+      lastErrText = await readBodyWithTimeout(
+        strippedAttempt.text(),
+        signal,
+        Math.min(reqTimeoutMs, 15_000),
+        strippedHandle.abortRequest
+      ).catch(() => lastErrText);
+      strippedHandle.cleanup();
+    }
+    throw new LlmHttpError("LLM API error", lastStatus, lastErrText, lastRetryAfterMs);
   }
 
-  if (!res) {
-    throw new Error(`LLM API error (${lastStatus}): ${lastErrText.slice(0, 400)}`);
+  if (!activeHandle) {
+    throw new LlmHttpError("LLM API error", lastStatus, lastErrText, lastRetryAfterMs);
   }
 
+  const res = activeHandle.response;
   let thinking = "";
   let text = "";
   const splitter = createThinkTagSplitter(
@@ -686,9 +1136,15 @@ async function callOpenAiCompatible(
     }
   );
 
+  try {
   const contentType = res.headers.get("content-type") || "";
   if (!contentType.includes("text/event-stream") || !res.body) {
-    const json = (await res.json()) as {
+    const json = (await readBodyWithTimeout(
+      res.json(),
+      signal,
+      streamTimeoutMs,
+      activeHandle.abortRequest
+    )) as {
       error?: { message?: string; code?: string | number } | string;
       choices?: Array<{
         message?: {
@@ -708,7 +1164,7 @@ async function callOpenAiCompatible(
         typeof json.error === "string"
           ? json.error
           : json.error.message || JSON.stringify(json.error);
-      throw new Error(`LLM API error: ${errMsg.slice(0, 400)}`);
+      throw new LlmStreamError(`LLM API error: ${errMsg.slice(0, 400)}`);
     }
     const msg = json.choices?.[0]?.message;
     const rawThinking = msg?.reasoning_content || msg?.reasoning || "";
@@ -741,47 +1197,44 @@ async function callOpenAiCompatible(
   }
 
   // Parse SSE stream with inactivity watchdog, EOF flush, and guaranteed reader cleanup
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
   const tcMap = new Map<number, { id: string; name: string; rawArgs: string }>();
+  const toolIndexes = new Map<string, number>();
   let lastImplicitIdx = -1;
   let usage: LlmResponse["usage"];
-  const processLine = (rawLine: string): string | null => {
-    const line = rawLine.trim();
-    if (!line.startsWith("data:")) return null;
-    const dataStr = line.slice(5).trim();
-    if (!dataStr || dataStr === "[DONE]") return null;
+  await readSseData(
+    res.body,
+    signal,
+    (dataStr) => {
+      let chunk: {
+        error?: { message?: string; code?: string | number } | string;
+        choices?: Array<{
+          finish_reason?: string | null;
+          delta?: {
+            content?: string;
+            reasoning_content?: string;
+            reasoning?: string;
+            tool_calls?: Array<{
+              index?: number;
+              id?: string;
+              function?: { name?: string; arguments?: string };
+            }>;
+          };
+        }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+      try {
+        chunk = JSON.parse(dataStr);
+      } catch {
+        // Ignore partial non-JSON keepalive lines
+        return;
+      }
 
-    let chunk: {
-      error?: { message?: string; code?: string | number } | string;
-      choices?: Array<{
-        finish_reason?: string | null;
-        delta?: {
-          content?: string;
-          reasoning_content?: string;
-          reasoning?: string;
-          tool_calls?: Array<{
-            index?: number;
-            id?: string;
-            function?: { name?: string; arguments?: string };
-          }>;
-        };
-      }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
-    };
-    try {
-      chunk = JSON.parse(dataStr);
-    } catch {
-      // Ignore partial non-JSON keepalive lines
-      return null;
-    }
-
-    if (chunk.error) {
-      return typeof chunk.error === "string"
-        ? chunk.error
-        : chunk.error.message || JSON.stringify(chunk.error);
-    }
+      if (chunk.error) {
+        const message = typeof chunk.error === "string"
+          ? chunk.error
+          : chunk.error.message || JSON.stringify(chunk.error);
+        throw new LlmStreamError(`LLM stream error: ${message.slice(0, 400)}`);
+      }
 
     if (chunk.usage) {
       usage = {
@@ -792,7 +1245,7 @@ async function callOpenAiCompatible(
 
     const firstChoice = chunk.choices?.[0];
     const delta = firstChoice?.delta;
-    if (!delta) return null;
+    if (!delta) return;
     const isTerminalChunk = Boolean(firstChoice?.finish_reason);
 
     const rDelta = delta.reasoning_content || delta.reasoning;
@@ -813,19 +1266,23 @@ async function callOpenAiCompatible(
     if (Array.isArray(delta.tool_calls)) {
       for (const tc of delta.tool_calls) {
         let idx: number;
-        if (typeof tc.index === "number" && Number.isFinite(tc.index)) {
+        const knownIdx = tc.id ? toolIndexes.get(tc.id) : undefined;
+        if (knownIdx !== undefined) {
+          idx = knownIdx;
+        } else if (typeof tc.index === "number" && Number.isFinite(tc.index)) {
           idx = tc.index;
-          lastImplicitIdx = idx;
         } else {
           // Some OpenAI-compatible proxies omit `tc.index`; allocate a new slot when a new `tc.id` arrives
           const prev = lastImplicitIdx >= 0 ? tcMap.get(lastImplicitIdx) : undefined;
           if (!prev || (tc.id && prev.id && tc.id !== prev.id)) {
             idx = tcMap.size;
-            lastImplicitIdx = idx;
+            while (tcMap.has(idx)) idx++;
           } else {
             idx = lastImplicitIdx;
           }
         }
+        lastImplicitIdx = idx;
+        if (tc.id) toolIndexes.set(tc.id, idx);
         const cur = tcMap.get(idx) ?? {
           id: tc.id || `tc-${idx}-${Date.now()}`,
           name: "",
@@ -853,47 +1310,10 @@ async function callOpenAiCompatible(
         tcMap.set(idx, cur);
       }
     }
-    return null;
-  };
-
-  try {
-    while (true) {
-      const { done, value } = await readStreamChunkWithTimeout(reader, signal);
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      let nlIdx: number;
-      while ((nlIdx = buffer.indexOf("\n")) !== -1) {
-        const line = buffer.slice(0, nlIdx);
-        buffer = buffer.slice(nlIdx + 1);
-        const sseErrMsg = processLine(line);
-        if (sseErrMsg) {
-          throw new Error(`LLM stream error: ${sseErrMsg.slice(0, 400)}`);
-        }
-      }
-    }
-    // Flush any remaining UTF-8 bytes and trailing SSE line without final newline
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const line of buffer.split("\n")) {
-        const sseErrMsg = processLine(line);
-        if (sseErrMsg) {
-          throw new Error(`LLM stream error: ${sseErrMsg.slice(0, 400)}`);
-        }
-      }
-    }
-  } finally {
-    try {
-      await reader.cancel();
-    } catch {
-      // ignore cancel errors
-    }
-    try {
-      reader.releaseLock();
-    } catch {
-      // ignore
-    }
-  }
+    },
+    streamTimeoutMs,
+    activeHandle.abortRequest
+  );
 
   splitter.flush();
 
@@ -911,6 +1331,9 @@ async function callOpenAiCompatible(
     });
 
   return { thinking, text, toolCalls, usage };
+  } finally {
+    activeHandle.cleanup();
+  }
 }
 
 async function callAnthropic(
@@ -919,8 +1342,12 @@ async function callAnthropic(
   messages: MiddleMessage[],
   tools: CoreToolSchema[],
   signal: AbortSignal,
-  cb?: StreamCallbacks
+  cb?: StreamCallbacks,
+  opts?: Required<LlmRequestOptions>
 ): Promise<LlmResponse> {
+  const reqTimeoutMs = opts?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const streamTimeoutMs = opts?.streamInactivityTimeoutMs ?? STREAM_INACTIVITY_TIMEOUT_MS;
+  const retryMaxDelayMs = opts?.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS;
   const base = normalizeBaseUrl("anthropic", config.baseUrl);
   const url = base.endsWith("/v1/messages")
     ? base
@@ -1042,48 +1469,65 @@ async function callAnthropic(
     "anthropic-version": "2023-06-01",
   };
 
-  let res: Response | null = null;
+  let activeHandle: TimedFetchHandle | null = null;
   let anthLastErr = "";
   let anthLastStatus = 0;
+  let anthRetryAfterMs: number | undefined;
   let steppedDownForHistoryMismatch = false;
 
   for (let idx = anthStart; idx < anthLadder.length; idx++) {
-    const attempt = await fetch(url, {
-      method: "POST",
-      headers: anthHeaders,
-      body: JSON.stringify(buildAnthropicBody(anthLadder[idx].budget)),
+    const handle = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: anthHeaders,
+        body: JSON.stringify(buildAnthropicBody(anthLadder[idx].budget)),
+      },
       signal,
-    });
+      reqTimeoutMs
+    );
+    const attempt = handle.response;
     if (attempt.ok) {
       // Never poison the global thinking capability cache when step-down was caused by a
       // session-specific cross-provider history mismatch (missing prior thinking blocks).
       if (config.thinkingEnabled && !steppedDownForHistoryMismatch) {
         thinkingCapabilityCache.set(anthCacheKey, idx);
       }
-      res = attempt;
+      activeHandle = handle;
       break;
     }
     anthLastStatus = attempt.status;
-    anthLastErr = await attempt.text().catch(() => "");
+    anthRetryAfterMs = parseRetryAfterMs(attempt.headers, retryMaxDelayMs);
+    anthLastErr = await readBodyWithTimeout(
+      attempt.text(),
+      signal,
+      Math.min(reqTimeoutMs, 15_000),
+      handle.abortRequest
+    ).catch(() => "");
+    handle.cleanup();
     if (idx < anthLadder.length - 1 && isAnthropicHistoryThinkingMismatch(anthLastErr)) {
       steppedDownForHistoryMismatch = true;
       // Jump directly to budget: null for this turn only
       idx = anthLadder.length - 2;
       continue;
     }
-    if (idx < anthLadder.length - 1 && isThinkingParamRejection(anthLastStatus, anthLastErr)) {
+    if (
+      idx < anthLadder.length - 1 &&
+      isThinkingParamRejection(anthLastStatus, anthLastErr, anthLadder[idx].budget !== null)
+    ) {
       continue;
     }
-    if (idx === anthStart && anthStart > 0) {
+    if (idx === anthStart && anthStart > 0 && !RETRYABLE_HTTP_STATUSES.has(anthLastStatus)) {
       thinkingCapabilityCache.delete(anthCacheKey);
     }
-    throw new Error(`Anthropic API error (${anthLastStatus}): ${anthLastErr.slice(0, 400)}`);
+    throw new LlmHttpError("Anthropic API error", anthLastStatus, anthLastErr, anthRetryAfterMs);
   }
 
-  if (!res) {
-    throw new Error(`Anthropic API error (${anthLastStatus}): ${anthLastErr.slice(0, 400)}`);
+  if (!activeHandle) {
+    throw new LlmHttpError("Anthropic API error", anthLastStatus, anthLastErr, anthRetryAfterMs);
   }
 
+  const res = activeHandle.response;
   let thinking = "";
   let text = "";
   const toolCalls: ToolCallItem[] = [];
@@ -1091,12 +1535,9 @@ async function callAnthropic(
   let promptTokens: number | undefined;
   let completionTokens: number | undefined;
 
+  try {
   const anthContentType = res.headers.get("content-type") || "";
   if (anthContentType.includes("text/event-stream") && res.body) {
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    const anthErrHolder: { msg: string | null } = { msg: null };
     const blockState = new Map<
       number,
       {
@@ -1106,27 +1547,28 @@ async function callAnthropic(
         data: string;
         id: string;
         name: string;
+        initialInput: unknown;
         rawInput: string;
       }
     >();
 
-    const processAnthLine = (rawLine: string) => {
-      const line = rawLine.trim();
-      if (!line.startsWith("data:")) return;
-      const dataStr = line.slice(5).trim();
-      if (!dataStr || dataStr === "[DONE]") return;
-      let ev: Record<string, unknown>;
-      try {
-        ev = JSON.parse(dataStr) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-      const evType = ev.type;
-      if (evType === "error") {
-        const eObj = ev.error as { message?: string } | undefined;
-        anthErrHolder.msg = eObj?.message || JSON.stringify(ev.error || ev);
-        return;
-      }
+    await readSseData(
+      res.body,
+      signal,
+      (dataStr) => {
+        let ev: Record<string, unknown>;
+        try {
+          ev = JSON.parse(dataStr) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const evType = ev.type;
+        if (evType === "message_stop") return "stop";
+        if (evType === "error") {
+          const eObj = ev.error as { message?: string } | undefined;
+          const message = eObj?.message || JSON.stringify(ev.error || ev);
+          throw new LlmStreamError(`Anthropic stream error: ${message.slice(0, 400)}`);
+        }
       if (evType === "message_start") {
         const msgObj = ev.message as { usage?: { input_tokens?: number; output_tokens?: number } } | undefined;
         if (typeof msgObj?.usage?.input_tokens === "number") {
@@ -1159,6 +1601,7 @@ async function callAnthropic(
           data: initData,
           id: typeof cbObj.id === "string" ? cbObj.id : "",
           name: typeof cbObj.name === "string" ? cbObj.name : "",
+          initialInput: cbObj.input,
           rawInput: "",
         });
         if (bType === "thinking" && initThinking) {
@@ -1188,44 +1631,10 @@ async function callAnthropic(
           st.rawInput += delta.partial_json;
         }
       }
-    };
-
-    try {
-      while (true) {
-        const { done, value } = await readStreamChunkWithTimeout(reader, signal);
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let nlIdx: number;
-        while ((nlIdx = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, nlIdx);
-          buffer = buffer.slice(nlIdx + 1);
-          processAnthLine(line);
-          if (anthErrHolder.msg) {
-            throw new Error(`Anthropic stream error: ${anthErrHolder.msg.slice(0, 400)}`);
-          }
-        }
-      }
-      buffer += decoder.decode();
-      if (buffer.trim()) {
-        for (const line of buffer.split("\n")) {
-          processAnthLine(line);
-          if (anthErrHolder.msg) {
-            throw new Error(`Anthropic stream error: ${anthErrHolder.msg.slice(0, 400)}`);
-          }
-        }
-      }
-    } finally {
-      try {
-        await reader.cancel();
-      } catch {
-        // ignore
-      }
-      try {
-        reader.releaseLock();
-      } catch {
-        // ignore
-      }
-    }
+      },
+      streamTimeoutMs,
+      activeHandle.abortRequest
+    );
 
     for (const [, st] of Array.from(blockState.entries()).sort((a, b) => a[0] - b[0])) {
       if (st.type === "thinking" && st.signature) {
@@ -1240,7 +1649,7 @@ async function callAnthropic(
           data: st.data,
         });
       } else if (st.type === "tool_use" && st.name) {
-        const parsed = safeJsonParseWithError(st.rawInput || "");
+        const parsed = safeJsonParseWithError(st.rawInput || st.initialInput);
         toolCalls.push({
           id: st.id || `tc-${Date.now()}-${toolCalls.length}`,
           name: st.name,
@@ -1259,7 +1668,12 @@ async function callAnthropic(
     };
   }
 
-  const json = (await res.json()) as {
+  const json = (await readBodyWithTimeout(
+    res.json(),
+    signal,
+    streamTimeoutMs,
+    activeHandle.abortRequest
+  )) as {
     content?: Array<
       Record<string, unknown> & {
         type: string;
@@ -1315,6 +1729,9 @@ async function callAnthropic(
       completionTokens: json.usage?.output_tokens,
     },
   };
+  } finally {
+    activeHandle.cleanup();
+  }
 }
 
 async function callGemini(
@@ -1323,8 +1740,12 @@ async function callGemini(
   messages: MiddleMessage[],
   tools: CoreToolSchema[],
   signal: AbortSignal,
-  cb?: StreamCallbacks
+  cb?: StreamCallbacks,
+  opts?: Required<LlmRequestOptions>
 ): Promise<LlmResponse> {
+  const reqTimeoutMs = opts?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const streamTimeoutMs = opts?.streamInactivityTimeoutMs ?? STREAM_INACTIVITY_TIMEOUT_MS;
+  const retryMaxDelayMs = opts?.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS;
   const base = normalizeBaseUrl("gemini", config.baseUrl);
   const modelsRoot = /\/v1(beta)?$/i.test(base) ? `${base}/models` : `${base}/v1beta/models`;
   const url = `${modelsRoot}/${encodeURIComponent(config.model)}:generateContent?key=${encodeURIComponent(
@@ -1447,40 +1868,57 @@ async function callGemini(
     return body;
   };
 
-  let res: Response | null = null;
+  let activeHandle: TimedFetchHandle | null = null;
   let gemLastErr = "";
   let gemLastStatus = 0;
+  let gemRetryAfterMs: number | undefined;
 
   for (let idx = gemStart; idx < geminiLadder.length; idx++) {
-    const attempt = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(buildGeminiBody(geminiLadder[idx])),
+    const handle = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(buildGeminiBody(geminiLadder[idx])),
+      },
       signal,
-    });
+      reqTimeoutMs
+    );
+    const attempt = handle.response;
     if (attempt.ok) {
       if (config.thinkingEnabled) {
         thinkingCapabilityCache.set(gemCacheKey, idx);
       }
-      res = attempt;
+      activeHandle = handle;
       break;
     }
     gemLastStatus = attempt.status;
-    gemLastErr = await attempt.text().catch(() => "");
-    if (idx < geminiLadder.length - 1 && isThinkingParamRejection(gemLastStatus, gemLastErr)) {
+    gemRetryAfterMs = parseRetryAfterMs(attempt.headers, retryMaxDelayMs);
+    gemLastErr = await readBodyWithTimeout(
+      attempt.text(),
+      signal,
+      Math.min(reqTimeoutMs, 15_000),
+      handle.abortRequest
+    ).catch(() => "");
+    handle.cleanup();
+    if (
+      idx < geminiLadder.length - 1 &&
+      isThinkingParamRejection(gemLastStatus, gemLastErr, geminiLadder[idx].mode !== "off")
+    ) {
       continue;
     }
-    if (idx === gemStart && gemStart > 0) {
+    if (idx === gemStart && gemStart > 0 && !RETRYABLE_HTTP_STATUSES.has(gemLastStatus)) {
       thinkingCapabilityCache.delete(gemCacheKey);
     }
-    throw new Error(`Gemini API error (${gemLastStatus}): ${gemLastErr.slice(0, 400)}`);
+    throw new LlmHttpError("Gemini API error", gemLastStatus, gemLastErr, gemRetryAfterMs);
   }
 
-  if (!res) {
-    throw new Error(`Gemini API error (${gemLastStatus}): ${gemLastErr.slice(0, 400)}`);
+  if (!activeHandle) {
+    throw new LlmHttpError("Gemini API error", gemLastStatus, gemLastErr, gemRetryAfterMs);
   }
 
-  const json = (await res.json()) as {
+  const res = activeHandle.response;
+  let json: {
     candidates?: Array<{
       content?: {
         parts?: Array<{
@@ -1493,6 +1931,16 @@ async function callGemini(
     }>;
     usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
   };
+  try {
+    json = (await readBodyWithTimeout(
+      res.json(),
+      signal,
+      streamTimeoutMs,
+      activeHandle.abortRequest
+    )) as typeof json;
+  } finally {
+    activeHandle.cleanup();
+  }
 
   let thinking = "";
   let text = "";
@@ -1542,15 +1990,96 @@ export async function callLlm(
   messages: MiddleMessage[],
   tools: CoreToolSchema[],
   signal: AbortSignal,
-  cb?: StreamCallbacks
+  cb?: StreamCallbacks,
+  options?: LlmRequestOptions
 ): Promise<LlmResponse> {
-  if (config.provider === "anthropic") {
-    return callAnthropic(config, systemPrompt, messages, tools, signal, cb);
+  signal.throwIfAborted();
+  const resolvedOpts: Required<LlmRequestOptions> = {
+    requestTimeoutMs: Math.max(50, options?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),
+    streamInactivityTimeoutMs: Math.max(
+      50,
+      options?.streamInactivityTimeoutMs ?? STREAM_INACTIVITY_TIMEOUT_MS
+    ),
+    maxRetries: Math.max(0, Math.floor(options?.maxRetries ?? DEFAULT_MAX_RETRIES)),
+    retryBaseDelayMs: Math.max(0, options?.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS),
+    retryMaxDelayMs: Math.max(
+      options?.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
+      options?.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS
+    ),
+  };
+
+  const request =
+    config.provider === "anthropic"
+      ? callAnthropic
+      : config.provider === "gemini"
+        ? callGemini
+        : callOpenAiCompatible;
+
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    let emittedThinking = false;
+    let emittedText = false;
+    // Some gateways send reasoning and text in the same JSON response. A stop
+    // during either callback must suppress all subsequent output from this run.
+    const callbacks: StreamCallbacks | undefined = cb
+      ? {
+          onThinkingDelta: (delta: string) => {
+            signal.throwIfAborted();
+            if (delta) emittedThinking = true;
+            cb.onThinkingDelta?.(delta);
+          },
+          onTextDelta: (delta: string) => {
+            signal.throwIfAborted();
+            if (delta) emittedText = true;
+            cb.onTextDelta?.(delta);
+          },
+          onRetry: cb.onRetry,
+        }
+      : undefined;
+
+    try {
+      const response = await request(
+        config,
+        systemPrompt,
+        messages,
+        tools,
+        signal,
+        callbacks,
+        resolvedOpts
+      );
+      signal.throwIfAborted();
+      return response;
+    } catch (err) {
+      if (signal.aborted || isAbortError(err)) {
+        throw makeAbortError();
+      }
+      const cls = classifyRetryableError(err, signal, emittedText, Boolean(cb?.onRetry));
+      if (!cls.retryable || attempt >= resolvedOpts.maxRetries) {
+        throw err;
+      }
+
+      const nextAttempt = attempt + 1;
+      const expDelay = Math.min(
+        resolvedOpts.retryMaxDelayMs,
+        resolvedOpts.retryBaseDelayMs * Math.pow(2, attempt)
+      );
+      const jitter = 0.85 + Math.random() * 0.3;
+      const delayMs =
+        cls.retryAfterMs !== undefined
+          ? Math.min(resolvedOpts.retryMaxDelayMs, Math.max(cls.retryAfterMs, resolvedOpts.retryBaseDelayMs))
+          : Math.min(resolvedOpts.retryMaxDelayMs, Math.round(expDelay * jitter));
+
+      cb?.onRetry?.({
+        attempt: nextAttempt,
+        maxRetries: resolvedOpts.maxRetries,
+        delayMs,
+        reason: cls.reason,
+        hadPartialOutput: emittedThinking || emittedText,
+      });
+
+      await sleepWithSignal(delayMs, signal);
+    }
   }
-  if (config.provider === "gemini") {
-    return callGemini(config, systemPrompt, messages, tools, signal, cb);
-  }
-  return callOpenAiCompatible(config, systemPrompt, messages, tools, signal, cb);
 }
 
 export async function callLlmTextOnly(

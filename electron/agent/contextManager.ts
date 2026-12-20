@@ -298,11 +298,10 @@ export class ContextManager {
         ? session.pinnedOverrides.hardConstraints
         : config.hardConstraints;
 
-    const allowedSet =
-      session.pinnedOverrides?.allowedTools &&
-      session.pinnedOverrides.allowedTools.length > 0
-        ? new Set(session.pinnedOverrides.allowedTools)
-        : null;
+    // An empty intersection of parent/child scopes grants no tools.
+    const allowedSet = session.pinnedOverrides?.allowedTools
+      ? new Set(session.pinnedOverrides.allowedTools)
+      : null;
     const baseTools = allowedSet
       ? coreTools.filter((t) => allowedSet.has(t.name))
       : coreTools;
@@ -537,7 +536,11 @@ export class ContextManager {
     config: ContextConfig,
     coreTools: CoreToolSchema[],
     summarizeWithLlm: SummarizeFn,
-    options?: { keepTailMessages?: number; shouldCommit?: () => boolean }
+    options?: {
+      keepTailMessages?: number;
+      maxInputTokens?: number;
+      shouldCommit?: () => boolean;
+    }
   ): Promise<CompactionResult> {
     const before = this.compile(session, config, coreTools);
     const keepTail = Math.max(0, options?.keepTailMessages ?? 1);
@@ -571,10 +574,14 @@ export class ContextManager {
     const preservedTail = session.middleMessages.slice(cutIdx);
 
     const MAX_COMPACT_INPUT_CHARS = 120_000;
-    const maxCompactTokens = Math.max(
+    const defaultMaxTokens = Math.max(
       4_000,
       Math.floor((config.contextWindowTokens || 64_000) * 0.55)
     );
+    const maxCompactTokens =
+      typeof options?.maxInputTokens === "number" && options.maxInputTokens > 0
+        ? Math.max(3_000, Math.min(defaultMaxTokens, Math.floor(options.maxInputTokens)))
+        : defaultMaxTokens;
     const transcriptParts: string[] = [];
     let usedChars = 0;
     let usedTokens = 0;
@@ -632,6 +639,99 @@ export class ContextManager {
     }
 
     session.compactedSummary = summary;
+    session.middleMessages = sanitizeMiddleMessages(preservedTail).messages;
+    session.compactionCount += 1;
+
+    const after = this.compile(session, config, coreTools);
+    return {
+      compacted: true,
+      beforeTokens: before.breakdown.totalTokens,
+      afterTokens: after.breakdown.totalTokens,
+      summarizedCount: toCompact.length,
+      summary: session.compactedSummary,
+    };
+  }
+
+  /**
+   * Deterministic zero-LLM emergency compaction fallback used ONLY when an upstream
+   * model rejects both the main call AND the LLM summarizer call (e.g. session history
+   * exceeded the model's real server-side context limit while user configured a larger window).
+   * Preserves ALL 5 pinned core modules untouched and condenses older middle turns into a
+   * compact structural digest while keeping the latest protocol-valid turns intact.
+   */
+  fallbackCompactMiddleHistory(
+    session: AgentSessionRecord,
+    config: ContextConfig,
+    coreTools: CoreToolSchema[],
+    options?: { keepTailMessages?: number; shouldCommit?: () => boolean }
+  ): CompactionResult {
+    const before = this.compile(session, config, coreTools);
+    const keepTail = Math.max(1, options?.keepTailMessages ?? 2);
+    if (session.middleMessages.length <= keepTail) {
+      return {
+        compacted: false,
+        beforeTokens: before.breakdown.totalTokens,
+        afterTokens: before.breakdown.totalTokens,
+        summarizedCount: 0,
+        summary: session.compactedSummary,
+      };
+    }
+
+    let cutIdx = session.middleMessages.length - keepTail;
+    while (cutIdx > 0 && session.middleMessages[cutIdx]?.role === "tool") {
+      cutIdx -= 1;
+    }
+    if (cutIdx <= 0) {
+      return {
+        compacted: false,
+        beforeTokens: before.breakdown.totalTokens,
+        afterTokens: before.breakdown.totalTokens,
+        summarizedCount: 0,
+        summary: session.compactedSummary,
+      };
+    }
+
+    if (options?.shouldCommit && !options.shouldCommit()) {
+      return {
+        compacted: false,
+        beforeTokens: before.breakdown.totalTokens,
+        afterTokens: before.breakdown.totalTokens,
+        summarizedCount: 0,
+        summary: session.compactedSummary,
+      };
+    }
+
+    const toCompact = session.middleMessages.slice(0, cutIdx);
+    const preservedTail = session.middleMessages.slice(cutIdx);
+    const bullets: string[] = [];
+    if (session.compactedSummary.trim()) {
+      bullets.push(session.compactedSummary.trim().slice(0, 2000));
+    }
+    // Extract concise highlights from the most recent compacted turns (user asks, tools used, conclusions)
+    const sample = toCompact.slice(-24);
+    for (const m of sample) {
+      if (m.role === "user" && !m.synthetic && m.content.trim()) {
+        bullets.push(`- User: ${m.content.replace(/\s+/g, " ").trim().slice(0, 180)}`);
+      } else if (m.role === "assistant") {
+        if (m.toolCalls && m.toolCalls.length > 0) {
+          const calls = m.toolCalls
+            .map((tc) => `${tc.name}(${JSON.stringify(tc.args).slice(0, 80)})`)
+            .join(", ");
+          bullets.push(`- Tools: ${calls.slice(0, 200)}`);
+        }
+        if (m.content.trim()) {
+          bullets.push(`- Assistant: ${m.content.replace(/\s+/g, " ").trim().slice(0, 220)}`);
+        }
+      }
+    }
+    const digest = [
+      `[Auto-compacted ${toCompact.length} earlier middle turns to fit model context window]`,
+      ...bullets.slice(-18),
+    ]
+      .join("\n")
+      .slice(0, 5000);
+
+    session.compactedSummary = digest;
     session.middleMessages = sanitizeMiddleMessages(preservedTail).messages;
     session.compactionCount += 1;
 

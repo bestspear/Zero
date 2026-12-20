@@ -169,7 +169,10 @@ export class TaskManager {
             durationMs: snap.durationMs,
             liveState: snap.liveState,
             hint:
-              'Call `wait({ taskIds: [taskId] })` to re-attach and wait for completion / next 20-min checkpoint, or `exec({ action: "kill", taskId })` if stuck.',
+              'Call `wait({ taskIds: [taskId] })` to re-attach and wait for completion / next checkpoint, or ' +
+              (task.kind === "command"
+                ? '`exec({ action: "kill", taskId })` if stuck.'
+                : `\`${task.kind}({ action: "cancel", taskId })\` if stuck.`),
           },
           createdAt: Date.now(),
         });
@@ -188,8 +191,25 @@ export class TaskManager {
       .filter((t) => t.status !== "running")
       .sort((a, b) => (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt));
     if (finished.length <= MAX_FINISHED_TASKS_RETAINED) return;
+    // A completed child can leave an active background command. Keep the
+    // ancestor links needed by Stop even if the history limit is exceeded.
+    const parents = new Map<string, string>();
+    for (const task of this.tasks.values()) {
+      if (task.subagentSessionId) parents.set(task.subagentSessionId, task.callbackSessionId);
+    }
+    const activeSessions = new Set<string>();
+    for (const task of this.tasks.values()) {
+      if (task.status !== "running") continue;
+      let id: string | undefined = task.callbackSessionId;
+      while (id && !activeSessions.has(id)) {
+        activeSessions.add(id);
+        id = parents.get(id);
+      }
+    }
     for (const stale of finished.slice(MAX_FINISHED_TASKS_RETAINED)) {
-      this.tasks.delete(stale.id);
+      if (!stale.subagentSessionId || !activeSessions.has(stale.subagentSessionId)) {
+        this.tasks.delete(stale.id);
+      }
     }
   }
 
@@ -379,21 +399,23 @@ export class TaskManager {
           visited.add(t.subagentSessionId);
           sessionQueue.push(t.subagentSessionId);
         }
-        if (t.status === "running") {
-          if (this.cancelTask(t.id)) {
-            cancelled.push(t.id);
-          }
-        }
+        // Even a finished task can have a completion microtask queued. Stop
+        // must suppress it before a subsequent run reuses this conversation.
+        t.callbackConsumed = true;
+        if (t.status === "running") cancelled.push(t.id);
       }
     }
+    // Cancelling a child can itself cancel its descendants. Collect all IDs
+    // before invoking handlers so the caller gets an accurate tree snapshot.
+    for (const id of cancelled) this.cancelTask(id);
     return cancelled;
   }
 
   disposeAll() {
     for (const t of this.tasks.values()) {
       this.clearCheckpointTimer(t);
+      t.callbackConsumed = true;
       if (t.status === "running") {
-        t.callbackConsumed = true;
         try {
           t.cancelFn();
         } catch {

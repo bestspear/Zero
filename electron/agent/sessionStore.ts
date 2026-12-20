@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { getDefaultWorkspace } from "../workspaceService";
+import { sanitizeMiddleMessages } from "./messageSanitizer";
 import type {
   AgentSessionRecord,
   CallbackEnvelope,
@@ -8,6 +10,7 @@ import type {
   PendingInterjection,
   PinnedCoreOverrides,
   PlanStep,
+  ToolCallItem,
 } from "./types";
 
 export interface SessionSummaryItem {
@@ -32,7 +35,7 @@ export interface ResumableSessionInfo {
   title: string;
   workspacePath: string;
   status: "paused" | "interrupted";
-  stopReason: "user_paused" | "process_shutdown";
+  stopReason: "user_paused" | "process_shutdown" | "error";
   canAutoResume: boolean;
   planProgress: string;
   updatedAt: number;
@@ -41,6 +44,207 @@ export interface ResumableSessionInfo {
 const MAX_PRIMARY_SESSIONS = 120;
 const MAX_SUBAGENT_SESSIONS = 150;
 const PERSIST_DEBOUNCE_MS = 250;
+export const CURRENT_SESSION_SCHEMA_VERSION = 2;
+
+const VALID_PLAN_STATUSES = new Set<PlanStep["status"]>([
+  "pending",
+  "in_progress",
+  "done",
+  "skipped",
+  "failed",
+]);
+const VALID_SESSION_STATUSES = new Set<NonNullable<AgentSessionRecord["status"]>>([
+  "idle",
+  "running",
+  "paused",
+  "interrupted",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+function isBrokenWorkspacePath(p: string | undefined): boolean {
+  if (!p || !p.trim()) return true;
+  const trimmed = p.trim();
+  if (trimmed === "~/zero-workspace" || trimmed === "/" || trimmed === "\\") return true;
+  if (trimmed.includes(".app/Contents")) return true;
+  return false;
+}
+
+function normalizeRawMiddleMessages(raw: unknown): {
+  messages: MiddleMessage[];
+  changed: boolean;
+} {
+  if (!Array.isArray(raw)) {
+    return { messages: [], changed: raw !== undefined };
+  }
+  let changed = false;
+  const cleaned: MiddleMessage[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") {
+      changed = true;
+      continue;
+    }
+    const m = entry as Record<string, unknown>;
+    const ts = typeof m.timestamp === "number" && Number.isFinite(m.timestamp) ? m.timestamp : Date.now();
+    if (m.role === "user") {
+      const content = typeof m.content === "string" ? m.content : m.content == null ? "" : String(m.content);
+      if (content !== m.content) changed = true;
+      cleaned.push({
+        role: "user",
+        content,
+        timestamp: ts,
+        ...(m.synthetic === true ? { synthetic: true } : {}),
+      });
+    } else if (m.role === "assistant") {
+      const content = typeof m.content === "string" ? m.content : m.content == null ? "" : String(m.content);
+      if (content !== m.content) changed = true;
+      let toolCalls: ToolCallItem[] | undefined;
+      if (Array.isArray(m.toolCalls)) {
+        const validCalls: ToolCallItem[] = [];
+        for (const rawTc of m.toolCalls) {
+          if (!rawTc || typeof rawTc !== "object") {
+            changed = true;
+            continue;
+          }
+          const tc = rawTc as Record<string, unknown>;
+          if (typeof tc.id !== "string" || !tc.id.trim() || typeof tc.name !== "string" || !tc.name.trim()) {
+            changed = true;
+            continue;
+          }
+          let argsObj: Record<string, unknown> = {};
+          if (tc.args && typeof tc.args === "object" && !Array.isArray(tc.args)) {
+            argsObj = tc.args as Record<string, unknown>;
+          } else if (typeof tc.args === "string") {
+            changed = true;
+            try {
+              const parsed = JSON.parse(tc.args);
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                argsObj = parsed as Record<string, unknown>;
+              }
+            } catch {
+              argsObj = {};
+            }
+          } else if (tc.args !== undefined) {
+            changed = true;
+          }
+          validCalls.push({
+            id: tc.id,
+            name: tc.name,
+            args: argsObj,
+            ...(typeof tc.parseError === "string" ? { parseError: tc.parseError } : {}),
+            ...(typeof tc.thoughtSignature === "string" ? { thoughtSignature: tc.thoughtSignature } : {}),
+          });
+        }
+        if (validCalls.length > 0) toolCalls = validCalls;
+        else if (m.toolCalls.length > 0) changed = true;
+      }
+      cleaned.push({
+        role: "assistant",
+        content,
+        ...(typeof m.thinking === "string" && m.thinking ? { thinking: m.thinking } : {}),
+        ...(Array.isArray(m.anthropicThinkingBlocks)
+          ? { anthropicThinkingBlocks: m.anthropicThinkingBlocks as Array<Record<string, unknown>> }
+          : {}),
+        ...(typeof m.geminiThoughtSignature === "string" && m.geminiThoughtSignature
+          ? { geminiThoughtSignature: m.geminiThoughtSignature }
+          : {}),
+        ...(toolCalls ? { toolCalls } : {}),
+        timestamp: ts,
+      });
+    } else if (m.role === "tool") {
+      if (typeof m.toolCallId !== "string" || !m.toolCallId.trim()) {
+        changed = true;
+        continue;
+      }
+      const toolName = typeof m.toolName === "string" && m.toolName.trim() ? m.toolName : "tool";
+      const content = typeof m.content === "string" ? m.content : m.content == null ? "" : String(m.content);
+      if (content !== m.content || toolName !== m.toolName) changed = true;
+      cleaned.push({
+        role: "tool",
+        toolCallId: m.toolCallId,
+        toolName,
+        content,
+        timestamp: ts,
+      });
+    } else {
+      changed = true;
+    }
+  }
+  const sanitized = sanitizeMiddleMessages(cleaned, {
+    interruptedToolNote:
+      "[Migrated from earlier session version: previous tool execution did not finish; inspect current state and continue as needed.]",
+  });
+  return {
+    messages: sanitized.messages,
+    changed: changed || sanitized.repaired,
+  };
+}
+
+function normalizePlanSteps(raw: unknown): { steps: PlanStep[]; changed: boolean } {
+  if (!Array.isArray(raw)) return { steps: [], changed: raw !== undefined };
+  let changed = false;
+  const steps: PlanStep[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== "object") {
+      changed = true;
+      continue;
+    }
+    const obj = item as Record<string, unknown>;
+    const title = typeof obj.title === "string" ? obj.title.trim() : "";
+    if (!title) {
+      changed = true;
+      continue;
+    }
+    const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : `step-${steps.length + 1}`;
+    const rawStatus = obj.status as PlanStep["status"];
+    const status: PlanStep["status"] = VALID_PLAN_STATUSES.has(rawStatus) ? rawStatus : "pending";
+    if (id !== obj.id || status !== obj.status || title !== obj.title) changed = true;
+    steps.push({ id, title, status });
+  }
+  return { steps, changed };
+}
+
+function normalizePendingInterjections(raw: unknown): {
+  items: PendingInterjection[];
+  changed: boolean;
+} {
+  if (!Array.isArray(raw)) return { items: [], changed: raw !== undefined };
+  let changed = false;
+  const items: PendingInterjection[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") {
+      changed = true;
+      continue;
+    }
+    const obj = entry as Record<string, unknown>;
+    const prompt = typeof obj.prompt === "string" ? obj.prompt.trim() : "";
+    if (!prompt) {
+      changed = true;
+      continue;
+    }
+    const id =
+      typeof obj.id === "string" && obj.id.trim()
+        ? obj.id.trim()
+        : `intj-mig-${Date.now().toString(36)}-${items.length}`;
+    const createdAt =
+      typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : Date.now();
+    const attachments = Array.isArray(obj.attachments)
+      ? obj.attachments
+          .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === "object"))
+          .map((a) => ({
+            id: typeof a.id === "string" ? a.id : undefined,
+            name: typeof a.name === "string" ? a.name : String(a.path || "file"),
+            path: typeof a.path === "string" ? a.path : "",
+            kind: typeof a.kind === "string" ? a.kind : "file",
+          }))
+          .filter((a) => Boolean(a.path))
+      : undefined;
+    items.push({ id, prompt, ...(attachments && attachments.length > 0 ? { attachments } : {}), createdAt });
+  }
+  return { items, changed };
+}
 
 export class SessionStore {
   private filePath: string;
@@ -57,42 +261,134 @@ export class SessionStore {
   }
 
   private load() {
+    let needsMigrationFlush = false;
     try {
       if (!fs.existsSync(this.filePath)) return;
-      const list = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as Array<
-        Partial<AgentSessionRecord> & { id?: string }
-      >;
-      if (Array.isArray(list)) {
+      const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as
+        | Array<Partial<AgentSessionRecord> & { id?: string }>
+        | { sessions?: Array<Partial<AgentSessionRecord> & { id?: string }> };
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray(parsed.sessions)
+          ? parsed.sessions
+          : null;
+      if (!Array.isArray(parsed) && list) {
+        needsMigrationFlush = true;
+      }
+      if (list) {
+        const defaultWsPath = getDefaultWorkspace().path;
         for (const item of list) {
-          if (item?.id) {
-            this.sessions.set(item.id, {
-              id: item.id,
-              title: item.title || "Session",
-              role: item.role || "primary",
-              parentSessionId: item.parentSessionId,
-              depth: item.depth ?? 0,
-              workspacePath: item.workspacePath || "",
-              originalUserRequest: item.originalUserRequest || "",
-              latestUserPrompt: item.latestUserPrompt,
-              currentPlan: Array.isArray(item.currentPlan) ? item.currentPlan : [],
-              pinnedOverrides: item.pinnedOverrides,
-              compactedSummary: item.compactedSummary || "",
-              compactionCount: item.compactionCount ?? 0,
-              middleMessages: Array.isArray(item.middleMessages) ? item.middleMessages : [],
-              pendingCallbacks: Array.isArray(item.pendingCallbacks) ? item.pendingCallbacks : [],
-              pendingInterjections: Array.isArray(item.pendingInterjections)
-                ? item.pendingInterjections
-                : [],
-              skillAuthoringActive: Boolean(item.skillAuthoringActive),
-              lastOutput: item.lastOutput,
-              status: item.status || "idle",
-              stopReason: item.stopReason,
-              lastRunConfig: item.lastRunConfig,
-              createdAt: item.createdAt ?? Date.now(),
-              updatedAt: item.updatedAt ?? Date.now(),
-            });
+          if (!item || typeof item !== "object" || typeof item.id !== "string" || !item.id.trim()) {
+            needsMigrationFlush = true;
+            continue;
           }
+          const rawVersion = typeof item.schemaVersion === "number" ? item.schemaVersion : 0;
+          const { messages, changed: msgsChanged } = normalizeRawMiddleMessages(item.middleMessages);
+          const { steps, changed: planChanged } = normalizePlanSteps(item.currentPlan);
+          const rawStatus = item.status as AgentSessionRecord["status"] | undefined;
+          const status: NonNullable<AgentSessionRecord["status"]> =
+            rawStatus && VALID_SESSION_STATUSES.has(rawStatus) ? rawStatus : "idle";
+          const { items: normalizedInterjections, changed: intjChanged } =
+            normalizePendingInterjections(item.pendingInterjections);
+          // Drop stale unabsorbed interjections left on terminal/idle legacy sessions
+          const isTerminalOrIdle =
+            status === "idle" ||
+            status === "completed" ||
+            status === "failed" ||
+            status === "cancelled";
+          const pendingInterjections = isTerminalOrIdle ? [] : normalizedInterjections;
+          const droppedStaleInterjections = isTerminalOrIdle && normalizedInterjections.length > 0;
+
+          const workspacePath = isBrokenWorkspacePath(item.workspacePath)
+            ? defaultWsPath
+            : item.workspacePath!;
+
+          const firstRealUserMsg = messages.find((m) => m.role === "user" && !m.synthetic);
+          const lastRealUserMsg = [...messages]
+            .reverse()
+            .find((m) => m.role === "user" && !m.synthetic);
+          const originalUserRequest =
+            (typeof item.originalUserRequest === "string" && item.originalUserRequest.trim()) ||
+            (firstRealUserMsg?.role === "user" ? firstRealUserMsg.content : "");
+          const latestUserPrompt =
+            (typeof item.latestUserPrompt === "string" && item.latestUserPrompt.trim()) ||
+            (lastRealUserMsg?.role === "user" ? lastRealUserMsg.content : undefined);
+
+          const rawLrc = item.lastRunConfig;
+          const lastRunConfig =
+            rawLrc && typeof rawLrc === "object"
+              ? {
+                  mode: typeof rawLrc.mode === "string" && rawLrc.mode.trim() ? rawLrc.mode : "auto",
+                  providerId:
+                    typeof rawLrc.providerId === "string" && rawLrc.providerId.trim()
+                      ? rawLrc.providerId.trim()
+                      : undefined,
+                  model:
+                    typeof rawLrc.model === "string" && rawLrc.model.trim()
+                      ? rawLrc.model.trim()
+                      : undefined,
+                  locale:
+                    rawLrc.locale === "zh-CN" || rawLrc.locale === "en-US"
+                      ? rawLrc.locale
+                      : undefined,
+                }
+              : undefined;
+
+          const recordMigrated =
+            rawVersion < CURRENT_SESSION_SCHEMA_VERSION ||
+            msgsChanged ||
+            planChanged ||
+            intjChanged ||
+            droppedStaleInterjections ||
+            workspacePath !== item.workspacePath ||
+            status !== item.status ||
+            originalUserRequest !== (item.originalUserRequest || "");
+
+          if (recordMigrated) {
+            needsMigrationFlush = true;
+          }
+
+          this.sessions.set(item.id, {
+            schemaVersion: CURRENT_SESSION_SCHEMA_VERSION,
+            id: item.id,
+            title: typeof item.title === "string" && item.title.trim() ? item.title : "Session",
+            role: item.role === "subagent" ? "subagent" : "primary",
+            parentSessionId:
+              typeof item.parentSessionId === "string" && item.parentSessionId.trim()
+                ? item.parentSessionId
+                : undefined,
+            depth: typeof item.depth === "number" && Number.isFinite(item.depth) ? Math.max(0, item.depth) : 0,
+            workspacePath,
+            originalUserRequest,
+            latestUserPrompt,
+            currentPlan: steps,
+            pinnedOverrides: item.pinnedOverrides,
+            compactedSummary: typeof item.compactedSummary === "string" ? item.compactedSummary : "",
+            compactionCount:
+              typeof item.compactionCount === "number" && Number.isFinite(item.compactionCount)
+                ? Math.max(0, item.compactionCount)
+                : 0,
+            middleMessages: messages,
+            pendingCallbacks: Array.isArray(item.pendingCallbacks) ? item.pendingCallbacks : [],
+            pendingInterjections,
+            skillAuthoringActive: Boolean(item.skillAuthoringActive),
+            lastOutput: typeof item.lastOutput === "string" ? item.lastOutput : undefined,
+            status,
+            stopReason: item.stopReason,
+            lastRunConfig,
+            createdAt:
+              typeof item.createdAt === "number" && Number.isFinite(item.createdAt)
+                ? item.createdAt
+                : Date.now(),
+            updatedAt:
+              typeof item.updatedAt === "number" && Number.isFinite(item.updatedAt)
+                ? item.updatedAt
+                : Date.now(),
+          });
         }
+      }
+      if (needsMigrationFlush) {
+        this.flushSync();
       }
     } catch {
       // Preserve corrupt file for user recovery rather than silently overwriting it
@@ -116,8 +412,21 @@ export class SessionStore {
     primary.sort((a, b) => b.updatedAt - a.updatedAt);
     subagents.sort((a, b) => b.updatedAt - a.updatedAt);
 
-    const keptPrimary = primary.slice(0, MAX_PRIMARY_SESSIONS);
-    const keptSubagents = subagents.slice(0, MAX_SUBAGENT_SESSIONS);
+    // Retention limits apply to history. A quiet long-running task or paused
+    // snapshot can be older than every recent chat and must stay resumable.
+    const protectedIds = new Set<string>();
+    for (const session of this.sessions.values()) {
+      if (session.status !== "running" && !(session.role === "primary" &&
+          (session.status === "paused" || session.status === "interrupted" ||
+           session.stopReason === "user_paused" || session.stopReason === "process_shutdown"))) continue;
+      let owner: AgentSessionRecord | undefined = session;
+      while (owner && !protectedIds.has(owner.id)) {
+        protectedIds.add(owner.id);
+        owner = owner.parentSessionId ? this.sessions.get(owner.parentSessionId) : undefined;
+      }
+    }
+    const keptPrimary = primary.filter((s, index) => index < MAX_PRIMARY_SESSIONS || protectedIds.has(s.id));
+    const keptSubagents = subagents.filter((s, index) => index < MAX_SUBAGENT_SESSIONS || protectedIds.has(s.id));
     const keptIds = new Set<string>([
       ...keptPrimary.map((s) => s.id),
       ...keptSubagents.map((s) => s.id),
@@ -287,8 +596,12 @@ export class SessionStore {
         (s.status === "paused" ||
           s.status === "cancelled" ||
           s.stopReason === "user_paused");
+      const isErrored =
+        !isShutdown &&
+        !isUserPaused &&
+        (s.status === "failed" || s.stopReason === "error");
 
-      if (!isShutdown && !isUserPaused) continue;
+      if (!isShutdown && !isUserPaused && !isErrored) continue;
       if (!s.originalUserRequest && s.middleMessages.length === 0) continue;
 
       const done = s.currentPlan.filter((p) => p.status === "done").length;
@@ -297,7 +610,7 @@ export class SessionStore {
         title: s.title,
         workspacePath: s.workspacePath,
         status: isShutdown ? "interrupted" : "paused",
-        stopReason: isShutdown ? "process_shutdown" : "user_paused",
+        stopReason: isShutdown ? "process_shutdown" : isErrored ? "error" : "user_paused",
         canAutoResume: isShutdown,
         planProgress: s.currentPlan.length > 0 ? `${done}/${s.currentPlan.length}` : "none",
         updatedAt: s.updatedAt,
@@ -324,6 +637,7 @@ export class SessionStore {
 
     const now = Date.now();
     const record: AgentSessionRecord = {
+      schemaVersion: CURRENT_SESSION_SCHEMA_VERSION,
       id: params.id,
       title: params.firstUserPrompt.slice(0, 48) || "Session",
       role: "primary",
@@ -358,6 +672,7 @@ export class SessionStore {
   }): AgentSessionRecord {
     const now = Date.now();
     const record: AgentSessionRecord = {
+      schemaVersion: CURRENT_SESSION_SCHEMA_VERSION,
       id: params.id,
       title: params.title || params.originalUserRequest.slice(0, 48),
       role: "subagent",
@@ -449,6 +764,19 @@ export class SessionStore {
     this.persist();
   }
 
+  removeInterjection(sessionId: string, interjectionId: string): boolean {
+    const rec = this.sessions.get(sessionId);
+    if (!rec || !Array.isArray(rec.pendingInterjections) || rec.pendingInterjections.length === 0) {
+      return false;
+    }
+    const before = rec.pendingInterjections.length;
+    rec.pendingInterjections = rec.pendingInterjections.filter((item) => item.id !== interjectionId);
+    if (rec.pendingInterjections.length === before) return false;
+    rec.updatedAt = Date.now();
+    this.persist();
+    return true;
+  }
+
   drainInterjections(sessionId: string): PendingInterjection[] {
     const rec = this.sessions.get(sessionId);
     if (!rec || !rec.pendingInterjections || rec.pendingInterjections.length === 0) {
@@ -477,7 +805,7 @@ export class SessionStore {
           (!parentSessionId || s.parentSessionId === parentSessionId)
       )
       .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, 40);
+      .filter((s, index) => index < 40 || s.status === "running");
   }
 
   listSessions(limit = 25, role?: "primary" | "subagent"): SessionSummaryItem[] {

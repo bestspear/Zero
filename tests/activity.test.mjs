@@ -1,0 +1,193 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { build } from "esbuild";
+
+const root = mkdtempSync(join(tmpdir(), "zero-activity-"));
+after(() => rmSync(root, { recursive: true, force: true }));
+const outfile = join(root, "ui.cjs");
+await build({
+  stdin: {
+    resolveDir: process.cwd(),
+    contents: `
+      export * from "./src/store/conversationActivity";
+      export { buildTurnNavItems } from "./src/components/TurnNavigator";
+      import { createElement } from "react";
+      import { renderToStaticMarkup } from "react-dom/server";
+      import { useAppStore } from "./src/store/useAppStore";
+      import { TopBar } from "./src/components/TopBar";
+      import { RightActivityCard } from "./src/components/RightActivityCard";
+      import { SidePane } from "./src/components/SidePane";
+      import { PinnedGoalDock } from "./src/components/PinnedGoalDock";
+      const components = { TopBar, RightActivityCard, SidePane, PinnedGoalDock };
+      // Zustand reads its initial snapshot during server rendering.
+      const initial = { ...useAppStore.getInitialState() };
+      export function render(name, state, props) {
+        Object.assign(useAppStore.getInitialState(), initial, state);
+        return renderToStaticMarkup(createElement(components[name], props));
+      }
+    `,
+  },
+  platform: "node",
+  bundle: true,
+  define: { "process.env.NODE_ENV": '"production"' },
+  outfile,
+});
+const { render, buildTurnNavItems, conversationSubagents, commandHistory, resolveRootConversationId } =
+  createRequire(import.meta.url)(outfile);
+
+function sub(id, parentConversationId, startedAt, status = "running") {
+  return {
+    id,
+    title: id,
+    task: id + " task",
+    parentConversationId,
+    startedAt,
+    updatedAt: startedAt,
+    status,
+    plan: [],
+    messages: [],
+  };
+}
+const state = {
+  activeConversationId: "one",
+  conversations: [
+    { id: "one", status: "idle" },
+    { id: "two", status: "idle" },
+  ],
+  locale: "zh-CN",
+  subagentsById: {
+    first: sub("first", "one", 1),
+    nested: sub("nested", "first", 2),
+    other: sub("other", "two", 3),
+  },
+  runningTasks: [
+    {
+      id: "t1",
+      kind: "command",
+      status: "running",
+      callbackSessionId: "nested",
+      label: "nested cmd",
+      startedAt: 1,
+    },
+    {
+      id: "t2",
+      kind: "mcp",
+      status: "running",
+      callbackSessionId: "two",
+      label: "other MCP",
+      startedAt: 2,
+    },
+    {
+      id: "t3",
+      kind: "command",
+      status: "cancelled",
+      callbackSessionId: "one",
+      label: "stopped cmd",
+      startedAt: 3,
+    },
+  ],
+};
+
+test("TopBar keeps Stop available for background descendants, scoped to the active conversation", () => {
+  const subagentsById = {
+    ...state.subagentsById,
+    first: sub("first", "one", 1, "completed"),
+    nested: sub("nested", "first", 2, "completed"),
+  };
+  const background = render("TopBar", { ...state, subagentsById });
+  assert.match(background, /后台任务运行中/);
+  assert.match(background, /title="停止"/);
+  const idle = render("TopBar", { ...state, subagentsById, runningTasks: state.runningTasks.slice(1) });
+  assert.doesNotMatch(idle, /title="停止"/);
+});
+
+test("activity card exposes each active nested command and does not reorder live agents on token updates", () => {
+  const html = render("RightActivityCard", state);
+  assert.match(html, /aria-label="停止 nested cmd"/);
+  assert.doesNotMatch(html, /stopped cmd|other MCP|停止 other/);
+  const agents = { ...state.subagentsById };
+  for (const updatedAt of [2, 999]) {
+    agents.nested = { ...agents.nested, updatedAt };
+    assert.deepEqual(
+      conversationSubagents("one", agents).map((s) => s.id),
+      ["first", "nested"]
+    );
+  }
+  assert.equal(resolveRootConversationId("loop", { loop: sub("loop", "loop", 1) }), "");
+});
+
+test("switching sessions with a pinned subagent tab never exposes the previous session's Stop button", () => {
+  const html = render("SidePane", {
+    ...state,
+    activeConversationId: "two",
+    sidePaneOpen: true,
+    activeSidePaneTabId: "tab",
+    sidePaneTabs: [{ id: "tab", kind: "subagents", subagentId: "first", title: "first agent" }],
+  });
+  assert.match(html, /other task/);
+  assert.match(html, /title="停止 other"/);
+  assert.doesNotMatch(html, /first task|first agent|停止 first/);
+});
+
+test("command history excludes unrelated tools, stale spinners and duplicate background dispatches", () => {
+  const block = (name, props = {}) => ({
+    kind: "tool_call",
+    name,
+    category: "mcp",
+    status: "success",
+    input: {},
+    ...props,
+  });
+  const blocks = [
+    block("plan"),
+    block("subagent"),
+    block("skill"),
+    block("wait"),
+    block("exec", { status: "running" }),
+    block("exec", { input: { background: true }, output: '{"taskId":"t1"}' }),
+    block("mcp", { input: { background: true }, status: "error", output: "server unavailable" }),
+    block("server/tool"),
+    block("exec_callback"),
+  ];
+  const history = commandHistory({ messages: [{ role: "assistant", blocks }] }, state.runningTasks);
+  assert.deepEqual(
+    history.map((b) => b.name),
+    ["exec_callback", "server/tool", "mcp"]
+  );
+});
+
+test("nested approvals and paused plans have distinct indicators", () => {
+  const html = render("TopBar", {
+    ...state,
+    subagentsById: {
+      ...state.subagentsById,
+      nested: { ...state.subagentsById.nested, messages: [{ status: "waiting_approval", blocks: [] }] },
+    },
+  });
+  assert.match(html, /子 Agent 待审批/);
+  assert.match(html, /title="停止"/);
+  const props = { isZh: true, isRunning: false, steps: [{ id: "p", title: "plan", status: "pending" }] };
+  assert.match(render("PinnedGoalDock", state, props), /已暂停/);
+  assert.match(render("PinnedGoalDock", state, { ...props, waitingApproval: true }), /等待审批/);
+});
+
+test("turn previews reflect the latest stop, error, approval or resume before text arrives", () => {
+  const user = { id: "q", role: "user", content: "prompt" };
+  const answer = { id: "a", role: "assistant", blocks: [] };
+  for (const [status, expected] of [
+    ["cancelled", "已停止生成"],
+    ["error", "执行失败"],
+    ["waiting_approval", "等待审批"],
+    ["streaming", "正在生成回复…"],
+  ]) {
+    const turns = buildTurnNavItems(
+      [user, { ...answer, status: "cancelled" }, { ...answer, status }],
+      true
+    );
+    assert.equal(turns[0].responsePreview, expected);
+  }
+});

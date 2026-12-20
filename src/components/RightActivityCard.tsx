@@ -8,28 +8,12 @@ import {
   Square,
   Terminal,
 } from "lucide-react";
+import {
+  conversationCommands,
+  conversationSubagents,
+  isSubagentWaitingApproval,
+} from "../store/conversationActivity";
 import { useAppStore } from "../store/useAppStore";
-import type { SubagentViewState } from "../types/agent";
-
-function resolveRootConversationId(
-  sub: SubagentViewState,
-  subagentsById: Record<string, SubagentViewState>
-): string {
-  let cursor = sub.parentConversationId;
-  const visited = new Set<string>([sub.id]);
-  while (cursor && subagentsById[cursor] && !visited.has(cursor)) {
-    visited.add(cursor);
-    cursor = subagentsById[cursor].parentConversationId;
-  }
-  return cursor;
-}
-
-function isSubagentWaitingApproval(sub: SubagentViewState): boolean {
-  const msg = sub.messages[0];
-  if (!msg) return false;
-  if (msg.status === "waiting_approval") return true;
-  return msg.blocks.some((b) => b.kind === "approval" && b.status === "pending");
-}
 
 function formatElapsedCompact(startMs: number, endMs: number): string {
   const sec = Math.max(0, Math.floor((endMs - startMs) / 1000));
@@ -77,26 +61,13 @@ export const RightActivityCard: React.FC = () => {
   );
 
   const subagents = useMemo(
-    () =>
-      Object.values(subagentsById)
-        .filter((s) => resolveRootConversationId(s, subagentsById) === activeConversationId)
-        .sort((a, b) => {
-          if (a.status === "running" && b.status !== "running") return -1;
-          if (b.status === "running" && a.status !== "running") return 1;
-          return b.updatedAt - a.updatedAt;
-        }),
+    () => conversationSubagents(activeConversationId, subagentsById),
     [subagentsById, activeConversationId]
   );
 
   const activeCommands = useMemo(
-    () =>
-      runningTasks.filter(
-        (t) =>
-          t.callbackSessionId === activeConversationId &&
-          t.status === "running" &&
-          (t.kind === "command" || t.kind === "mcp")
-      ),
-    [runningTasks, activeConversationId]
+    () => conversationCommands(activeConversationId, runningTasks, subagentsById),
+    [activeConversationId, runningTasks, subagentsById]
   );
 
   const runningSubCount = useMemo(
@@ -197,7 +168,7 @@ export const RightActivityCard: React.FC = () => {
                   {activeCommands.map((task) => (
                     <div
                       key={task.id}
-                      className="group flex items-center justify-between gap-1 rounded-md px-1.5 py-1 transition hover:bg-[var(--bg-hover)]"
+                      className="group flex items-center justify-between gap-1 rounded-md px-1.5 py-0.5 transition hover:bg-[var(--bg-hover)]"
                     >
                       <button
                         type="button"
@@ -222,7 +193,8 @@ export const RightActivityCard: React.FC = () => {
                           void cancelTask(task.id);
                         }}
                         title={isZh ? "停止该命令" : "Stop command"}
-                        className="shrink-0 rounded p-0.5 text-[var(--text-muted)] opacity-0 transition group-hover:opacity-100 hover:bg-rose-500/15 hover:text-rose-400"
+                        aria-label={`${isZh ? "停止" : "Stop"} ${task.label}`}
+                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--text-secondary)] transition hover:bg-rose-500/15 hover:text-rose-400"
                       >
                         <Square className="h-2.5 w-2.5 fill-current" />
                       </button>
@@ -271,7 +243,7 @@ export const RightActivityCard: React.FC = () => {
 
               {subagents.length > 0 ? (
                 <div className="mt-1 max-h-28 space-y-0.5 overflow-y-auto">
-                  {subagents.slice(0, 6).map((sub) => {
+                  {subagents.slice(0, Math.max(6, runningSubCount)).map((sub) => {
                     const isRun = sub.status === "running";
                     const waitingApproval = isRun && isSubagentWaitingApproval(sub);
                     const dotClass = waitingApproval
@@ -286,7 +258,7 @@ export const RightActivityCard: React.FC = () => {
                     return (
                       <div
                         key={sub.id}
-                        className="group flex items-center justify-between gap-1 rounded-md px-1.5 py-1 transition hover:bg-[var(--bg-hover)]"
+                        className="group flex items-center justify-between gap-1 rounded-md px-1.5 py-0.5 transition hover:bg-[var(--bg-hover)]"
                       >
                         <button
                           type="button"
@@ -310,7 +282,8 @@ export const RightActivityCard: React.FC = () => {
                               void stopSubagent(sub.id);
                             }}
                             title={isZh ? "停止该子 Agent" : "Stop subagent"}
-                            className="shrink-0 rounded p-0.5 text-[var(--text-muted)] opacity-0 transition group-hover:opacity-100 hover:bg-rose-500/15 hover:text-rose-400"
+                            aria-label={`${isZh ? "停止" : "Stop"} ${sub.title}`}
+                            className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--text-secondary)] transition hover:bg-rose-500/15 hover:text-rose-400"
                           >
                             <Square className="h-2.5 w-2.5 fill-current" />
                           </button>

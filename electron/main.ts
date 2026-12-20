@@ -387,6 +387,9 @@ function registerIpcHandlers() {
   ipcMain.handle("agent:deleteSession", (_e, conversationId: string) =>
     agentBridge?.deleteSession(conversationId) ?? { deletedIds: [] }
   );
+  ipcMain.handle("agent:attachRenderer", () =>
+    agentBridge?.attachRenderer() ?? { activeRuns: [], events: [] }
+  );
   ipcMain.handle("agent:listActiveRuns", () => agentBridge?.listActiveRuns() ?? []);
   // MCP Server Management
   ipcMain.handle("agent:listMcpServers", () => agentBridge?.listMcpServers() ?? []);
@@ -424,6 +427,14 @@ function registerIpcHandlers() {
         attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
       }
     ) => agentBridge?.interjectSession(conversationId, payload) ?? { ok: false, mode: "run_now" }
+  );
+  ipcMain.handle(
+    "agent:cancelInterjection",
+    (_e, conversationId: string, interjectionId: string) =>
+      agentBridge?.cancelInterjection(conversationId, interjectionId) ?? {
+        ok: false,
+        removed: false,
+      }
   );
   ipcMain.handle("agent:cancelRun", (_e, runId: string, conversationId?: string) =>
     agentBridge?.cancelRun(runId, conversationId)
