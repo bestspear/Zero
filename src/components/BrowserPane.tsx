@@ -63,6 +63,8 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
   const setBrowserFullView = useAppStore((s) => s.setBrowserFullView);
   const setSidePaneTab = useAppStore((s) => s.setSidePaneTab);
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
+  const sidebarWidth = useAppStore((s) => s.sidebarWidth);
+  const sidePaneWidth = useAppStore((s) => s.sidePaneWidth);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const settingsOpen = useAppStore((s) => s.settingsOpen);
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
@@ -97,11 +99,14 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
   const boundsRafRef = useRef<number | null>(null);
   const didAutoInitTabRef = useRef(false);
 
-  // Sync address bar when active tab navigates (unless user is typing)
+  // Sync address bar when active tab navigates or when last tab closes (unless user is typing)
   useEffect(() => {
-    if (!addressFocused && activeTab) {
-      setAddressDraft(activeTab.url === "about:blank" ? "" : activeTab.url);
+    if (addressFocused) return;
+    if (!activeTab) {
+      setAddressDraft("");
+      return;
     }
+    setAddressDraft(activeTab.url === "about:blank" ? "" : activeTab.url);
   }, [activeTab?.id, activeTab?.url, addressFocused]);
 
   // Any modal overlay, layout resize drag, or non-webview tab must cleanly detach the native Chromium WebContentsView
@@ -172,6 +177,13 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
       window.removeEventListener("resize", syncBounds);
     };
   }, [inDesktop, shouldMountWebview, syncBounds, fullView, browserFullView]);
+
+  // Re-sync native WebContentsView bounds on horizontal layout shifts (e.g. toggling sidebar ⌘B
+  // where viewport `rect.left` moves even if `rect.width` and `rect.height` stay constant!)
+  useEffect(() => {
+    if (!shouldMountWebview) return;
+    syncBounds();
+  }, [shouldMountWebview, sidebarOpen, sidebarWidth, sidePaneWidth, syncBounds]);
 
   // Detach on unmount
   useEffect(() => {

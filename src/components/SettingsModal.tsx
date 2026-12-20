@@ -163,6 +163,7 @@ export const SettingsModal: React.FC = () => {
 
   // Context & Constraints tab state
   const [contextWindowTokens, setContextWindowTokens] = useState(64000);
+  const [contextWindowDraft, setContextWindowDraft] = useState("64000");
   const [compactionThreshold, setCompactionThreshold] = useState(0.78);
   const [maxOutputTokens, setMaxOutputTokens] = useState(4096);
   const [maxOutputDraft, setMaxOutputDraft] = useState("4096");
@@ -175,13 +176,21 @@ export const SettingsModal: React.FC = () => {
   const fetchSeqRef = useRef(0);
   const selectedProviderIdRef = useRef<string | null>(null);
   selectedProviderIdRef.current = selectedProviderId;
+  const initializedForOpenRef = useRef(false);
 
   const providers = agentConfig?.providers ?? [];
 
-  // Initialize Context & Rules fields when modal opens (do NOT overwrite user's unsaved edits when switching providers)
+  // Initialize Context & Rules fields ONLY when the modal opens (or when agentConfig first hydrates while open),
+  // so toggling models / saving providers never wipes unsaved Context edits or hides the visible API key.
   useEffect(() => {
-    if (!open || !agentConfig) return;
+    if (!open) {
+      initializedForOpenRef.current = false;
+      return;
+    }
+    if (!agentConfig || initializedForOpenRef.current) return;
+    initializedForOpenRef.current = true;
     setContextWindowTokens(agentConfig.contextWindowTokens);
+    setContextWindowDraft(String(agentConfig.contextWindowTokens));
     setCompactionThreshold(agentConfig.compactionThreshold);
     setMaxOutputTokens(agentConfig.maxOutputTokens);
     setMaxOutputDraft(String(agentConfig.maxOutputTokens));
@@ -338,6 +347,13 @@ export const SettingsModal: React.FC = () => {
           msg: res.error || (isZh ? "拉取失败" : "Failed to fetch models"),
         });
       }
+    } catch (err) {
+      if (fetchSeqRef.current === seq && selectedProviderIdRef.current === targetProvId) {
+        setFetchStatus({
+          ok: false,
+          msg: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
       if (fetchSeqRef.current === seq) {
         setFetchingModels(false);
@@ -403,9 +419,10 @@ export const SettingsModal: React.FC = () => {
       .split("\n")
       .map((l) => l.trim())
       .filter(Boolean);
+    const parsedCtx = Number(contextWindowDraft);
     const clampedCtx = Math.min(
       MAX_CONTEXT_TOKENS,
-      Math.max(4096, Number(contextWindowTokens) || 64000)
+      Math.max(4096, Number.isFinite(parsedCtx) && parsedCtx > 0 ? Math.round(parsedCtx) : contextWindowTokens || 64000)
     );
     const parsedMaxOut = Number(maxOutputDraft);
     const clampedMaxOut = Math.min(
@@ -413,6 +430,7 @@ export const SettingsModal: React.FC = () => {
       Math.max(256, Number.isFinite(parsedMaxOut) && parsedMaxOut > 0 ? Math.round(parsedMaxOut) : maxOutputTokens || 4096)
     );
     setContextWindowTokens(clampedCtx);
+    setContextWindowDraft(String(clampedCtx));
     setMaxOutputTokens(clampedMaxOut);
     setMaxOutputDraft(String(clampedMaxOut));
     await updateAgentConfig({
@@ -1016,11 +1034,23 @@ export const SettingsModal: React.FC = () => {
                     min={4096}
                     max={MAX_CONTEXT_TOKENS}
                     step={1024}
-                    value={contextWindowTokens}
+                    value={contextWindowDraft}
                     onChange={(e) => {
-                      const val = Number(e.target.value);
-                      if (!Number.isFinite(val)) return;
-                      setContextWindowTokens(Math.min(MAX_CONTEXT_TOKENS, Math.max(0, val)));
+                      const raw = e.target.value;
+                      setContextWindowDraft(raw);
+                      const val = Number(raw);
+                      if (raw.trim() !== "" && Number.isFinite(val) && val > 0) {
+                        setContextWindowTokens(Math.min(MAX_CONTEXT_TOKENS, Math.round(val)));
+                      }
+                    }}
+                    onBlur={() => {
+                      const val = Number(contextWindowDraft);
+                      const clamped = Math.min(
+                        MAX_CONTEXT_TOKENS,
+                        Math.max(4096, Number.isFinite(val) && val > 0 ? Math.round(val) : 64000)
+                      );
+                      setContextWindowTokens(clamped);
+                      setContextWindowDraft(String(clamped));
                     }}
                     className="w-28 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-right font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
                   />
@@ -1031,7 +1061,10 @@ export const SettingsModal: React.FC = () => {
                     <button
                       key={preset}
                       type="button"
-                      onClick={() => setContextWindowTokens(preset)}
+                      onClick={() => {
+                        setContextWindowTokens(preset);
+                        setContextWindowDraft(String(preset));
+                      }}
                       className={`rounded-md px-2 py-0.5 font-mono text-[11px] transition ${
                         contextWindowTokens === preset
                           ? "bg-[var(--accent)] font-medium text-[var(--accent-fg)]"

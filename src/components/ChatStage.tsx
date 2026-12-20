@@ -18,17 +18,23 @@ import { ZeroLogo } from "./Sidebar";
 import { AssistantBlockRenderer } from "./TimelineBlocks";
 import { buildTurnNavItems, TurnNavigator } from "./TurnNavigator";
 
-const UserTurn: React.FC<{ msg: UserMessage }> = ({ msg }) => {
+const UserTurn: React.FC<{ msg: UserMessage }> = React.memo(({ msg }) => {
   const t = useI18n();
   const locale = useAppStore((s) => s.locale);
   const isZh = locale === "zh-CN";
   const [copied, setCopied] = useState(false);
   const openFileInPane = useAppStore((s) => s.openFileInPane);
+  const setSidePaneTab = useAppStore((s) => s.setSidePaneTab);
+  const toggleDir = useAppStore((s) => s.toggleDir);
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(msg.content).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
+    try {
+      await navigator.clipboard.writeText(msg.content);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    } catch {
+      // Clipboard unavailable; do not show false "Copied" badge
+    }
   };
 
   return (
@@ -46,10 +52,21 @@ const UserTurn: React.FC<{ msg: UserMessage }> = ({ msg }) => {
               <button
                 key={att.id}
                 type="button"
-                onClick={() => void openFileInPane(att.path)}
+                onClick={() => {
+                  if (att.kind === "folder") {
+                    setSidePaneTab("files");
+                    void toggleDir(att.path);
+                  } else {
+                    void openFileInPane(att.path);
+                  }
+                }}
                 className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
               >
-                <FileCode2 className="h-3 w-3 shrink-0" />
+                {att.kind === "folder" ? (
+                  <Folder className="h-3 w-3 shrink-0" />
+                ) : (
+                  <FileCode2 className="h-3 w-3 shrink-0" />
+                )}
                 <span className="truncate">{att.path}</span>
               </button>
             ))}
@@ -69,13 +86,13 @@ const UserTurn: React.FC<{ msg: UserMessage }> = ({ msg }) => {
       </div>
     </div>
   );
-};
+});
 
 const AssistantTurn: React.FC<{
   msg: AssistantMessage;
   conversationId: string;
   conversationRunning: boolean;
-}> = ({ msg, conversationId, conversationRunning }) => {
+}> = React.memo(({ msg, conversationId, conversationRunning }) => {
   const t = useI18n();
   const [copied, setCopied] = useState(false);
 
@@ -86,9 +103,13 @@ const AssistantTurn: React.FC<{
 
   const handleCopy = async () => {
     if (!fullText) return;
-    await navigator.clipboard.writeText(fullText).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
+    try {
+      await navigator.clipboard.writeText(fullText);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    } catch {
+      // Clipboard unavailable
+    }
   };
 
   const isMsgActivelyStreaming = conversationRunning && msg.status === "streaming";
@@ -147,19 +168,19 @@ const AssistantTurn: React.FC<{
       </div>
     </div>
   );
-};
+});
 
 export const ChatStage: React.FC = () => {
   const t = useI18n();
   const locale = useAppStore((s) => s.locale);
-  const conversations = useAppStore((s) => s.conversations);
-  const activeConversationId = useAppStore((s) => s.activeConversationId);
+  const activeConv = useAppStore((s) =>
+    s.conversations.find((c) => c.id === s.activeConversationId)
+  );
   const workspace = useAppStore((s) => s.workspace);
   const agentConfig = useAppStore((s) => s.agentConfig);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const density = useAppStore((s) => s.density);
-
-  const activeConv = conversations.find((c) => c.id === activeConversationId);
+  const activeConversationId = activeConv?.id ?? "";
   const scrollRef = useRef<HTMLDivElement>(null);
   const messageNodeRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [showJumpDown, setShowJumpDown] = useState(false);

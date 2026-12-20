@@ -35,20 +35,26 @@ async function main() {
 
   let viteProc = null;
   const alreadyUp = await checkServer(DEV_URL);
+  const isWin = process.platform === "win32";
   if (!alreadyUp) {
     viteProc = spawn(
-      process.platform === "win32" ? "npx.cmd" : "npx",
+      isWin ? "npx.cmd" : "npx",
       ["vite"],
-      { cwd: root, stdio: "inherit" }
+      { cwd: root, stdio: "inherit", shell: isWin }
     );
-    await waitForServer(DEV_URL);
+    try {
+      await waitForServer(DEV_URL);
+    } catch (err) {
+      if (viteProc && !viteProc.killed) viteProc.kill();
+      throw err;
+    }
   }
 
   const electronBin = path.join(
     root,
     "node_modules",
     ".bin",
-    process.platform === "win32" ? "electron.cmd" : "electron"
+    isWin ? "electron.cmd" : "electron"
   );
 
   const env = { ...process.env, VITE_DEV_SERVER_URL: DEV_URL };
@@ -58,6 +64,7 @@ async function main() {
     cwd: root,
     stdio: "inherit",
     env,
+    shell: isWin,
   });
 
   const cleanup = () => {

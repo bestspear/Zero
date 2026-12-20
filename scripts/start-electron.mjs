@@ -51,9 +51,10 @@ const electronBin = path.join(
   process.platform === "win32" ? "electron.cmd" : "electron"
 );
 
+const isWin = process.platform === "win32";
 const child = packagedMacBin
   ? spawn(packagedMacBin, [], { cwd: root, stdio: "inherit", env })
-  : spawn(electronBin, ["."], { cwd: root, stdio: "inherit", env });
+  : spawn(electronBin, ["."], { cwd: root, stdio: "inherit", env, shell: isWin });
 
 child.on("exit", (code) => {
   process.exit(code ?? 0);

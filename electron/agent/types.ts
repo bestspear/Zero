@@ -95,6 +95,8 @@ export interface ToolCallItem {
   args: Record<string, unknown>;
   /** Set when LLM emitted invalid/non-object JSON arguments so the loop returns a structured tool error instead of running with `{}`. */
   parseError?: string;
+  /** Per-functionCall Gemini 2.5/3 thoughtSignature required for multi-turn tool-call replay. */
+  thoughtSignature?: string;
 }
 
 export type MiddleMessage =

@@ -169,12 +169,13 @@ export class AgentBridge {
         description: string;
         command?: string;
         risk: "low" | "medium" | "high";
+        signal?: AbortSignal;
         isSubagentEvent?: boolean;
         parentConversationId?: string;
         subagentSessionId?: string;
         subagentTitle?: string;
       }) => {
-        if (this.disposed || this.mainWindow.isDestroyed()) {
+        if (this.disposed || this.mainWindow.isDestroyed() || info.signal?.aborted) {
           return Promise.resolve<"rejected">("rejected");
         }
         if (this.configStore.getConfig().autoApprove) {
@@ -184,11 +185,22 @@ export class AgentBridge {
           const approvalId = `appr-${Date.now().toString(36)}-${Math.random()
             .toString(36)
             .slice(2, 6)}`;
+          let settled = false;
+          const finish = (decision: "approved" | "rejected") => {
+            if (settled) return;
+            settled = true;
+            info.signal?.removeEventListener("abort", onAbort);
+            this.pendingApprovals.delete(approvalId);
+            resolve(decision);
+          };
+          const onAbort = () => finish("rejected");
+          info.signal?.addEventListener("abort", onAbort, { once: true });
+
           this.pendingApprovals.set(approvalId, {
             runId: info.runId,
             conversationId: info.conversationId,
             parentConversationId: info.parentConversationId,
-            resolve,
+            resolve: finish,
           });
           this.emit({
             runId: info.runId,
@@ -285,6 +297,18 @@ export class AgentBridge {
   }
 
   cancelTask(taskId: string): boolean {
+    const task = this.taskManager.getTask(taskId);
+    if (task?.subagentSessionId) {
+      for (const [id, item] of this.pendingApprovals.entries()) {
+        if (
+          item.conversationId === task.subagentSessionId ||
+          item.parentConversationId === task.subagentSessionId
+        ) {
+          this.pendingApprovals.delete(id);
+          item.resolve("rejected");
+        }
+      }
+    }
     return this.taskManager.cancelTask(taskId);
   }
 
@@ -326,6 +350,8 @@ export class AgentBridge {
         attachments: payload.attachments,
         createdAt: Date.now(),
       });
+      // Immediately wake any blocking `wait` tool in this session without killing running tasks
+      this.taskManager.notifySessionInterjection(conversationId);
       return { ok: true, mode: "interjected" };
     }
     return { ok: true, mode: "run_now" };

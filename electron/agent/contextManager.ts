@@ -218,6 +218,29 @@ function serializeMiddleMessage(m: MiddleMessage): string {
   return `ASSISTANT: ${m.content}${tc}`;
 }
 
+function estimateMiddleMessageTokens(m: MiddleMessage): number {
+  let tokens = estimateTokens(serializeMiddleMessage(m)) + 8;
+  // Reasoning providers (DeepSeek/Kimi/MiniMax/GLM/Qwen & Anthropic) replay thinking blocks
+  // on assistant tool-calling turns; include them in budget accounting so compaction triggers on time.
+  if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+    if (m.thinking) {
+      tokens += estimateTokens(m.thinking);
+    }
+    if (m.anthropicThinkingBlocks && m.anthropicThinkingBlocks.length > 0) {
+      for (const blk of m.anthropicThinkingBlocks) {
+        const text =
+          typeof blk.thinking === "string"
+            ? blk.thinking
+            : typeof blk.data === "string"
+              ? blk.data
+              : "";
+        if (text) tokens += estimateTokens(text);
+      }
+    }
+  }
+  return tokens;
+}
+
 export type ContextConfig = Pick<
   AgentConfig,
   "contextWindowTokens" | "compactionThreshold" | "hardConstraints"
@@ -395,7 +418,7 @@ export class ContextManager {
     let middleHistoryTokens = 0;
     for (const m of session.middleMessages) {
       rawMessages.push(m);
-      middleHistoryTokens += estimateTokens(serializeMiddleMessage(m)) + 8;
+      middleHistoryTokens += estimateMiddleMessageTokens(m);
     }
 
     // Guarantee 100% wire-protocol validity across ALL providers (closes any dangling toolCalls,
@@ -514,7 +537,7 @@ export class ContextManager {
     config: ContextConfig,
     coreTools: CoreToolSchema[],
     summarizeWithLlm: SummarizeFn,
-    options?: { keepTailMessages?: number }
+    options?: { keepTailMessages?: number; shouldCommit?: () => boolean }
   ): Promise<CompactionResult> {
     const before = this.compile(session, config, coreTools);
     const keepTail = Math.max(0, options?.keepTailMessages ?? 1);
@@ -548,21 +571,34 @@ export class ContextManager {
     const preservedTail = session.middleMessages.slice(cutIdx);
 
     const MAX_COMPACT_INPUT_CHARS = 120_000;
+    const maxCompactTokens = Math.max(
+      4_000,
+      Math.floor((config.contextWindowTokens || 64_000) * 0.55)
+    );
     const transcriptParts: string[] = [];
     let usedChars = 0;
+    let usedTokens = 0;
     if (session.compactedSummary.trim()) {
       const prevBlock = `[Previous Summary]\n${session.compactedSummary.trim().slice(0, 12_000)}`;
       transcriptParts.push(prevBlock);
       usedChars += prevBlock.length;
+      usedTokens += estimateTokens(prevBlock);
     }
     const serializedTurns: string[] = [];
     // Walk backwards from most recent turn in `toCompact` so if history is huge,
-    // we keep the freshest turns within MAX_COMPACT_INPUT_CHARS.
-    const budgetForTurns = Math.max(8_000, MAX_COMPACT_INPUT_CHARS - usedChars);
+    // we keep the freshest turns within BOTH char cap and 55% of contextWindowTokens (CJK-safe).
+    const budgetForTurnsChars = Math.max(8_000, MAX_COMPACT_INPUT_CHARS - usedChars);
+    const budgetForTurnsTokens = Math.max(2_500, maxCompactTokens - usedTokens);
     let turnsChars = 0;
+    let turnsTokens = 0;
     for (let i = toCompact.length - 1; i >= 0; i--) {
       const entry = `#${i + 1} ${serializeMiddleMessage(toCompact[i]).slice(0, 4000)}`;
-      if (turnsChars + entry.length > budgetForTurns && serializedTurns.length > 0) {
+      const entryTokens = estimateTokens(entry);
+      if (
+        (turnsChars + entry.length > budgetForTurnsChars ||
+          turnsTokens + entryTokens > budgetForTurnsTokens) &&
+        serializedTurns.length > 0
+      ) {
         serializedTurns.push(
           `[... ${i + 1} earlier turns omitted from compactor input due to length cap ...]`
         );
@@ -570,6 +606,7 @@ export class ContextManager {
       }
       serializedTurns.push(entry);
       turnsChars += entry.length + 2;
+      turnsTokens += entryTokens + 2;
     }
     serializedTurns.reverse();
     transcriptParts.push("[Middle Turns To Compact]\n" + serializedTurns.join("\n\n"));
@@ -583,8 +620,8 @@ export class ContextManager {
     ].join("\n");
 
     const summary = (await summarizeWithLlm(compactSystem, transcriptParts.join("\n\n"))).trim();
-    if (!summary) {
-      // Never discard working history when the summarizer returns empty output
+    if (!summary || (options?.shouldCommit && !options.shouldCommit())) {
+      // Never discard working history when the summarizer returns empty output or run was superseded/deleted
       return {
         compacted: false,
         beforeTokens: before.breakdown.totalTokens,

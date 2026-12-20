@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -86,11 +87,43 @@ function toRelPosix(root: string, full: string): string {
 }
 
 export function getDefaultWorkspace(): WorkspaceInfo {
-  const resolved = process.cwd();
-  return {
-    path: resolved,
-    name: path.basename(resolved) || "workspace",
-  };
+  const cwd = process.cwd();
+  const isUnsafeRoot =
+    !cwd ||
+    cwd === path.parse(cwd).root ||
+    /\.app[\\/]Contents([\\/]|$)/i.test(cwd) ||
+    /[\\/]Programs[\\/]Zero([\\/]|$)/i.test(cwd);
+
+  let usableCwd = !isUnsafeRoot;
+  if (usableCwd) {
+    try {
+      fs.accessSync(cwd, fs.constants.W_OK);
+    } catch {
+      usableCwd = false;
+    }
+  }
+
+  if (usableCwd) {
+    return {
+      path: cwd,
+      name: path.basename(cwd) || "workspace",
+    };
+  }
+
+  const fallbackDir = path.join(os.homedir(), "zero-workspace");
+  try {
+    fs.mkdirSync(fallbackDir, { recursive: true });
+    return {
+      path: fallbackDir,
+      name: path.basename(fallbackDir) || "zero-workspace",
+    };
+  } catch {
+    const home = os.homedir();
+    return {
+      path: home,
+      name: path.basename(home) || "workspace",
+    };
+  }
 }
 
 export async function listWorkspaceDir(
@@ -114,7 +147,12 @@ export async function listWorkspaceDir(
     let isDir = dirent.isDirectory();
 
     try {
+      if (!allowOutsideRoot && dirent.isSymbolicLink()) {
+        const real = await fsp.realpath(full);
+        if (!isInsideRoot(rootCanon, real)) continue;
+      }
       const s = await fsp.stat(full);
+      if (!s.isDirectory() && !s.isFile()) continue;
       isDir = s.isDirectory();
       size = isDir ? 0 : s.size;
     } catch {
@@ -271,7 +309,15 @@ export async function searchWorkspaceFiles(
       }
 
       if (dirent.isDirectory()) {
-        subdirs.push(full);
+        try {
+          const realSub = await fsp.realpath(full);
+          if (!visitedDirs.has(realSub)) {
+            visitedDirs.add(realSub);
+            subdirs.push(full);
+          }
+        } catch {
+          subdirs.push(full);
+        }
       } else if (dirent.isFile()) {
         const rel = toRelPosix(rootCanon, full);
         if (!q || rel.toLowerCase().includes(q)) {

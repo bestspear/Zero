@@ -469,7 +469,7 @@ export const AssistantBlockRenderer: React.FC<{
   block: AssistantBlock;
   conversationId: string;
   isRunning?: boolean;
-}> = ({ block, conversationId, isRunning = false }) => {
+}> = React.memo(({ block, conversationId, isRunning = false }) => {
   switch (block.kind) {
     case "thinking":
       return <ThinkingView block={block} />;
@@ -490,4 +490,4 @@ export const AssistantBlockRenderer: React.FC<{
     default:
       return null;
   }
-};
+});

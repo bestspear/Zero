@@ -48,6 +48,7 @@ export class SessionStore {
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private writeInFlight: Promise<void> | null = null;
   private dirty = false;
+  private writeVersion = 0;
 
   constructor(storageDir: string) {
     fs.mkdirSync(storageDir, { recursive: true });
@@ -135,6 +136,7 @@ export class SessionStore {
   }
 
   private persist() {
+    this.writeVersion += 1;
     this.dirty = true;
     if (this.persistTimer) return;
     this.persistTimer = setTimeout(() => {
@@ -151,15 +153,27 @@ export class SessionStore {
     }
     if (!this.dirty) return;
     this.dirty = false;
+    const version = this.writeVersion;
     const payload = JSON.stringify(this.collectPrunedList());
     const tmpPath = `${this.filePath}.tmp.${process.pid}.${Date.now()}`;
     const run = (async () => {
       try {
         await fsp.writeFile(tmpPath, payload, "utf8");
+        // Abort rename if a newer mutation or flushSync() occurred while writeFile was awaiting
+        if (this.writeVersion !== version) {
+          try {
+            await fsp.unlink(tmpPath);
+          } catch {
+            // ignore
+          }
+          return;
+        }
         await fsp.rename(tmpPath, this.filePath);
       } catch {
         // Retry on next persist cycle; clean up orphan tmp
-        this.dirty = true;
+        if (this.writeVersion === version) {
+          this.dirty = true;
+        }
         try {
           await fsp.unlink(tmpPath);
         } catch {
@@ -189,6 +203,7 @@ export class SessionStore {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
+    this.writeVersion += 1;
     this.dirty = false;
     const payload = JSON.stringify(this.collectPrunedList());
     const tmpPath = `${this.filePath}.tmp.sync.${process.pid}`;
@@ -372,6 +387,8 @@ export class SessionStore {
   }
 
   update(record: AgentSessionRecord) {
+    // Never resurrect a session that was already deleted by deleteSession()
+    if (!this.sessions.has(record.id)) return;
     record.updatedAt = Date.now();
     this.sessions.set(record.id, record);
     this.persist();

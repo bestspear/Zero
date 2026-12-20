@@ -1,6 +1,9 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell } from "electron";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { AgentBridge, type AgentRunRequest } from "./agentBridge";
 import type {
   AgentConfig,
@@ -23,6 +26,48 @@ import {
 let mainWindow: BrowserWindow | null = null;
 let browserEngine: BrowserEngine | null = null;
 let agentBridge: AgentBridge | null = null;
+
+// Hydrate PATH from user's login shell on macOS/Linux so Finder/Dock-launched Zero.app
+// can locate Homebrew, nvm, volta, bun, uvx/uv, cargo, go, and user-installed Node/Python tools.
+(function hydrateDesktopPath() {
+  if (process.platform === "win32") return;
+  try {
+    const userShell = process.env.SHELL && fs.existsSync(process.env.SHELL) ? process.env.SHELL : "/bin/zsh";
+    const shellPath = execFileSync(userShell, ["-ilc", "printf '%s' \"$PATH\""], {
+      encoding: "utf8",
+      timeout: 2500,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const parts = new Set<string>();
+    const addPath = (p: string) => {
+      const trimmed = p.trim();
+      if (trimmed && fs.existsSync(trimmed)) parts.add(trimmed);
+    };
+    const home = os.homedir();
+    for (const p of shellPath.split(":")) addPath(p);
+    // Prepend/include common developer toolchains ahead of /usr/bin
+    for (const p of [
+      "/opt/homebrew/bin",
+      "/opt/homebrew/sbin",
+      "/usr/local/bin",
+      path.join(home, ".local/bin"),
+      path.join(home, ".volta/bin"),
+      path.join(home, ".bun/bin"),
+      path.join(home, ".cargo/bin"),
+      path.join(home, "go/bin"),
+    ]) {
+      addPath(p);
+    }
+    for (const p of (process.env.PATH || "").split(":")) {
+      if (p.trim()) parts.add(p.trim());
+    }
+    if (parts.size > 0) {
+      process.env.PATH = Array.from(parts).join(":");
+    }
+  } catch {
+    // Non-fatal: individual tool runners also enrich PATH
+  }
+})();
 
 // Official app identity & atomic one-time migration from legacy `zero-agent` userData directory
 app.setName("Zero");
@@ -62,11 +107,18 @@ app.setName("Zero");
 })();
 
 function resolveAppIconPath(): string | undefined {
-  const candidates = [
-    path.join(__dirname, "../build/icons/icon.png"),
-    path.join(process.resourcesPath || "", "build/icons/icon.png"),
-    path.join(process.resourcesPath || "", "app.asar.unpacked/build/icons/icon.png"),
-  ];
+  // Check unpacked extraResources FIRST when packaged (macOS NSImage cannot read inside app.asar)
+  const candidates = app.isPackaged
+    ? [
+        path.join(process.resourcesPath || "", "build/icons/icon.png"),
+        path.join(process.resourcesPath || "", "app.asar.unpacked/build/icons/icon.png"),
+        path.join(__dirname, "../build/icons/icon.png"),
+      ]
+    : [
+        path.join(__dirname, "../build/icons/icon.png"),
+        path.join(process.resourcesPath || "", "build/icons/icon.png"),
+        path.join(process.resourcesPath || "", "app.asar.unpacked/build/icons/icon.png"),
+      ];
   for (const p of candidates) {
     if (p && fs.existsSync(p)) return p;
   }
@@ -195,13 +247,32 @@ function createMainWindow() {
     return { action: "deny" };
   });
   const devUrl = process.env.VITE_DEV_SERVER_URL;
+  const prodIndexUrl = pathToFileURL(path.join(__dirname, "../dist/index.html")).href;
+  const allowedDevOrigin = (() => {
+    if (!devUrl) return null;
+    try {
+      return new URL(devUrl).origin;
+    } catch {
+      return null;
+    }
+  })();
+
   mainWindow.webContents.on("will-navigate", (event, url) => {
-    const allowed = devUrl
-      ? url.startsWith(devUrl)
-      : url.startsWith("file://");
+    let allowed = false;
+    try {
+      const parsed = new URL(url);
+      if (allowedDevOrigin) {
+        allowed = parsed.origin === allowedDevOrigin;
+      } else {
+        const cleanUrl = `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+        allowed = cleanUrl === prodIndexUrl;
+      }
+    } catch {
+      allowed = false;
+    }
     if (!allowed) {
       event.preventDefault();
-      if (/^https?:\/\//i.test(url)) {
+      if (/^(https?:|mailto:)/i.test(url)) {
         void shell.openExternal(url);
       }
     }
@@ -253,7 +324,7 @@ function registerIpcHandlers() {
     listWorkspaceDir(root, relPath)
   );
   ipcMain.handle("workspace:readFile", (_e, root: string, relPath: string) =>
-    readWorkspaceFile(root, relPath)
+    readWorkspaceFile(root, relPath, Boolean(agentBridge?.getConfig()?.fullAccess))
   );
   ipcMain.handle(
     "workspace:searchFiles",
@@ -465,7 +536,7 @@ function registerIpcHandlers() {
 
   // External links
   ipcMain.handle("shell:openExternal", (_e, url: string) => {
-    if (/^https?:\/\//i.test(url)) {
+    if (/^(https?:|mailto:)/i.test(url)) {
       return shell.openExternal(url);
     }
     return Promise.resolve();

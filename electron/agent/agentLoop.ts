@@ -45,6 +45,7 @@ export interface AgentLoopHooks {
     description: string;
     command?: string;
     risk: "low" | "medium" | "high";
+    signal?: AbortSignal;
     isSubagentEvent?: boolean;
     parentConversationId?: string;
     subagentSessionId?: string;
@@ -165,6 +166,9 @@ export class AgentLoopEngine {
   private runningRunIdsBySession = new Map<string, Set<string>>();
   private latestRunIdBySession = new Map<string, string>();
   private runAliasesByCtrl = new WeakMap<AbortController, Set<string>>();
+  private runSeqCounter = 0;
+  private latestRunSeqBySession = new Map<string, number>();
+  private runSeqByCtrl = new WeakMap<AbortController, number>();
   private shuttingDown = false;
 
   constructor(deps: {
@@ -223,6 +227,9 @@ export class AgentLoopEngine {
     }
     runIds.add(runId);
     this.latestRunIdBySession.set(sessionId, runId);
+    const seq = ++this.runSeqCounter;
+    this.runSeqByCtrl.set(ctrl, seq);
+    this.latestRunSeqBySession.set(sessionId, seq);
   }
 
   private aliasSessionRunId(sessionId: string, nextRunId: string, ctrl: AbortController): void {
@@ -273,6 +280,13 @@ export class AgentLoopEngine {
   }
 
   private isLatestRunForSession(sessionId: string, runId: string, ctrl?: AbortController): boolean {
+    if (ctrl) {
+      const seq = this.runSeqByCtrl.get(ctrl);
+      const latestSeq = this.latestRunSeqBySession.get(sessionId);
+      if (seq !== undefined && latestSeq !== undefined) {
+        return seq === latestSeq;
+      }
+    }
     const latest = this.latestRunIdBySession.get(sessionId);
     if (!latest || latest === runId) return true;
     if (ctrl) {
@@ -359,7 +373,9 @@ export class AgentLoopEngine {
     this.sessionStore.drainInterjections(conversationId);
     const cancelledTaskIds = this.taskManager.cancelSessionTasks(conversationId);
     const sess = this.sessionStore.get(conversationId);
-    if (sess && !this.shuttingDown) {
+    const wasActive =
+      abortedRuns > 0 || cancelledTaskIds.length > 0 || sess?.status === "running";
+    if (sess && !this.shuttingDown && wasActive) {
       // Immediately repair any mid-tool / mid-thinking snapshot on Stop so the very next
       // user message or Resume NEVER inherits an unanswered tool_call!
       this.sanitizeSessionHistory(
@@ -427,7 +443,7 @@ export class AgentLoopEngine {
     afterTokens: number;
     summarizedCount: number;
   }> {
-    if (this.isSessionRunning(conversationId)) {
+    if (this.shuttingDown || this.isSessionRunning(conversationId)) {
       return { compacted: false, beforeTokens: 0, afterTokens: 0, summarizedCount: 0 };
     }
     const session = this.sessionStore.get(conversationId);
@@ -438,25 +454,43 @@ export class AgentLoopEngine {
     if (!session || !resolved) {
       return { compacted: false, beforeTokens: 0, afterTokens: 0, summarizedCount: 0 };
     }
+    const compactRunId = `compact-${Date.now().toString(36)}`;
     const ctrl = new AbortController();
-    const res = await this.contextManager.compactMiddleHistory(
-      session,
-      resolved,
-      CORE_TOOL_SCHEMAS,
-      (sys, usr) => callLlmTextOnly(resolved, sys, usr, ctrl.signal),
-      { keepTailMessages: 0 }
-    );
-    this.sessionStore.update(session);
-    return {
-      compacted: res.compacted,
-      beforeTokens: res.beforeTokens,
-      afterTokens: res.afterTokens,
-      summarizedCount: res.summarizedCount,
-    };
+    this.registerSessionRun(conversationId, compactRunId, ctrl);
+    try {
+      const res = await this.contextManager.compactMiddleHistory(
+        session,
+        resolved,
+        CORE_TOOL_SCHEMAS,
+        (sys, usr) => callLlmTextOnly(resolved, sys, usr, ctrl.signal),
+        {
+          keepTailMessages: 0,
+          shouldCommit: () =>
+            !ctrl.signal.aborted &&
+            this.isLatestRunForSession(conversationId, compactRunId, ctrl) &&
+            Boolean(this.sessionStore.get(conversationId)),
+        }
+      );
+      if (
+        !ctrl.signal.aborted &&
+        this.isLatestRunForSession(conversationId, compactRunId, ctrl) &&
+        this.sessionStore.get(conversationId)
+      ) {
+        this.sessionStore.update(session);
+      }
+      return {
+        compacted: res.compacted,
+        beforeTokens: res.beforeTokens,
+        afterTokens: res.afterTokens,
+        summarizedCount: res.summarizedCount,
+      };
+    } finally {
+      this.unregisterSessionRun(conversationId, compactRunId, ctrl);
+    }
   }
 
   async run(input: AgentLoopRunInput, hooks: AgentLoopHooks): Promise<void> {
-    this.shuttingDown = false;
+    if (this.shuttingDown) return;
     const isZh = (input.locale ?? "zh-CN") === "zh-CN";
     let latestRunId = input.runId;
     const baseFor = (rid = latestRunId) => ({ runId: rid, conversationId: input.conversationId });
@@ -546,8 +580,32 @@ export class AgentLoopEngine {
           effectiveConfig,
           CORE_TOOL_SCHEMAS,
           (sys, usr) => callLlmTextOnly(effectiveConfig, sys, usr, ctrl.signal),
-          { keepTailMessages: 0 }
+          {
+            keepTailMessages: 0,
+            shouldCommit: () =>
+              !ctrl.signal.aborted &&
+              this.isLatestRunForSession(input.conversationId, input.runId, ctrl) &&
+              Boolean(this.sessionStore.get(session.id)),
+          }
         );
+        if (
+          ctrl.signal.aborted ||
+          !this.isLatestRunForSession(input.conversationId, input.runId, ctrl) ||
+          !this.sessionStore.get(session.id)
+        ) {
+          if (
+            ctrl.signal.aborted &&
+            !this.shuttingDown &&
+            this.isLatestRunForSession(input.conversationId, input.runId, ctrl) &&
+            this.sessionStore.get(session.id)
+          ) {
+            hooks.emit({ ...base, type: "run_cancelled" });
+          }
+          return;
+        }
+        // Drain any unabsorbed interjections so they never leak to an unrelated future turn
+        // (frontend `run_completed` will auto-dispatch any unabsorbed UI steering items cleanly)
+        this.sessionStore.drainInterjections(session.id);
         session.status = "idle";
         this.sessionStore.update(session);
         const compiled = this.contextManager.compile(session, effectiveConfig, CORE_TOOL_SCHEMAS);
@@ -594,6 +652,21 @@ export class AgentLoopEngine {
             );
           } catch {
             // Invalid JSON or unreachable server: let model inspect/handle normally
+          }
+          if (
+            ctrl.signal.aborted ||
+            !this.isLatestRunForSession(input.conversationId, input.runId, ctrl) ||
+            !this.sessionStore.get(session.id)
+          ) {
+            if (
+              ctrl.signal.aborted &&
+              !this.shuttingDown &&
+              this.isLatestRunForSession(input.conversationId, input.runId, ctrl) &&
+              this.sessionStore.get(session.id)
+            ) {
+              hooks.emit({ ...base, type: "run_cancelled" });
+            }
+            return;
           }
         }
       }
@@ -647,14 +720,21 @@ export class AgentLoopEngine {
       });
       latestRunId = loopOutcome.activeRunId;
 
-      // Guard against a slow-unwinding cancelled run clobbering a newer run started right after Stop
-      const isCurrentRun = this.isLatestRunForSession(input.conversationId, input.runId, ctrl);
+      // Guard against a slow-unwinding cancelled run clobbering a newer run or deleted session
+      const isCurrentRun =
+        this.isLatestRunForSession(input.conversationId, input.runId, ctrl) &&
+        Boolean(this.sessionStore.get(session.id));
       if (isCurrentRun) {
         if (ctrl.signal.aborted && !this.shuttingDown) {
           this.sanitizeSessionHistory(
             session,
             "[Stopped by user before tool completed; inspect current state and continue or re-run as needed.]"
           );
+        }
+        // Clear any unabsorbed late-arriving interjections before emitting `run_completed` so they
+        // never leak into an unrelated future turn (frontend auto-dispatches unabsorbed UI items).
+        if (!this.shuttingDown) {
+          this.sessionStore.drainInterjections(session.id);
         }
         session.lastOutput = loopOutcome.finalText;
         if (this.shuttingDown) {
@@ -701,9 +781,13 @@ export class AgentLoopEngine {
         }
       }
     } catch (err) {
-      const isCurrentRun = this.isLatestRunForSession(input.conversationId, input.runId, ctrl);
       const s = this.sessionStore.get(input.conversationId);
+      const isCurrentRun =
+        this.isLatestRunForSession(input.conversationId, input.runId, ctrl) && Boolean(s);
       if (s && isCurrentRun) {
+        if (!this.shuttingDown) {
+          this.sessionStore.drainInterjections(s.id);
+        }
         this.sanitizeSessionHistory(
           s,
           this.shuttingDown
@@ -752,7 +836,7 @@ export class AgentLoopEngine {
     input: ResumeSessionInput,
     hooks: AgentLoopHooks
   ): Promise<void> {
-    this.shuttingDown = false;
+    if (this.shuttingDown) return;
     if (this.isSessionRunning(input.conversationId)) return;
     const session = this.sessionStore.get(input.conversationId);
     if (!session) return;
@@ -784,6 +868,16 @@ export class AgentLoopEngine {
         });
         return;
       }
+      if (effectiveConfig.provider !== "ollama" && !effectiveConfig.apiKey.trim()) {
+        hooks.emit({
+          ...base,
+          type: "run_error",
+          message: isZh
+            ? `无法从快照恢复：供应商 ${effectiveConfig.providerName} 尚未填写 API Key。`
+            : `Cannot resume from snapshot: provider ${effectiveConfig.providerName} is missing an API Key.`,
+        });
+        return;
+      }
 
       // If resuming an older session whose original prompt contained `mcpServers` JSON, ensure it's mounted natively
       if (this.mcpManager && this.mcpManager.listServers().length === 0) {
@@ -806,6 +900,13 @@ export class AgentLoopEngine {
             );
           } catch {
             // ignore
+          }
+          if (
+            ctrl.signal.aborted ||
+            !this.isLatestRunForSession(session.id, input.runId, ctrl) ||
+            !this.sessionStore.get(session.id)
+          ) {
+            return;
           }
         }
       }
@@ -877,13 +978,18 @@ export class AgentLoopEngine {
       });
       latestRunId = loopOutcome.activeRunId;
 
-      const isCurrentRun = this.isLatestRunForSession(session.id, input.runId, ctrl);
+      const isCurrentRun =
+        this.isLatestRunForSession(session.id, input.runId, ctrl) &&
+        Boolean(this.sessionStore.get(session.id));
       if (isCurrentRun) {
         if (ctrl.signal.aborted && !this.shuttingDown) {
           this.sanitizeSessionHistory(
             session,
             "[Stopped by user before tool completed; inspect current state and continue or re-run as needed.]"
           );
+        }
+        if (!this.shuttingDown) {
+          this.sessionStore.drainInterjections(session.id);
         }
         session.lastOutput = loopOutcome.finalText;
         if (this.shuttingDown) {
@@ -929,9 +1035,13 @@ export class AgentLoopEngine {
         }
       }
     } catch (err) {
-      const isCurrentRun = this.isLatestRunForSession(session.id, input.runId, ctrl);
       const s = this.sessionStore.get(session.id);
+      const isCurrentRun =
+        this.isLatestRunForSession(session.id, input.runId, ctrl) && Boolean(s);
       if (s && isCurrentRun) {
+        if (!this.shuttingDown) {
+          this.sessionStore.drainInterjections(s.id);
+        }
         this.sanitizeSessionHistory(
           s,
           this.shuttingDown
@@ -1042,16 +1152,17 @@ export class AgentLoopEngine {
           ...ev,
           isSubagentEvent: true,
           parentConversationId: parentSession.id,
-          subagentSessionId: subSession.id,
-          subagentTitle: params.title,
+          // Preserve inner subagent identity when nested depth-2/3 subagents bubble up
+          subagentSessionId: (ev.subagentSessionId as string | undefined) ?? subSession.id,
+          subagentTitle: (ev.subagentTitle as string | undefined) ?? params.title,
         }),
       requestApproval: (info) =>
         hooks.requestApproval({
           ...info,
           isSubagentEvent: true,
           parentConversationId: parentSession.id,
-          subagentSessionId: subSession.id,
-          subagentTitle: params.title,
+          subagentSessionId: info.subagentSessionId ?? subSession.id,
+          subagentTitle: info.subagentTitle ?? params.title,
         }),
     };
 
@@ -1119,20 +1230,23 @@ export class AgentLoopEngine {
         }
         subSession.status = status;
         subSession.lastOutput = finalText;
-        this.sessionStore.update(subSession);
+        const stillExists = Boolean(this.sessionStore.get(subSession.id));
+        if (stillExists) {
+          this.sessionStore.update(subSession);
 
-        subHooks.emit({
-          runId: subOutcome.activeRunId,
-          conversationId: subSession.id,
-          type: "steps_updated",
-          blockId: `${subOutcome.activeRunId}-plan`,
-          steps: subSession.currentPlan,
-        });
-        subHooks.emit({
-          runId: subOutcome.activeRunId,
-          conversationId: subSession.id,
-          type: status === "cancelled" ? "run_cancelled" : "run_completed",
-        });
+          subHooks.emit({
+            runId: subOutcome.activeRunId,
+            conversationId: subSession.id,
+            type: "steps_updated",
+            blockId: `${subOutcome.activeRunId}-plan`,
+            steps: subSession.currentPlan,
+          });
+          subHooks.emit({
+            runId: subOutcome.activeRunId,
+            conversationId: subSession.id,
+            type: status === "cancelled" ? "run_cancelled" : "run_completed",
+          });
+        }
 
         const resultObj: SpawnSubagentResult = {
           taskId,
@@ -1149,14 +1263,16 @@ export class AgentLoopEngine {
         this.sanitizeSessionHistory(subSession, "[Subagent ended before tool completed.]");
         subSession.status = subCtrl.signal.aborted ? "cancelled" : "failed";
         subSession.lastOutput = msg;
-        this.sessionStore.update(subSession);
+        if (this.sessionStore.get(subSession.id)) {
+          this.sessionStore.update(subSession);
 
-        subHooks.emit({
-          runId: subRunId,
-          conversationId: subSession.id,
-          type: subSession.status === "cancelled" ? "run_cancelled" : "run_error",
-          message: msg,
-        });
+          subHooks.emit({
+            runId: subRunId,
+            conversationId: subSession.id,
+            type: subSession.status === "cancelled" ? "run_cancelled" : "run_error",
+            message: msg,
+          });
+        }
 
         const failObj: SpawnSubagentResult = {
           taskId,
@@ -1420,9 +1536,17 @@ export class AgentLoopEngine {
             iterConfig,
             CORE_TOOL_SCHEMAS,
             (sys, usr) => callLlmTextOnly(iterConfig, sys, usr, ctrl.signal),
-            { keepTailMessages: 2 }
+            {
+              keepTailMessages: 2,
+              shouldCommit: () =>
+                !ctrl.signal.aborted &&
+                this.isLatestRunForSession(session.id, runId, ctrl) &&
+                Boolean(this.sessionStore.get(session.id)),
+            }
           );
-          this.sessionStore.update(session);
+          if (this.isLatestRunForSession(session.id, runId, ctrl)) {
+            this.sessionStore.update(session);
+          }
 
           if (emitToUi) {
             hooks.emit({
@@ -1741,6 +1865,30 @@ export class AgentLoopEngine {
           };
         }
 
+        // Enforce `session.pinnedOverrides.allowedTools` (and max-depth subagent restrictions) at execution time
+        if (!compiled.tools.some((t) => t.name === tc.name)) {
+          const errOut = `Tool "${tc.name}" is not allowed in this session's permitted tool scope.`;
+          if (emitToUi) {
+            hooks.emit({
+              ...currentBase(),
+              type: "tool_completed",
+              toolCallId: uiToolId,
+              status: "error",
+              output: errOut,
+              durationMs: 0,
+            });
+          }
+          return {
+            tc,
+            execResult: {
+              ok: false,
+              category: initialCategory,
+              summary: `${tc.name} (disallowed)`,
+              output: errOut,
+            },
+          };
+        }
+
         const tStart = Date.now();
         const toolPromise = executeCoreTool(tc.name, tc.args, {
           session,
@@ -1768,6 +1916,7 @@ export class AgentLoopEngine {
             hooks.requestApproval({
               runId: activeRunId,
               conversationId: session.id,
+              signal: ctrl.signal,
               ...info,
             }),
           onPlanUpdated: (steps: PlanStep[]) => {

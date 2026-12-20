@@ -1,9 +1,11 @@
-import React, { useState } from "react";
-import ReactMarkdown from "react-markdown";
+import React, { useCallback, useMemo, useState } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy, FileCode2, Info, Lightbulb, AlertTriangle, ShieldAlert } from "lucide-react";
 import { openExternalUrl } from "../services/desktopBridge";
 import { useAppStore, useI18n } from "../store/useAppStore";
+
+const REMARK_PLUGINS = [remarkGfm];
 
 interface MarkdownRendererProps {
   content: string;
@@ -122,7 +124,7 @@ function safeUrlTransform(url: string): string {
   return "";
 }
 
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
   content,
   className = "",
 }) => {
@@ -130,139 +132,145 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
   const openFileInPane = useAppStore((s) => s.openFileInPane);
   const workspacePath = useAppStore((s) => s.workspace.path);
 
-  const handleLinkClick = async (
-    e: React.MouseEvent<HTMLAnchorElement>,
-    href?: string
-  ) => {
-    e.preventDefault();
-    if (!href) return;
-    if (href.startsWith("#")) return;
-    if (href.startsWith("http://") || href.startsWith("https://")) {
-      await openExternalUrl(href);
-      return;
-    }
-    if (href.startsWith("mailto:")) {
-      await openExternalUrl(href);
-      return;
-    }
-    if (href.startsWith("file://") || !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href)) {
-      const rawPath = href.replace(/^file:\/\//, "").split("#")[0];
-      let cleaned = rawPath;
-      try {
-        cleaned = decodeURIComponent(rawPath);
-      } catch {
-        // Keep rawPath if percent-encoding is malformed
+  const handleLinkClick = useCallback(
+    async (e: React.MouseEvent<HTMLAnchorElement>, href?: string) => {
+      e.preventDefault();
+      if (!href) return;
+      if (href.startsWith("#")) return;
+      if (href.startsWith("http://") || href.startsWith("https://")) {
+        await openExternalUrl(href);
+        return;
       }
-      const normRoot = workspacePath.replace(/\/+$/, "");
-      if (normRoot && (cleaned === normRoot || cleaned.startsWith(`${normRoot}/`))) {
-        cleaned = cleaned.slice(normRoot.length).replace(/^\/+/, "");
+      if (href.startsWith("mailto:")) {
+        await openExternalUrl(href);
+        return;
       }
-      if (cleaned) {
-        await openFileInPane(cleaned);
+      if (href.startsWith("file://") || !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href)) {
+        const rawPath = href.replace(/^file:\/\//, "").split("#")[0];
+        let cleaned = rawPath;
+        try {
+          cleaned = decodeURIComponent(rawPath);
+        } catch {
+          // Keep rawPath if percent-encoding is malformed
+        }
+        const normRoot = workspacePath.replace(/\/+$/, "");
+        if (normRoot && (cleaned === normRoot || cleaned.startsWith(`${normRoot}/`))) {
+          cleaned = cleaned.slice(normRoot.length).replace(/^\/+/, "");
+        }
+        cleaned = cleaned.replace(/^\.\//, "");
+        if (cleaned) {
+          await openFileInPane(cleaned);
+        }
       }
-    }
-  };
+    },
+    [openFileInPane, workspacePath]
+  );
+
+  const components = useMemo<Components>(
+    () => ({
+      pre({ children }) {
+        return <>{children}</>;
+      },
+      table({ children }) {
+        return (
+          <div className="my-3.5 max-w-full overflow-x-auto rounded-lg border border-[var(--border-subtle)]">
+            <table>{children}</table>
+          </div>
+        );
+      },
+      code({ className: codeClass, children, ...props }) {
+        const isBlock = Boolean(codeClass) || String(children ?? "").includes("\n");
+        if (isBlock) {
+          return <CodeBlock className={codeClass}>{children}</CodeBlock>;
+        }
+        return (
+          <code className={codeClass} {...props}>
+            {children}
+          </code>
+        );
+      },
+      blockquote({ children }) {
+        const { type } = extractAlertType(children);
+        if (!type) {
+          return <blockquote>{children}</blockquote>;
+        }
+        const cfg = ALERT_STYLES[type];
+        const Icon = cfg.icon;
+        let strippedFirst = false;
+        return (
+          <div
+            className={`my-3 rounded-r-lg border-l-2 ${cfg.border} ${cfg.bg} px-3.5 py-2.5 text-[13px]`}
+          >
+            <div className={`mb-1 flex items-center gap-1.5 text-xs font-semibold ${cfg.color}`}>
+              <Icon className="h-3.5 w-3.5" />
+              <span>{t.markdown.alerts[type]}</span>
+            </div>
+            <div className="text-[var(--text-secondary)] [&>p]:my-0.5">
+              {React.Children.map(children, (child) => {
+                if (
+                  !strippedFirst &&
+                  React.isValidElement<{ children?: React.ReactNode }>(child) &&
+                  child.type === "p" &&
+                  child.props.children
+                ) {
+                  const inner = child.props.children;
+                  if (typeof inner === "string") {
+                    strippedFirst = true;
+                    const cleaned = inner.replace(
+                      /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/,
+                      ""
+                    );
+                    return cleaned ? <p>{cleaned}</p> : null;
+                  }
+                  if (Array.isArray(inner) && typeof inner[0] === "string") {
+                    strippedFirst = true;
+                    const first = inner[0].replace(
+                      /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/,
+                      ""
+                    );
+                    const rest = first ? [first, ...inner.slice(1)] : inner.slice(1);
+                    return rest.length > 0 ? <p>{rest}</p> : null;
+                  }
+                }
+                return child;
+              })}
+            </div>
+          </div>
+        );
+      },
+      a({ href, children, ...props }) {
+        const isFile = href?.startsWith("file://");
+        return (
+          <a
+            href={href}
+            target={isFile ? undefined : "_blank"}
+            rel={isFile ? undefined : "noopener noreferrer"}
+            onClick={(e) => void handleLinkClick(e, href)}
+            className={
+              isFile
+                ? "inline-flex max-w-full items-center gap-1 break-all rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--accent-text)] hover:bg-[var(--bg-active)]"
+                : "break-words [overflow-wrap:anywhere]"
+            }
+            {...props}
+          >
+            {isFile && <FileCode2 className="h-3 w-3 shrink-0" />}
+            {children}
+          </a>
+        );
+      },
+    }),
+    [handleLinkClick, t.markdown.alerts]
+  );
 
   return (
     <div className={`zero-markdown min-w-0 max-w-full break-words [overflow-wrap:anywhere] ${className}`}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={REMARK_PLUGINS}
         urlTransform={safeUrlTransform}
-        components={{
-          pre({ children }) {
-            return <>{children}</>;
-          },
-          table({ children }) {
-            return (
-              <div className="my-3.5 max-w-full overflow-x-auto rounded-lg border border-[var(--border-subtle)]">
-                <table>{children}</table>
-              </div>
-            );
-          },
-          code({ className: codeClass, children, ...props }) {
-            const isBlock = Boolean(codeClass) || String(children ?? "").includes("\n");
-            if (isBlock) {
-              return <CodeBlock className={codeClass}>{children}</CodeBlock>;
-            }
-            return (
-              <code className={codeClass} {...props}>
-                {children}
-              </code>
-            );
-          },
-          blockquote({ children }) {
-            const { type } = extractAlertType(children);
-            if (!type) {
-              return <blockquote>{children}</blockquote>;
-            }
-            const cfg = ALERT_STYLES[type];
-            const Icon = cfg.icon;
-            let strippedFirst = false;
-            return (
-              <div
-                className={`my-3 rounded-r-lg border-l-2 ${cfg.border} ${cfg.bg} px-3.5 py-2.5 text-[13px]`}
-              >
-                <div className={`mb-1 flex items-center gap-1.5 text-xs font-semibold ${cfg.color}`}>
-                  <Icon className="h-3.5 w-3.5" />
-                  <span>{t.markdown.alerts[type]}</span>
-                </div>
-                <div className="text-[var(--text-secondary)] [&>p]:my-0.5">
-                  {React.Children.map(children, (child) => {
-                    if (
-                      !strippedFirst &&
-                      React.isValidElement<{ children?: React.ReactNode }>(child) &&
-                      child.type === "p" &&
-                      child.props.children
-                    ) {
-                      const inner = child.props.children;
-                      if (typeof inner === "string") {
-                        strippedFirst = true;
-                        const cleaned = inner.replace(
-                          /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/,
-                          ""
-                        );
-                        return cleaned ? <p>{cleaned}</p> : null;
-                      }
-                      if (Array.isArray(inner) && typeof inner[0] === "string") {
-                        strippedFirst = true;
-                        const first = inner[0].replace(
-                          /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/,
-                          ""
-                        );
-                        const rest = first ? [first, ...inner.slice(1)] : inner.slice(1);
-                        return rest.length > 0 ? <p>{rest}</p> : null;
-                      }
-                    }
-                    return child;
-                  })}
-                </div>
-              </div>
-            );
-          },
-          a({ href, children, ...props }) {
-            const isFile = href?.startsWith("file://");
-            return (
-              <a
-                href={href}
-                target={isFile ? undefined : "_blank"}
-                rel={isFile ? undefined : "noopener noreferrer"}
-                onClick={(e) => handleLinkClick(e, href)}
-                className={
-                  isFile
-                    ? "inline-flex max-w-full items-center gap-1 break-all rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--accent-text)] hover:bg-[var(--bg-active)]"
-                    : "break-words [overflow-wrap:anywhere]"
-                }
-                {...props}
-              >
-                {isFile && <FileCode2 className="h-3 w-3 shrink-0" />}
-                {children}
-              </a>
-            );
-          },
-        }}
+        components={components}
       >
         {content}
       </ReactMarkdown>
     </div>
   );
-};
+});

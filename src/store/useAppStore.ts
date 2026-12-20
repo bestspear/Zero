@@ -66,6 +66,33 @@ let activeBrowserUnsub: (() => void) | null = null;
 let lastPromptDispatch: { conversationId: string; text: string; at: number } | null = null;
 let openFileRequestSeq = 0;
 
+// Bounded set of cancelled runIds so late in-flight IPC events from a stopped run can NEVER
+// auto-dequeue queued prompts, resurrect dead approval cards, hijack a newer run, or stick TopBar.
+const cancelledRunIds = new Set<string>();
+function markRunCancelled(runId?: string) {
+  if (!runId || runId === "__manual_stop__") return;
+  cancelledRunIds.add(runId);
+  if (cancelledRunIds.size > 200) {
+    const first = cancelledRunIds.values().next().value;
+    if (first) cancelledRunIds.delete(first);
+  }
+}
+
+function resolveRootConversationId(
+  id: string,
+  subagentsById: Record<string, SubagentViewState>
+): string {
+  let cur = id;
+  const visited = new Set<string>();
+  while (cur && subagentsById[cur] && !visited.has(cur)) {
+    visited.add(cur);
+    const parent = subagentsById[cur].parentConversationId;
+    if (!parent) break;
+    cur = parent;
+  }
+  return cur;
+}
+
 function sanitizeFinishedBlocks(
   blocks: AssistantBlock[],
   cancelNote?: string
@@ -399,6 +426,7 @@ function hydrateSubagentFromRecord(rec: SubagentSessionRecord): SubagentViewStat
           : normalizedStatus === "cancelled"
             ? "cancelled"
             : "done",
+    errorMessage: normalizedStatus === "failed" ? rec.lastOutput : undefined,
     createdAt: rec.createdAt,
   };
 
@@ -887,18 +915,36 @@ export const useAppStore = create<AppState>((set, get) => ({
     activeBrowserUnsub = null;
     let disposed = false;
     let sessionInfoTimer: ReturnType<typeof setTimeout> | null = null;
+    let unsubListener: (() => void) | null = null;
+
+    // Register dispose handle synchronously BEFORE awaiting IPC so concurrent HMR calls cannot leak listeners
+    const dispose = () => {
+      disposed = true;
+      if (sessionInfoTimer) {
+        clearTimeout(sessionInfoTimer);
+        sessionInfoTimer = null;
+      }
+      unsubListener?.();
+      unsubListener = null;
+      if (activeBrowserUnsub === dispose) {
+        activeBrowserUnsub = null;
+      }
+    };
+    activeBrowserUnsub = dispose;
+
     const [state, info, tools] = await Promise.all([
       browserBridge.getState(),
       browserBridge.getSessionInfo(),
       browserBridge.listTools(),
     ]);
-    if (disposed) return () => {};
+    if (disposed) return dispose;
     set((s) => ({
       browserState: state ?? s.browserState,
       browserSessionInfo: info ?? s.browserSessionInfo,
       browserTools: tools,
     }));
-    const unsub = browserBridge.onStateChange((next) => {
+    unsubListener = browserBridge.onStateChange((next) => {
+      if (disposed) return;
       set({ browserState: next });
       if (sessionInfoTimer) clearTimeout(sessionInfoTimer);
       sessionInfoTimer = setTimeout(() => {
@@ -909,18 +955,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
       }, 400);
     });
-    const dispose = () => {
-      disposed = true;
-      if (sessionInfoTimer) {
-        clearTimeout(sessionInfoTimer);
-        sessionInfoTimer = null;
-      }
-      unsub();
-      if (activeBrowserUnsub === dispose) {
-        activeBrowserUnsub = null;
-      }
-    };
-    activeBrowserUnsub = dispose;
     return dispose;
   },
 
@@ -1012,7 +1046,34 @@ export const useAppStore = create<AppState>((set, get) => ({
         let next = c;
         const liveRunId = activeRunByConv.get(c.id);
         if (liveRunId && next.status === "idle") {
-          next = { ...next, status: "running", activeRunId: liveRunId };
+          // Restore matching assistant message back to "streaming" (or append one) so live
+          // deltas after a renderer reload (⌘R / HMR) are NOT dropped by `activeOnly` guards!
+          const hasMatch = next.messages.some(
+            (m) => m.role === "assistant" && m.runId === liveRunId
+          );
+          const restoredMsgs = hasMatch
+            ? next.messages.map((m) =>
+                m.role === "assistant" && m.runId === liveRunId
+                  ? { ...m, status: "streaming" as const, errorMessage: undefined }
+                  : m
+              )
+            : [
+                ...next.messages,
+                {
+                  id: makeId("msg-reattach"),
+                  role: "assistant" as const,
+                  runId: liveRunId,
+                  blocks: [],
+                  status: "streaming" as const,
+                  createdAt: Date.now(),
+                },
+              ];
+          next = {
+            ...next,
+            status: "running",
+            activeRunId: liveRunId,
+            messages: restoredMsgs,
+          };
         }
         // Only hydrate plan from disk if conversation isn't already actively receiving live updates
         if (next.status !== "running" && backendPlanByConv.has(c.id)) {
@@ -1121,8 +1182,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   compactActiveSession: async () => {
-    const convId = get().activeConversationId;
-    if (!convId) return;
+    const state = get();
+    const conv = state.conversations.find((c) => c.id === state.activeConversationId);
+    if (!conv || conv.status !== "idle") return;
     await get().sendPrompt("/compact", { keepComposer: true, attachments: [] });
   },
 
@@ -1162,14 +1224,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     }
     syncDocumentLocale(locale);
-    set((state) => ({
-      locale,
-      projects: state.projects.map((p) =>
-        p.id === DEFAULT_PROJ_ID
-          ? { ...p, name: TRANSLATIONS[locale].store.defaultProjectName }
-          : p
-      ),
-    }));
+    set((state) => {
+      const nextDefaultName = TRANSLATIONS[locale].store.defaultProjectName;
+      return {
+        locale,
+        projects: state.projects.map((p) =>
+          p.id === DEFAULT_PROJ_ID ? { ...p, name: nextDefaultName } : p
+        ),
+        workspace:
+          state.activeProjectId === DEFAULT_PROJ_ID
+            ? { ...state.workspace, name: nextDefaultName }
+            : state.workspace,
+      };
+    });
   },
 
   toggleLocale: () => {
@@ -1417,6 +1484,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeProjectId: proj.id,
       ...(projectConv ? { activeConversationId: projectConv.id } : {}),
       workspace: { name: proj.name, path: proj.path },
+      browserFullView: false,
       ...(pathChanged
         ? {
             dirCache: {},
@@ -1426,6 +1494,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
         : {}),
     });
+    if (!projectConv) {
+      // Prevent split-brain where workspace belongs to Project B while activeConversationId still points to Project A
+      get().createConversation(proj.id);
+    }
     if (pathChanged) {
       await get().loadDir("");
     }
@@ -1597,7 +1669,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const content = await readWorkspaceFile(targetRoot, relPath);
       if (reqSeq !== openFileRequestSeq || get().workspace.path !== targetRoot) return;
-      set({ selectedFileContent: content, loadingFile: false });
+      // Sync `selectedFilePath` to the canonical normalized `content.path` (fixes infinite spinner on `./relative` links)
+      set((s) => ({
+        selectedFilePath: content.path,
+        selectedFileContent: content,
+        loadingFile: false,
+        sidePaneTabs: s.sidePaneTabs.map((tb) =>
+          tb.kind === "files" && tb.filePath === relPath
+            ? { ...tb, filePath: content.path }
+            : tb
+        ),
+      }));
     } catch (err) {
       if (reqSeq !== openFileRequestSeq || get().workspace.path !== targetRoot) return;
       set({
@@ -2026,6 +2108,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     const state = get();
     const text = (promptOverride ?? state.composerDraft).trim();
     if (!text) return;
+    if (text === "/clear") {
+      if (!promptOverride) set({ composerDraft: "", composerAttachments: [] });
+      get().createConversation();
+      return;
+    }
     const conv = state.conversations.find((c) => c.id === state.activeConversationId);
     if (!conv) return;
 
@@ -2068,6 +2155,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     const state = get();
     const text = (promptOverride ?? state.composerDraft).trim();
     if (!text) return;
+    if (text === "/clear") {
+      if (!options?.keepComposer && !promptOverride) {
+        set({ composerDraft: "", composerAttachments: [] });
+      }
+      get().createConversation();
+      return;
+    }
 
     const targetConvId = options?.conversationId ?? state.activeConversationId;
     const conv = state.conversations.find((c) => c.id === targetConvId);
@@ -2087,6 +2181,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         attachments: attachmentsOverride ? attachments : undefined,
         keepComposer,
       });
+      return;
+    }
+    // Never send `/compact` as a raw LLM steering prompt while busy
+    if (text === "/compact") {
       return;
     }
 
@@ -2134,7 +2232,9 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     // Race-safe fallback: if the backend run finished right before IPC arrived, run immediately!
     if (res.mode === "run_now") {
+      if (!get().conversations.some((c) => c.id === conv.id)) return;
       set((s) => {
+        if (!s.conversations.some((c) => c.id === conv.id)) return {};
         const cur = s.pendingInterjectionsByConversation[conv.id] ?? [];
         return {
           pendingInterjectionsByConversation: {
@@ -2244,6 +2344,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       }));
     }
 
+    // Record runId as cancelled BEFORE optimistic UI reset so any late IPC events from this run are dropped
+    markRunCancelled(runId);
+
     // Immediate optimistic UI cancellation so the user gets instant response
     get().applyAgentEvent({
       type: "run_cancelled",
@@ -2296,12 +2399,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     const records = await agentDesktopBridge.listSubagentSessions(parentConversationId);
     if (!records || records.length === 0) return;
     set((state) => {
+      if (!state.conversations.some((c) => c.id === parentConversationId)) return {};
       const next = { ...state.subagentsById };
       for (const r of records) {
-        // Prefer live-streaming state if already actively receiving events in memory
         const existing = next[r.id];
-        if (existing && existing.status === "running" && existing.messages[0]?.blocks.length > 0) {
-          continue;
+        // Never overwrite rich live-in-memory subagent state (running, completed, failed, diffs, errors)
+        // with a lossy disk hydration unless the in-memory copy is empty and disk is strictly newer.
+        if (existing) {
+          const existingHasContent = (existing.messages[0]?.blocks.length ?? 0) > 0;
+          if (existingHasContent || existing.status !== "running" || r.updatedAt <= existing.updatedAt) {
+            continue;
+          }
         }
         next[r.id] = hydrateSubagentFromRecord(r);
       }
@@ -2333,7 +2441,19 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   selectSubagent: (subagentId) => {
-    set({ activeSubagentId: subagentId });
+    set((s) => {
+      const sub = s.subagentsById[subagentId];
+      // Also update the active `subagents` tab's pinned subagentId/title so the switcher strip responds immediately
+      const nextTabs = s.sidePaneTabs.map((tb) =>
+        tb.id === s.activeSidePaneTabId && tb.kind === "subagents"
+          ? { ...tb, subagentId, title: sub?.title || tb.title }
+          : tb
+      );
+      return {
+        activeSubagentId: subagentId,
+        sidePaneTabs: nextTabs,
+      };
+    });
   },
 
   stopSubagent: async (subagentId) => {
@@ -2405,10 +2525,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       let nextPendingInterjections = state.pendingInterjectionsByConversation;
 
       if (event.type === "context_updated") {
-        nextContextByConv = {
-          ...nextContextByConv,
-          [event.conversationId]: event.breakdown,
-        };
+        const isKnownConv = state.conversations.some((c) => c.id === event.conversationId);
+        if (isKnownConv) {
+          nextContextByConv = {
+            ...nextContextByConv,
+            [event.conversationId]: event.breakdown,
+          };
+        }
       }
 
       // Route ALL subagent events exclusively into `subagentsById` (live chat-like view in Right Side Pane!)
@@ -2416,6 +2539,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         const subId = event.subagentSessionId || event.conversationId;
         const existing = state.subagentsById[subId];
         const parentId = event.parentConversationId || existing?.parentConversationId || "";
+        const rootConvId = resolveRootConversationId(parentId, state.subagentsById);
+        // Drop late events for deleted parent conversations so zombie subagents/diffs never resurrect
+        if (rootConvId && !state.conversations.some((c) => c.id === rootConvId)) {
+          return { eventTrace: nextTrace };
+        }
+        // Ignore late streaming/tool/approval deltas for subagents that already terminated
+        const isSubTerminal =
+          existing &&
+          (existing.status === "cancelled" ||
+            existing.status === "completed" ||
+            existing.status === "failed");
+        if (isSubTerminal && event.type !== "subagent_spawned") {
+          return { eventTrace: nextTrace };
+        }
 
         const ensureSub = (): SubagentViewState =>
           existing ?? {
@@ -2607,14 +2744,14 @@ export const useAppStore = create<AppState>((set, get) => ({
             break;
 
           case "tool_completed":
-            if (event.diff && parentId) {
-              const existingDiffs = nextDiffsByConv[parentId] ?? [];
+            if (event.diff && rootConvId) {
+              const existingDiffs = nextDiffsByConv[rootConvId] ?? [];
               const filtered = existingDiffs.filter(
                 (d) => d.filePath !== event.diff!.filePath
               );
               nextDiffsByConv = {
                 ...nextDiffsByConv,
-                [parentId]: [event.diff, ...filtered],
+                [rootConvId]: [event.diff, ...filtered],
               };
             }
             nextSub = {
@@ -2637,6 +2774,38 @@ export const useAppStore = create<AppState>((set, get) => ({
               ],
             };
             break;
+
+          case "callback_received": {
+            const cbBlock: AssistantBlock = {
+              kind: "tool_call",
+              id: `cb-block-${event.callback.id}`,
+              name:
+                event.callback.kind === "subagent"
+                  ? "subagent_callback"
+                  : event.callback.kind === "mcp"
+                    ? "mcp_callback"
+                    : "exec_callback",
+              category: event.callback.kind === "command" ? "terminal" : "mcp",
+              summary: event.callback.summary,
+              input: {
+                taskId: event.callback.taskId,
+                targetSessionId: event.callback.targetSessionId,
+                sourceSessionId: event.callback.sourceSessionId,
+                status: event.callback.status,
+              },
+              output: JSON.stringify(event.callback.payload, null, 2),
+              status:
+                event.callback.status === "completed" ||
+                event.callback.status === "checkpoint"
+                  ? "success"
+                  : "error",
+            };
+            nextSub = {
+              ...nextSub,
+              messages: [{ ...msg, blocks: [...msg.blocks, cbBlock] }],
+            };
+            break;
+          }
 
           case "approval_requested":
             nextSub = {
@@ -2663,24 +2832,47 @@ export const useAppStore = create<AppState>((set, get) => ({
                 },
               ],
             };
+            if (rootConvId === state.activeConversationId) {
+              const tabRes = upsertSidePaneTab(
+                nextSidePaneTabs,
+                nextActiveSidePaneTabId,
+                nextSidePaneWidth,
+                "subagents",
+                { subagentId: subId, title: nextSub.title }
+              );
+              nextSidePaneOpen = tabRes.sidePaneOpen;
+              nextSidePaneTab = tabRes.sidePaneTab;
+              nextSidePaneTabs = tabRes.sidePaneTabs;
+              nextActiveSidePaneTabId = tabRes.activeSidePaneTabId;
+              nextSidePaneWidth = tabRes.sidePaneWidth;
+            }
             break;
 
-          case "approval_resolved":
+          case "approval_resolved": {
+            const nextSubBlocks = msg.blocks.map((b) =>
+              b.kind === "approval" && b.id === event.approvalId
+                ? { ...b, status: event.decision }
+                : b
+            );
+            const stillWaitingSub = nextSubBlocks.some(
+              (b) => b.kind === "approval" && b.status === "pending"
+            );
             nextSub = {
               ...nextSub,
               messages: [
                 {
                   ...msg,
-                  status: msg.status === "waiting_approval" ? "streaming" : msg.status,
-                  blocks: msg.blocks.map((b) =>
-                    b.kind === "approval" && b.id === event.approvalId
-                      ? { ...b, status: event.decision }
-                      : b
-                  ),
+                  status: stillWaitingSub
+                    ? "waiting_approval"
+                    : msg.status === "waiting_approval"
+                      ? "streaming"
+                      : msg.status,
+                  blocks: nextSubBlocks,
                 },
               ],
             };
             break;
+          }
 
           case "text_delta":
             nextSub = {
@@ -2753,24 +2945,53 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
 
         const nextActiveSubId =
-          event.type === "subagent_spawned" &&
-          parentId === state.activeConversationId &&
-          !state.activeSubagentId
+          event.type === "approval_requested" && rootConvId === state.activeConversationId
             ? subId
-            : state.activeSubagentId;
+            : event.type === "subagent_spawned" &&
+                rootConvId === state.activeConversationId &&
+                !state.activeSubagentId
+              ? subId
+              : state.activeSubagentId;
 
         return {
           subagentsById: { ...state.subagentsById, [subId]: nextSub },
           activeSubagentId: nextActiveSubId,
+          sidePaneOpen: nextSidePaneOpen,
+          sidePaneTab: nextSidePaneTab,
+          sidePaneTabs: nextSidePaneTabs,
+          activeSidePaneTabId: nextActiveSidePaneTabId,
+          sidePaneWidth: nextSidePaneWidth,
+          browserFullView:
+            event.type === "approval_requested" && rootConvId === state.activeConversationId
+              ? false
+              : state.browserFullView,
           diffsByConversation: nextDiffsByConv,
           contextByConversation: nextContextByConv,
           eventTrace: nextTrace,
         };
       }
 
+      // Drop late in-flight IPC events from any run already cancelled by the user
+      if (event.runId !== "__manual_stop__" && cancelledRunIds.has(event.runId)) {
+        return { eventTrace: nextTrace };
+      }
+
       let nextBrowserFullView = state.browserFullView;
       const nextConversations = state.conversations.map((conv) => {
         if (conv.id !== event.conversationId) return conv;
+
+        const isManualStop = event.runId === "__manual_stop__";
+        // Strict active-run match: once Stop clears `conv.activeRunId`, late in-flight IPC events
+        // from the dying run CANNOT bypass this guard!
+        const isStaleRunEvent =
+          !isManualStop && (!conv.activeRunId || conv.activeRunId !== event.runId);
+
+        if (event.type === "run_started") {
+          // Never let a stale run_started clobber a different active run on this conversation
+          if (conv.activeRunId && conv.activeRunId !== event.runId) {
+            return conv;
+          }
+        }
 
         const hasAssistantForRun = conv.messages.some(
           (m) => m.role === "assistant" && m.runId === event.runId
@@ -2820,11 +3041,6 @@ export const useAppStore = create<AppState>((set, get) => ({
 
         const isActiveMsg = (m: Conversation["messages"][number]): m is AssistantMessage =>
           m.role === "assistant" && (m.status === "streaming" || m.status === "waiting_approval");
-
-        const isStaleRunEvent =
-          Boolean(conv.activeRunId) &&
-          event.runId !== "__manual_stop__" &&
-          conv.activeRunId !== event.runId;
 
         const upsertBlock = (
           blocks: AssistantBlock[],
@@ -2910,6 +3126,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             return { ...conv, liveFocus: event.focus, updatedAt: event.timestamp };
 
           case "thinking_delta":
+            if (isStaleRunEvent) return conv;
             return {
               ...conv,
               updatedAt: event.timestamp,
@@ -2936,6 +3153,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             };
 
           case "thinking_done":
+            if (isStaleRunEvent) return conv;
             return {
               ...conv,
               messages: updateAssistant((msg) => ({
@@ -2949,6 +3167,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             };
 
           case "steps_updated":
+            if (isStaleRunEvent) return conv;
             return {
               ...conv,
               currentPlan: event.steps,
@@ -2980,6 +3199,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             };
 
           case "tool_started":
+            if (isStaleRunEvent) return conv;
             return {
               ...conv,
               messages: updateAssistant(
@@ -3006,6 +3226,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             };
 
           case "tool_output_delta":
+            if (isStaleRunEvent) return conv;
             return {
               ...conv,
               updatedAt: event.timestamp,
@@ -3023,6 +3244,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             };
 
           case "tool_completed":
+            if (isStaleRunEvent) return conv;
             if (event.diff) {
               const existingDiffs = nextDiffsByConv[conv.id] ?? [];
               const filtered = existingDiffs.filter(
@@ -3077,25 +3299,42 @@ export const useAppStore = create<AppState>((set, get) => ({
               })),
             };
 
-          case "approval_resolved":
+          case "approval_resolved": {
+            if (isStaleRunEvent) return conv;
+            let anyStillPending = false;
+            const nextMsgs = updateAssistant((msg) => {
+              const nextBlocks = msg.blocks.map((b) =>
+                b.kind === "approval" && b.id === event.approvalId
+                  ? { ...b, status: event.decision }
+                  : b
+              );
+              const stillPending = nextBlocks.some(
+                (b) => b.kind === "approval" && b.status === "pending"
+              );
+              if (stillPending) anyStillPending = true;
+              return {
+                ...msg,
+                status: stillPending
+                  ? "waiting_approval"
+                  : msg.status === "waiting_approval"
+                    ? "streaming"
+                    : msg.status,
+                blocks: nextBlocks,
+              };
+            });
             return {
               ...conv,
-              status:
-                !isStaleRunEvent && conv.status === "waiting_approval"
+              status: anyStillPending
+                ? ("waiting_approval" as const)
+                : conv.status === "waiting_approval"
                   ? ("running" as const)
                   : conv.status,
-              messages: updateAssistant((msg) => ({
-                ...msg,
-                status: msg.status === "waiting_approval" ? "streaming" : msg.status,
-                blocks: msg.blocks.map((b) =>
-                  b.kind === "approval" && b.id === event.approvalId
-                    ? { ...b, status: event.decision }
-                    : b
-                ),
-              })),
+              messages: nextMsgs,
             };
+          }
 
           case "artifact_upserted": {
+            if (isStaleRunEvent) return conv;
             const doc: ArtifactDocument = {
               id: event.id,
               conversationId: conv.id,
@@ -3155,6 +3394,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
 
           case "text_delta":
+            if (isStaleRunEvent) return conv;
             return {
               ...conv,
               updatedAt: event.timestamp,
@@ -3178,6 +3418,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             };
 
           case "interjection_absorbed": {
+            if (isStaleRunEvent) return conv;
             const curPending = nextPendingInterjections[conv.id];
             if (curPending && curPending.length > 0) {
               nextPendingInterjections = {
@@ -3240,15 +3481,21 @@ export const useAppStore = create<AppState>((set, get) => ({
 
           case "run_completed": {
             if (isStaleRunEvent) return conv;
-            if ((nextQueuedMessages[conv.id]?.length ?? 0) > 0) {
-              shouldAutoDequeueConvId = conv.id;
-            }
+            // If user sent a mid-run interjection right as the backend finished (unabsorbed),
+            // preserve it at the front of the queue and auto-dispatch it so nothing is ever lost!
             const curPending = nextPendingInterjections[conv.id];
             if (curPending && curPending.length > 0) {
               nextPendingInterjections = {
                 ...nextPendingInterjections,
                 [conv.id]: [],
               };
+              nextQueuedMessages = {
+                ...nextQueuedMessages,
+                [conv.id]: [...curPending, ...(nextQueuedMessages[conv.id] ?? [])],
+              };
+            }
+            if ((nextQueuedMessages[conv.id]?.length ?? 0) > 0) {
+              shouldAutoDequeueConvId = conv.id;
             }
             const hasMatchingMsg = baseMessages.some(
               (m) => m.role === "assistant" && m.runId === event.runId
@@ -3272,6 +3519,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
           case "run_cancelled": {
             if (isStaleRunEvent) return conv;
+            markRunCancelled(event.runId);
             const curPending = nextPendingInterjections[conv.id];
             if (curPending && curPending.length > 0) {
               nextPendingInterjections = {
@@ -3304,7 +3552,15 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
 
           case "run_error": {
-            if (isStaleRunEvent) return conv;
+            // Allow `run_error` for a pre-start resume error (no `activeRunId` yet) only if the run
+            // was NOT cancelled and doesn't target an already-cancelled/done message.
+            const matchingMsg = baseMessages.find(
+              (m): m is AssistantMessage => m.role === "assistant" && m.runId === event.runId
+            );
+            if (conv.activeRunId && conv.activeRunId !== event.runId) return conv;
+            if (matchingMsg && matchingMsg.status !== "streaming" && matchingMsg.status !== "waiting_approval") {
+              return conv;
+            }
             const curPending = nextPendingInterjections[conv.id];
             if (curPending && curPending.length > 0) {
               nextPendingInterjections = {
@@ -3312,9 +3568,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 [conv.id]: [],
               };
             }
-            const hasMatchingMsg = baseMessages.some(
-              (m) => m.role === "assistant" && m.runId === event.runId
-            );
+            const hasMatchingMsg = Boolean(matchingMsg);
             const hasAnyActiveMsg = baseMessages.some(isActiveMsg);
             const failMsg = (msg: AssistantMessage): AssistantMessage => ({
               ...msg,
@@ -3323,7 +3577,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               blocks: sanitizeFinishedBlocks(msg.blocks),
             });
             const nextMsgs = hasMatchingMsg
-              ? updateAssistant(failMsg)
+              ? updateAssistant(failMsg, true)
               : hasAnyActiveMsg
                 ? baseMessages.map((m) => (isActiveMsg(m) ? failMsg(m) : m))
                 : [

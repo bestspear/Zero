@@ -9,6 +9,27 @@ import {
   Terminal,
 } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
+import type { SubagentViewState } from "../types/agent";
+
+function resolveRootConversationId(
+  sub: SubagentViewState,
+  subagentsById: Record<string, SubagentViewState>
+): string {
+  let cursor = sub.parentConversationId;
+  const visited = new Set<string>([sub.id]);
+  while (cursor && subagentsById[cursor] && !visited.has(cursor)) {
+    visited.add(cursor);
+    cursor = subagentsById[cursor].parentConversationId;
+  }
+  return cursor;
+}
+
+function isSubagentWaitingApproval(sub: SubagentViewState): boolean {
+  const msg = sub.messages[0];
+  if (!msg) return false;
+  if (msg.status === "waiting_approval") return true;
+  return msg.blocks.some((b) => b.kind === "approval" && b.status === "pending");
+}
 
 function formatElapsedCompact(startMs: number, endMs: number): string {
   const sec = Math.max(0, Math.floor((endMs - startMs) / 1000));
@@ -58,7 +79,7 @@ export const RightActivityCard: React.FC = () => {
   const subagents = useMemo(
     () =>
       Object.values(subagentsById)
-        .filter((s) => s.parentConversationId === activeConversationId)
+        .filter((s) => resolveRootConversationId(s, subagentsById) === activeConversationId)
         .sort((a, b) => {
           if (a.status === "running" && b.status !== "running") return -1;
           if (b.status === "running" && a.status !== "running") return 1;
@@ -80,6 +101,10 @@ export const RightActivityCard: React.FC = () => {
 
   const runningSubCount = useMemo(
     () => subagents.filter((s) => s.status === "running").length,
+    [subagents]
+  );
+  const approvalSubCount = useMemo(
+    () => subagents.filter((s) => s.status === "running" && isSubagentWaitingApproval(s)).length,
     [subagents]
   );
 
@@ -219,7 +244,9 @@ export const RightActivityCard: React.FC = () => {
                 className="flex w-full items-center justify-between rounded-md px-1 py-0.5 text-left transition hover:bg-[var(--bg-hover)]"
               >
                 <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                  {runningSubCount > 0 ? (
+                  {approvalSubCount > 0 ? (
+                    <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
+                  ) : runningSubCount > 0 ? (
                     <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
                   ) : (
                     <GitBranch className="h-3 w-3 text-[var(--text-muted)]" />
@@ -227,12 +254,16 @@ export const RightActivityCard: React.FC = () => {
                   <span>{isZh ? "子 Agent" : "Subagents"}</span>
                 </span>
                 <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[var(--text-muted)]">
-                  <span>
-                    {runningSubCount > 0
+                  <span className={approvalSubCount > 0 ? "text-amber-400" : undefined}>
+                    {approvalSubCount > 0
                       ? isZh
-                        ? `${runningSubCount} 运行中`
-                        : `${runningSubCount} live`
-                      : subagents.length}
+                        ? `${approvalSubCount} 待审批`
+                        : `${approvalSubCount} approval`
+                      : runningSubCount > 0
+                        ? isZh
+                          ? `${runningSubCount} 运行中`
+                          : `${runningSubCount} live`
+                        : subagents.length}
                   </span>
                   <ChevronRight className="h-3 w-3 opacity-60" />
                 </span>
@@ -242,13 +273,16 @@ export const RightActivityCard: React.FC = () => {
                 <div className="mt-1 max-h-28 space-y-0.5 overflow-y-auto">
                   {subagents.slice(0, 6).map((sub) => {
                     const isRun = sub.status === "running";
-                    const dotClass = isRun
-                      ? "bg-emerald-400 animate-pulse"
-                      : sub.status === "completed"
-                        ? "bg-emerald-400/75"
-                        : sub.status === "failed"
-                          ? "bg-rose-400"
-                          : "bg-amber-400";
+                    const waitingApproval = isRun && isSubagentWaitingApproval(sub);
+                    const dotClass = waitingApproval
+                      ? "bg-amber-400 animate-pulse"
+                      : isRun
+                        ? "bg-emerald-400 animate-pulse"
+                        : sub.status === "completed"
+                          ? "bg-emerald-400/75"
+                          : sub.status === "failed"
+                            ? "bg-rose-400"
+                            : "bg-amber-400";
                     return (
                       <div
                         key={sub.id}

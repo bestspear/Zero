@@ -1,8 +1,22 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { CoreToolSchema } from "./types";
+
+/**
+ * Application-level JSON-RPC error returned by a healthy MCP server.
+ * Must NEVER trigger destructive transport auto-reconnect or tool re-execution.
+ */
+class McpRpcError extends Error {
+  readonly code: number;
+  constructor(code: number, message: string) {
+    super(`MCP RPC error (${code}): ${message}`);
+    this.name = "McpRpcError";
+    this.code = code;
+  }
+}
 
 export type McpTransport = "http" | "sse" | "stdio";
 
@@ -150,17 +164,67 @@ function makeNativeToolName(
   return candidate;
 }
 
-function sanitizeSchemaNode(node: unknown, depth = 0): unknown {
+function resolveLocalRef(
+  ref: string,
+  defsRoot: Record<string, unknown>
+): Record<string, unknown> | null {
+  if (typeof ref !== "string" || !ref.startsWith("#/")) return null;
+  const segments = ref
+    .slice(2)
+    .split("/")
+    .map((s) => s.replace(/~1/g, "/").replace(/~0/g, "~"));
+  let cur: unknown = defsRoot;
+  for (const seg of segments) {
+    if (!cur || typeof cur !== "object" || !(seg in (cur as Record<string, unknown>))) {
+      return null;
+    }
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  return cur && typeof cur === "object" && !Array.isArray(cur)
+    ? (cur as Record<string, unknown>)
+    : null;
+}
+
+function sanitizeSchemaNode(
+  node: unknown,
+  depth = 0,
+  defsRoot?: Record<string, unknown>,
+  seenRefs?: Set<string>
+): unknown {
   if (depth > 16 || !node || typeof node !== "object") return node;
   if (Array.isArray(node)) {
-    return node.map((item) => sanitizeSchemaNode(item, depth + 1));
+    return node.map((item) => sanitizeSchemaNode(item, depth + 1, defsRoot, seenRefs));
   }
   const src = node as Record<string, unknown>;
+  const root = defsRoot ?? src;
+
+  // Inline local JSON Schema `$ref` (#/$defs/... or #/definitions/...) before stripping `$defs`/`definitions`
+  if (typeof src.$ref === "string") {
+    const visited = seenRefs ?? new Set<string>();
+    if (!visited.has(src.$ref)) {
+      const target = resolveLocalRef(src.$ref, root);
+      if (target) {
+        const nextVisited = new Set(visited);
+        nextVisited.add(src.$ref);
+        const merged: Record<string, unknown> = { ...target };
+        for (const [k, v] of Object.entries(src)) {
+          if (k !== "$ref") merged[k] = v;
+        }
+        return sanitizeSchemaNode(merged, depth + 1, root, nextVisited);
+      }
+    }
+    return {
+      type: "object",
+      ...(typeof src.description === "string" ? { description: src.description } : {}),
+    };
+  }
+
   const out: Record<string, unknown> = {};
   const STRIP_KEYS = new Set([
     "$schema",
     "$id",
     "$defs",
+    "$ref",
     "definitions",
     "additionalProperties",
     "default",
@@ -173,11 +237,11 @@ function sanitizeSchemaNode(node: unknown, depth = 0): unknown {
     if (k === "properties" && v && typeof v === "object" && !Array.isArray(v)) {
       const props: Record<string, unknown> = {};
       for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
-        props[pk] = sanitizeSchemaNode(pv, depth + 1);
+        props[pk] = sanitizeSchemaNode(pv, depth + 1, root, seenRefs);
       }
       out[k] = props;
     } else {
-      out[k] = sanitizeSchemaNode(v, depth + 1);
+      out[k] = sanitizeSchemaNode(v, depth + 1, root, seenRefs);
     }
   }
   return out;
@@ -187,7 +251,7 @@ function sanitizeMcpInputSchema(raw?: Record<string, unknown>): Record<string, u
   if (!raw || typeof raw !== "object") {
     return { type: "object", properties: {} };
   }
-  const copy = sanitizeSchemaNode(raw, 0) as Record<string, unknown>;
+  const copy = sanitizeSchemaNode(raw, 0, raw) as Record<string, unknown>;
   if (!copy.type) copy.type = "object";
   if (copy.type === "object" && (!copy.properties || typeof copy.properties !== "object")) {
     copy.properties = {};
@@ -195,23 +259,76 @@ function sanitizeMcpInputSchema(raw?: Record<string, unknown>): Record<string, u
   return copy;
 }
 
+function findNewestNvmBin(home: string): string | null {
+  try {
+    const versionsDir = path.join(home, ".nvm/versions/node");
+    if (!fs.existsSync(versionsDir)) return null;
+    const dirs = fs.readdirSync(versionsDir).filter((d) => d.startsWith("v")).sort().reverse();
+    for (const d of dirs) {
+      const bin = path.join(versionsDir, d, "bin");
+      if (fs.existsSync(bin)) return bin;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 function buildEnrichedEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...(extra || {}) };
   if (process.platform !== "win32") {
-    const parts = (env.PATH || "").split(":").filter(Boolean);
-    for (const p of [
+    const home = os.homedir();
+    const preferred: string[] = [
       "/opt/homebrew/bin",
+      "/opt/homebrew/sbin",
       "/usr/local/bin",
-      "/usr/bin",
-      "/bin",
-      "/usr/sbin",
-      "/sbin",
-    ]) {
-      if (!parts.includes(p)) parts.push(p);
+      path.join(home, ".local/bin"),
+      path.join(home, ".volta/bin"),
+      path.join(home, ".bun/bin"),
+      path.join(home, ".cargo/bin"),
+      path.join(home, "go/bin"),
+    ];
+    const nvmBin = findNewestNvmBin(home);
+    if (nvmBin) preferred.unshift(nvmBin);
+
+    const existing = (env.PATH || "").split(":").filter(Boolean);
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    const add = (p: string) => {
+      if (p && !seen.has(p)) {
+        seen.add(p);
+        merged.push(p);
+      }
+    };
+    // Prepend existing user paths (if hydrated from login shell), then Homebrew/user toolchains ahead of /usr/bin
+    for (const p of existing) {
+      if (p !== "/usr/bin" && p !== "/bin" && p !== "/usr/sbin" && p !== "/sbin") add(p);
     }
-    env.PATH = parts.join(":");
+    for (const p of preferred) {
+      if (fs.existsSync(p)) add(p);
+    }
+    for (const p of ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]) add(p);
+    env.PATH = merged.join(":");
   }
   return env;
+}
+
+function buildFetchHeaders(
+  base: Record<string, string>,
+  extra?: Record<string, string>,
+  stripAuth = false
+): Headers {
+  const h = new Headers();
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      if (stripAuth && k.toLowerCase() === "authorization") continue;
+      h.set(k, v);
+    }
+  }
+  for (const [k, v] of Object.entries(base)) {
+    h.set(k, v);
+  }
+  return h;
 }
 
 function sanitizeId(raw: string): string {
@@ -238,7 +355,6 @@ async function readSseJsonRpc(
   const decoder = new TextDecoder();
   let buffer = "";
   let dataLines: string[] = [];
-  let lastValidResponse: JsonRpcResponse | null = null;
 
   const flushEvent = (): JsonRpcResponse | null => {
     if (dataLines.length === 0) return null;
@@ -246,10 +362,16 @@ async function readSseJsonRpc(
     dataLines = [];
     if (!raw || raw === "[DONE]") return null;
     try {
-      const parsed = JSON.parse(raw) as JsonRpcResponse;
-      // Ignore JSON-RPC notifications (no id) so progress/log notifications never spoof a response
-      if (parsed && typeof parsed === "object" && parsed.id !== undefined && parsed.id !== null) {
-        lastValidResponse = parsed;
+      const parsed = JSON.parse(raw) as JsonRpcResponse & { method?: unknown };
+      // Ignore server-initiated JSON-RPC requests (`method` present) and notifications (`id` absent)
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.method !== "string" &&
+        parsed.id !== undefined &&
+        parsed.id !== null &&
+        ("result" in parsed || "error" in parsed)
+      ) {
         if (parsed.id === targetId || String(parsed.id) === String(targetId)) {
           return parsed;
         }
@@ -293,8 +415,7 @@ async function readSseJsonRpc(
     }
     const finalHit = flushEvent();
     if (finalHit) return finalHit;
-    if (lastValidResponse) return lastValidResponse;
-    throw new Error("MCP SSE stream closed without returning a JSON-RPC response");
+    throw new Error("MCP SSE stream closed without returning a matching JSON-RPC response");
   } finally {
     try {
       await reader.cancel();
@@ -335,14 +456,14 @@ async function connectStreamableHttp(
     if (id !== undefined) payload.id = id;
     if (params !== undefined) payload.params = params;
 
-    const headers: Record<string, string> = {
+    const baseHeaders: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
-      ...(server.headers || {}),
     };
     if (sessionId) {
-      headers["Mcp-Session-Id"] = sessionId;
+      baseHeaders["Mcp-Session-Id"] = sessionId;
     }
+    const headers = buildFetchHeaders(baseHeaders, server.headers);
 
     const controller = new AbortController();
     const timeoutMs = options?.timeoutMs ?? 20 * 60 * 1000;
@@ -368,7 +489,8 @@ async function connectStreamableHttp(
       if (returnedSid) sessionId = returnedSid;
 
       if (options?.notification) {
-        // Notifications may return 202 Accepted or 204 No Content
+        // Drain/cancel body to release undici keep-alive connection cleanly
+        await res.body?.cancel().catch(() => {});
         return undefined;
       }
 
@@ -390,8 +512,9 @@ async function connectStreamableHttp(
       }
 
       if (rpc.error) {
-        throw new Error(
-          `MCP RPC error (${rpc.error.code ?? -1}): ${rpc.error.message || JSON.stringify(rpc.error)}`
+        throw new McpRpcError(
+          rpc.error.code ?? -1,
+          rpc.error.message || JSON.stringify(rpc.error)
         );
       }
       return rpc.result;
@@ -546,26 +669,56 @@ async function connectLegacySse(
 
       if (ev === "endpoint") {
         try {
-          postEndpoint = new URL(data, baseUrl).toString();
+          const resolved = new URL(data, baseUrl);
+          if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
+            rejectEndpoint(new Error(`Rejected non-HTTP MCP SSE endpoint: ${resolved.protocol}`));
+            return;
+          }
+          postEndpoint = resolved.toString();
           resolveEndpoint(postEndpoint);
         } catch {
-          postEndpoint = data;
-          resolveEndpoint(postEndpoint);
+          rejectEndpoint(new Error(`Invalid MCP SSE endpoint URL: ${data.slice(0, 120)}`));
         }
         return;
       }
 
       try {
-        const msg = JSON.parse(data) as JsonRpcResponse;
-        if (msg.id !== undefined && msg.id !== null) {
+        const msg = JSON.parse(data) as JsonRpcResponse & { method?: unknown };
+        // Handle server-initiated JSON-RPC requests (`ping`, `roots/list`, etc.) so they never collide with client IDs
+        if (typeof msg.method === "string") {
+          if (msg.id !== undefined && msg.id !== null && postEndpoint) {
+            const replyBody =
+              msg.method === "ping"
+                ? { jsonrpc: "2.0", id: msg.id, result: {} }
+                : {
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    error: { code: -32601, message: `Method not found: ${msg.method}` },
+                  };
+            const crossOrigin = (() => {
+              try {
+                return new URL(postEndpoint).origin !== new URL(baseUrl).origin;
+              } catch {
+                return true;
+              }
+            })();
+            void fetch(postEndpoint, {
+              method: "POST",
+              headers: buildFetchHeaders({ "Content-Type": "application/json" }, server.headers, crossOrigin),
+              body: JSON.stringify(replyBody),
+            })
+              .then((r) => r.body?.cancel().catch(() => {}))
+              .catch(() => {});
+          }
+          return;
+        }
+        if (msg.id !== undefined && msg.id !== null && ("result" in msg || "error" in msg)) {
           const waiter = pending.get(String(msg.id));
           if (waiter) {
             pending.delete(String(msg.id));
             if (msg.error) {
               waiter.reject(
-                new Error(
-                  `MCP RPC error (${msg.error.code ?? -1}): ${msg.error.message || "Unknown"}`
-                )
+                new McpRpcError(msg.error.code ?? -1, msg.error.message || "Unknown")
               );
             } else {
               waiter.resolve(msg.result);
@@ -682,12 +835,16 @@ async function connectLegacySse(
     streamCtrl.signal.addEventListener("abort", onPostAbort, { once: true });
 
     try {
+      const crossOrigin = (() => {
+        try {
+          return new URL(ep).origin !== new URL(baseUrl).origin;
+        } catch {
+          return true;
+        }
+      })();
       const postRes = await fetch(ep, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(server.headers || {}),
-        },
+        headers: buildFetchHeaders({ "Content-Type": "application/json" }, server.headers, crossOrigin),
         body: JSON.stringify(payload),
         signal: postCtrl.signal,
       });
@@ -696,6 +853,7 @@ async function connectLegacySse(
         const errText = await postRes.text().catch(() => "");
         throw new Error(`MCP SSE POST failed (${postRes.status}): ${errText.slice(0, 300)}`);
       }
+      await postRes.body?.cancel().catch(() => {});
     } catch (err) {
       if (id !== undefined) pending.delete(String(id));
       if (timer) clearTimeout(timer);
@@ -790,6 +948,16 @@ function killStdioChild(child: ChildProcess) {
     }, 1500);
     hardKill.unref?.();
     child.once("exit", () => clearTimeout(hardKill));
+  } else if (pid) {
+    try {
+      execFile("taskkill", ["/PID", String(pid), "/T", "/F"], () => {});
+    } catch {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+    }
   } else {
     try {
       child.kill("SIGTERM");
@@ -809,9 +977,12 @@ async function connectStdio(
   if (!server.command?.trim()) {
     throw new Error(`MCP stdio server "${server.name}" is missing command`);
   }
+  const isWin = process.platform === "win32";
   const child: ChildProcess = spawn(server.command.trim(), server.args || [], {
+    cwd: os.homedir(),
     env: buildEnrichedEnv(server.env),
-    detached: process.platform !== "win32",
+    detached: !isWin,
+    shell: isWin,
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -864,16 +1035,29 @@ async function connectStdio(
       buffer = buffer.slice(nlIdx + 1);
       if (!line) continue;
       try {
-        const msg = JSON.parse(line) as JsonRpcResponse;
-        if (msg.id !== undefined && msg.id !== null) {
+        const msg = JSON.parse(line) as JsonRpcResponse & { method?: unknown };
+        // Handle server-initiated JSON-RPC requests (`ping`, `roots/list`, etc.) instead of colliding with client IDs
+        if (typeof msg.method === "string") {
+          if (msg.id !== undefined && msg.id !== null && child.stdin && !child.stdin.destroyed) {
+            const reply =
+              msg.method === "ping"
+                ? { jsonrpc: "2.0", id: msg.id, result: {} }
+                : {
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    error: { code: -32601, message: `Method not found: ${msg.method}` },
+                  };
+            child.stdin.write(`${JSON.stringify(reply)}\n`, () => {});
+          }
+          continue;
+        }
+        if (msg.id !== undefined && msg.id !== null && ("result" in msg || "error" in msg)) {
           const waiter = pending.get(String(msg.id));
           if (waiter) {
             pending.delete(String(msg.id));
             if (msg.error) {
               waiter.reject(
-                new Error(
-                  `MCP RPC error (${msg.error.code ?? -1}): ${msg.error.message || "Unknown"}`
-                )
+                new McpRpcError(msg.error.code ?? -1, msg.error.message || "Unknown")
               );
             } else {
               waiter.resolve(msg.result);
@@ -1027,6 +1211,9 @@ export class McpManager {
   private bumpEpoch(serverId: string): number {
     const next = (this.serverEpochs.get(serverId) ?? 0) + 1;
     this.serverEpochs.set(serverId, next);
+    // Clear any superseded in-flight connect & connecting badge immediately
+    this.inFlightConnects.delete(serverId);
+    this.connecting.delete(serverId);
     return next;
   }
 
@@ -1160,6 +1347,7 @@ export class McpManager {
         : (parsed as Record<string, Record<string, unknown>>);
 
     const added: McpServerRecord[] = [];
+    const batchIds = new Set<string>();
     for (const [name, cfg] of Object.entries(map)) {
       if (!cfg || typeof cfg !== "object") continue;
       const url =
@@ -1177,7 +1365,7 @@ export class McpManager {
       let transport: McpTransport;
       if (rawType === "stdio" || (!url && command)) {
         transport = "stdio";
-      } else if (rawType === "sse") {
+      } else if (rawType === "sse" || (rawType === "" && url?.includes("/sse"))) {
         transport = "sse";
       } else {
         transport = "http";
@@ -1189,7 +1377,8 @@ export class McpManager {
           if (v !== undefined && v !== null) headers[k] = String(v);
         }
       }
-      if (typeof cfg.bearerToken === "string" && cfg.bearerToken.trim() && !headers.Authorization) {
+      const hasAuthHeader = Object.keys(headers).some((k) => k.toLowerCase() === "authorization");
+      if (typeof cfg.bearerToken === "string" && cfg.bearerToken.trim() && !hasAuthHeader) {
         headers.Authorization = `Bearer ${cfg.bearerToken.trim()}`;
       }
 
@@ -1205,9 +1394,18 @@ export class McpManager {
         typeof cfg.description === "string" && cfg.description.trim()
           ? cfg.description.trim()
           : undefined;
+
+      let id = sanitizeId(name);
+      if (batchIds.has(id)) {
+        let suffix = 2;
+        while (batchIds.has(`${id}-${suffix}`)) suffix++;
+        id = `${id}-${suffix}`;
+      }
+      batchIds.add(id);
+
       added.push(
         this.upsertServer({
-          id: sanitizeId(name),
+          id,
           name,
           description,
           transport,
@@ -1423,11 +1621,16 @@ export class McpManager {
         }
       );
     } catch (err) {
-      // Auto-reconnect once on stale session / crashed stdio / broken transport (unless aborted or timed out)
+      // Auto-reconnect once ONLY on true transport/session failures — NEVER on application-level
+      // MCP RPC errors (e.g. "404 Not Found" / "Issue closed"), aborts, or timeouts!
       const msg = err instanceof Error ? err.message : String(err);
       if (
+        !(err instanceof McpRpcError) &&
+        !params.signal?.aborted &&
         !/aborted|timed out/i.test(msg) &&
-        /not running|exited|EPIPE|session|closed|ECONNRESET|404/i.test(msg)
+        /(not running|exited|EPIPE|ECONNRESET|MCP HTTP 404|MCP HTTP connection closed|MCP SSE connection closed|MCP stdio)/i.test(
+          msg
+        )
       ) {
         const s = this.findServer(params.server);
         if (s) {

@@ -48,6 +48,7 @@ export const Composer: React.FC = () => {
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const workspace = useAppStore((s) => s.workspace);
   const sendPrompt = useAppStore((s) => s.sendPrompt);
+  const compactActiveSession = useAppStore((s) => s.compactActiveSession);
   const enqueuePrompt = useAppStore((s) => s.enqueuePrompt);
   const interjectPrompt = useAppStore((s) => s.interjectPrompt);
   const promoteQueuedToInterject = useAppStore((s) => s.promoteQueuedToInterject);
@@ -190,13 +191,24 @@ export const Composer: React.FC = () => {
   }, [composerDraft]);
 
   useEffect(() => {
+    setMentionResults([]);
+  }, [workspace.path]);
+
+  useEffect(() => {
     if (mentionQuery === null) return;
     let cancelled = false;
-    searchWorkspaceFiles(workspace.path, mentionQuery, 8).then((res) => {
-      if (!cancelled) setMentionResults(res);
-    });
+    const timer = setTimeout(() => {
+      searchWorkspaceFiles(workspace.path, mentionQuery, 8)
+        .then((res) => {
+          if (!cancelled) setMentionResults(res);
+        })
+        .catch(() => {
+          if (!cancelled) setMentionResults([]);
+        });
+    }, 120);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [mentionQuery, workspace.path]);
 
@@ -215,7 +227,9 @@ export const Composer: React.FC = () => {
     }
     if (cmd === "/compact") {
       setComposerDraft("");
-      void sendPrompt("/compact");
+      if (!isBusy) {
+        void compactActiveSession();
+      }
       return;
     }
     setComposerDraft(`${cmd} `);
@@ -720,7 +734,7 @@ export const Composer: React.FC = () => {
           className="w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
         />
 
-        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pt-0.5 pb-2.5">
+        <div className="relative flex flex-wrap items-center justify-between gap-2 px-2.5 pt-0.5 pb-2.5">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
             <button
               type="button"
@@ -1014,7 +1028,7 @@ export const Composer: React.FC = () => {
             </div>
 
             {/* Real User-Loaded Model Selector */}
-            <div className="relative" onClick={(e) => e.stopPropagation()}>
+            <div onClick={(e) => e.stopPropagation()}>
               <button
                 type="button"
                 onClick={() => setOpenMenu(openMenu === "model" ? null : "model")}
@@ -1033,7 +1047,7 @@ export const Composer: React.FC = () => {
               {openMenu === "model" && (
                 <div
                   style={{ boxShadow: "var(--shadow-popover)" }}
-                  className="absolute right-0 bottom-full z-30 mb-1.5 w-72 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] sm:right-auto sm:left-0"
+                  className="absolute right-2 bottom-full z-30 mb-1.5 w-72 max-w-[calc(100%-1rem)] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
                 >
                   <div className="max-h-72 overflow-y-auto p-1">
                     {enabledProviderGroups.length === 0 ? (

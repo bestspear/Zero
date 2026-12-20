@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  nativeImage,
   session,
   WebContentsView,
   type Cookie,
@@ -391,10 +392,27 @@ const KEY_CODE_MAP: Record<string, { code: string; keyCode: number; text?: strin
   Space: { code: "Space", keyCode: 32, text: " " },
 };
 
+function isAllowedBrowserUrl(url: string): boolean {
+  if (!url) return false;
+  if (/^about:blank$/i.test(url)) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 function normalizeUrl(raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed) return "about:blank";
-  if (/^(https?|file|about|data):/i.test(trimmed)) return trimmed;
+  if (!trimmed || /^about:blank$/i.test(trimmed)) return "about:blank";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  // Block dangerous schemes (file://, javascript:, data:, chrome:, about:crash, etc.)
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    throw new Error(
+      `Unsupported or unsafe browser URL scheme: ${trimmed.slice(0, 48)} (only http://, https://, and about:blank are allowed)`
+    );
+  }
   if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(trimmed)) {
     return `http://${trimmed}`;
   }
@@ -569,6 +587,13 @@ export class BrowserEngine {
       createdAt: Date.now(),
     };
 
+    // Block unsafe scheme navigations (file://, javascript:, data:, chrome:, about:crash)
+    wc.on("will-navigate", (event, navUrl) => {
+      if (!isAllowedBrowserUrl(navUrl)) {
+        event.preventDefault();
+      }
+    });
+
     // Route safe http(s) window.open / target="_blank" into a new tab (capped to prevent popup storms)
     wc.setWindowOpenHandler(({ url }) => {
       if (url && /^https?:\/\//i.test(url) && !this.disposed && this.tabs.size < 12) {
@@ -703,15 +728,21 @@ export class BrowserEngine {
     return true;
   }
 
+  private scaleBoundsForZoom(bounds: BrowserBounds): BrowserBounds {
+    const zoom =
+      !this.mainWindow.isDestroyed() ? this.mainWindow.webContents.getZoomFactor() || 1 : 1;
+    return {
+      x: Math.round(bounds.x * zoom),
+      y: Math.round(bounds.y * zoom),
+      width: Math.max(0, Math.round(bounds.width * zoom)),
+      height: Math.max(0, Math.round(bounds.height * zoom)),
+    };
+  }
+
   attachView(bounds: BrowserBounds) {
     if (this.disposed || this.mainWindow.isDestroyed()) return;
     this.viewVisible = true;
-    this.lastBounds = {
-      x: Math.round(bounds.x),
-      y: Math.round(bounds.y),
-      width: Math.max(0, Math.round(bounds.width)),
-      height: Math.max(0, Math.round(bounds.height)),
-    };
+    this.lastBounds = this.scaleBoundsForZoom(bounds);
 
     // Ensure at least one visible webview tab exists when user opens the browser pane
     if (!this.activeTabId) {
@@ -724,12 +755,7 @@ export class BrowserEngine {
 
   setBounds(bounds: BrowserBounds) {
     if (this.disposed || this.mainWindow.isDestroyed()) return;
-    this.lastBounds = {
-      x: Math.round(bounds.x),
-      y: Math.round(bounds.y),
-      width: Math.max(0, Math.round(bounds.width)),
-      height: Math.max(0, Math.round(bounds.height)),
-    };
+    this.lastBounds = this.scaleBoundsForZoom(bounds);
     if (this.viewVisible && this.mountedView) {
       if (this.lastBounds.width < 24 || this.lastBounds.height < 24) {
         this.unmountCurrentView();
@@ -965,6 +991,9 @@ export class BrowserEngine {
     const normalized = normalizeUrl(url);
     const clampedTimeout = Math.min(60_000, Math.max(1_000, timeoutMs));
 
+    // Attach CDP debugger BEFORE loadURL so initial page network/XHR requests are captured
+    await this.ensureDebugger(tab).catch(() => {});
+
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
@@ -1017,22 +1046,28 @@ export class BrowserEngine {
       tab.webContents.on("did-fail-load", onFail);
       tab.webContents.once("destroyed", onDestroyed);
 
-      tab.webContents.loadURL(normalized).catch((err) => {
-        if (String(err).includes("ERR_ABORTED")) {
-          // Allow client-side redirect to settle briefly, then resolve instead of hanging 20s
-          setTimeout(() => {
-            if (!settled && !tab.webContents.isDestroyed() && !tab.webContents.isLoading()) {
-              finish();
-            }
-          }, 300).unref?.();
-          return;
+      tab.webContents.loadURL(normalized).then(
+        () => {
+          // Resolves immediately on same-URL hash navigations without hanging for 20s
+          finish();
+        },
+        (err) => {
+          if (String(err).includes("ERR_ABORTED")) {
+            // Allow client-side redirect to settle briefly, then resolve instead of hanging 20s
+            setTimeout(() => {
+              if (!settled && !tab.webContents.isDestroyed() && !tab.webContents.isLoading()) {
+                finish();
+              }
+            }, 300).unref?.();
+            return;
+          }
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(err);
+          }
         }
-        if (!settled) {
-          settled = true;
-          cleanup();
-          reject(err);
-        }
-      });
+      );
     });
 
     if (tab.webContents.isDestroyed()) {
@@ -1056,44 +1091,125 @@ export class BrowserEngine {
     };
   }
 
+  private async waitForTabNavigation(tab: InternalTab, trigger: () => void, timeoutMs = 15_000): Promise<void> {
+    if (tab.webContents.isDestroyed()) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!tab.webContents.isDestroyed()) {
+          tab.webContents.removeListener("did-finish-load", done);
+          tab.webContents.removeListener("did-navigate-in-page", onInPage);
+          tab.webContents.removeListener("did-fail-load", onFail);
+          tab.webContents.removeListener("destroyed", done);
+        }
+        resolve();
+      };
+      const onInPage = (_e: unknown, _u: string, isMainFrame: boolean) => {
+        if (isMainFrame) done();
+      };
+      const onFail = (_e: unknown, _c: number, _d: string, _u: string, isMainFrame: boolean) => {
+        if (isMainFrame) done();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+      tab.webContents.once("did-finish-load", done);
+      tab.webContents.on("did-navigate-in-page", onInPage);
+      tab.webContents.on("did-fail-load", onFail);
+      tab.webContents.once("destroyed", done);
+      trigger();
+    });
+  }
+
   async captureScreenshot(
     tab: InternalTab,
     options?: { fullPage?: boolean; format?: "png" | "jpeg"; quality?: number }
   ): Promise<{ dataUrl: string; format: string; byteLength: number }> {
+    if (tab.webContents.isDestroyed()) {
+      throw new Error("Target browser tab has been closed");
+    }
     const format = options?.format === "jpeg" ? "jpeg" : "png";
     const quality = options?.quality ?? 85;
 
     let buf: Buffer | null = null;
+    let capturedImage: Electron.NativeImage | null = null;
+
     if (options?.fullPage) {
       try {
         const params: Record<string, unknown> = { format, captureBeyondViewport: true };
         if (format === "jpeg") params.quality = quality;
-        const res = await Promise.race([
-          this.sendCDP<{ data: string }>(tab, "Page.captureScreenshot", params),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
-        ]);
+        const res = await this.sendCDP<{ data: string }>(tab, "Page.captureScreenshot", params, 4000);
         if (res?.data) {
           buf = Buffer.from(res.data, "base64");
         }
       } catch {
-        // Fallback to native capturePage below
+        // Fallback below
       }
     }
 
     if (!buf) {
-      const image = await tab.webContents.capturePage();
-      buf = format === "jpeg" ? image.toJPEG(quality) : image.toPNG();
+      // Bound native capturePage with a timeout so unmounted 0x0 WebContentsViews never hang
+      try {
+        const img = await new Promise<Electron.NativeImage | null>((resolve) => {
+          let settled = false;
+          const t = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              resolve(null);
+            }
+          }, 3000);
+          t.unref?.();
+          tab.webContents
+            .capturePage()
+            .then((resImg) => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(t);
+                resolve(resImg);
+              }
+            })
+            .catch(() => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(t);
+                resolve(null);
+              }
+            });
+        });
+        if (img && !img.isEmpty()) {
+          capturedImage = img;
+          buf = format === "jpeg" ? img.toJPEG(quality) : img.toPNG();
+        }
+      } catch {
+        // Fall through to CDP fallback
+      }
+    }
+
+    if (!buf) {
+      // Fallback to CDP Page.captureScreenshot (works even when WebContentsView is unmounted/hidden)
+      const params: Record<string, unknown> = { format };
+      if (format === "jpeg") params.quality = quality;
+      const res = await this.sendCDP<{ data: string }>(tab, "Page.captureScreenshot", params, 6000);
+      if (!res?.data) {
+        throw new Error("Failed to capture browser screenshot");
+      }
+      buf = Buffer.from(res.data, "base64");
     }
 
     const dataUrl = `data:image/${format};base64,${buf.toString("base64")}`;
-    // Only cache thumbnail previews for headless tabs (visible WebView renders live natively);
-    // avoids broadcasting multi-MB PNGs over IPC on every unrelated tab state change.
+    // Only cache small JPEG thumbnail previews for headless tabs without double-capturing
     if (tab.mode === "headless") {
       try {
-        const previewImg = await tab.webContents.capturePage();
-        tab.lastScreenshot = `data:image/jpeg;base64,${previewImg.toJPEG(70).toString("base64")}`;
+        const previewImg = capturedImage ?? nativeImage.createFromBuffer(buf);
+        if (!previewImg.isEmpty()) {
+          tab.lastScreenshot = `data:image/jpeg;base64,${previewImg.toJPEG(70).toString("base64")}`;
+        } else if (dataUrl.length <= 400_000) {
+          tab.lastScreenshot = dataUrl;
+        }
       } catch {
-        tab.lastScreenshot = dataUrl.length <= 400_000 ? dataUrl : tab.lastScreenshot;
+        if (dataUrl.length <= 400_000) tab.lastScreenshot = dataUrl;
       }
       this.emitState();
     }
@@ -1219,24 +1335,50 @@ export class BrowserEngine {
 
         case "browser_back": {
           const tab = this.resolveTab(tabId, mode);
-          if (tab.webContents.navigationHistory.canGoBack()) {
-            tab.webContents.navigationHistory.goBack();
+          const canGo = tab.webContents.navigationHistory.canGoBack();
+          if (canGo) {
+            await this.waitForTabNavigation(tab, () => tab.webContents.navigationHistory.goBack());
           }
-          return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { url: tab.webContents.getURL() }, durationMs: Date.now() - start };
+          const curUrl = !tab.webContents.isDestroyed() ? tab.webContents.getURL() : tab.url;
+          return {
+            ok: true,
+            tool: name,
+            tabId: tab.id,
+            mode: tab.mode,
+            data: { navigated: canGo, url: curUrl },
+            durationMs: Date.now() - start,
+          };
         }
 
         case "browser_forward": {
           const tab = this.resolveTab(tabId, mode);
-          if (tab.webContents.navigationHistory.canGoForward()) {
-            tab.webContents.navigationHistory.goForward();
+          const canGo = tab.webContents.navigationHistory.canGoForward();
+          if (canGo) {
+            await this.waitForTabNavigation(tab, () => tab.webContents.navigationHistory.goForward());
           }
-          return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { url: tab.webContents.getURL() }, durationMs: Date.now() - start };
+          const curUrl = !tab.webContents.isDestroyed() ? tab.webContents.getURL() : tab.url;
+          return {
+            ok: true,
+            tool: name,
+            tabId: tab.id,
+            mode: tab.mode,
+            data: { navigated: canGo, url: curUrl },
+            durationMs: Date.now() - start,
+          };
         }
 
         case "browser_reload": {
           const tab = this.resolveTab(tabId, mode);
-          tab.webContents.reload();
-          return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { url: tab.webContents.getURL() }, durationMs: Date.now() - start };
+          await this.waitForTabNavigation(tab, () => tab.webContents.reload());
+          const curUrl = !tab.webContents.isDestroyed() ? tab.webContents.getURL() : tab.url;
+          return {
+            ok: true,
+            tool: name,
+            tabId: tab.id,
+            mode: tab.mode,
+            data: { url: curUrl },
+            durationMs: Date.now() - start,
+          };
         }
 
         case "browser_snapshot": {
@@ -1348,6 +1490,9 @@ export class BrowserEngine {
           const tab = this.resolveTab(tabId, mode);
           const text = String(args.text ?? "");
           if (args.ref || args.selector) {
+            const targetSelector = args.ref
+              ? `[data-zero-ref="${String(args.ref).replace(/"/g, '\\"')}"]`
+              : String(args.selector);
             const pos = await this.resolveElementCenter(tab, {
               ref: typeof args.ref === "string" ? args.ref : undefined,
               selector: typeof args.selector === "string" ? args.selector : undefined,
@@ -1366,6 +1511,17 @@ export class BrowserEngine {
               button: "left",
               clickCount: 1,
             });
+            // Explicitly focus the target element so typing works reliably even on unmounted/occluded views
+            await this.evalInPage(
+              tab,
+              `(() => {
+                const el = document.querySelector(${JSON.stringify(targetSelector)});
+                if (el && typeof el.focus === 'function') {
+                  el.focus({ preventScroll: true });
+                }
+              })()`,
+              false
+            );
           }
 
           if (args.clear) {
@@ -1619,6 +1775,7 @@ export class BrowserEngine {
 
         case "browser_get_network_logs": {
           const tab = this.resolveTab(tabId, mode);
+          await this.ensureDebugger(tab).catch(() => {});
           const limit = typeof args.limit === "number" ? args.limit : 50;
           return {
             ok: true,

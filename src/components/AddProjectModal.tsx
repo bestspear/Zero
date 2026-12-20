@@ -14,12 +14,14 @@ export const AddProjectModal: React.FC = () => {
   const [name, setName] = useState("");
   const [folderPath, setFolderPath] = useState("");
   const [useDefault, setUseDefault] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (open) {
       setName("");
       setFolderPath("");
       setUseDefault(true);
+      setSubmitting(false);
     }
   }, [open]);
 
@@ -52,17 +54,22 @@ export const AddProjectModal: React.FC = () => {
     }
   };
 
-  const canSubmit = useDefault || Boolean(folderPath.trim());
+  const canSubmit = !submitting && (useDefault || Boolean(folderPath.trim()));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canSubmit) return;
-    await addProject({
-      name: name.trim() || undefined,
-      path: useDefault ? undefined : folderPath.trim(),
-      useDefault,
-    });
-    setOpen(false);
+    setSubmitting(true);
+    try {
+      await addProject({
+        name: name.trim() || undefined,
+        path: useDefault ? undefined : folderPath.trim(),
+        useDefault,
+      });
+      setOpen(false);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (

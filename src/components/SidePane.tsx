@@ -96,6 +96,26 @@ function getTraceEventKey(ev: object): string {
   return `trace-${id}`;
 }
 
+function resolveRootConversationId(
+  sub: SubagentViewState,
+  subagentsById: Record<string, SubagentViewState>
+): string {
+  let cursor = sub.parentConversationId;
+  const visited = new Set<string>([sub.id]);
+  while (cursor && subagentsById[cursor] && !visited.has(cursor)) {
+    visited.add(cursor);
+    cursor = subagentsById[cursor].parentConversationId;
+  }
+  return cursor;
+}
+
+function isSubagentWaitingApproval(sub: SubagentViewState): boolean {
+  const msg = sub.messages[0];
+  if (!msg) return false;
+  if (msg.status === "waiting_approval") return true;
+  return msg.blocks.some((b) => b.kind === "approval" && b.status === "pending");
+}
+
 const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) => {
   const locale = useAppStore((s) => s.locale);
   const isZh = locale === "zh-CN";
@@ -117,7 +137,11 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
   const subagents: SubagentViewState[] = useMemo(
     () =>
       Object.values(subagentsById)
-        .filter((s) => !activeConversationId || s.parentConversationId === activeConversationId)
+        .filter(
+          (s) =>
+            !activeConversationId ||
+            resolveRootConversationId(s, subagentsById) === activeConversationId
+        )
         .sort((a, b) => {
           if (a.status === "running" && b.status !== "running") return -1;
           if (b.status === "running" && a.status !== "running") return 1;
@@ -128,7 +152,10 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
 
   const preferredSubagentId = tabSubagentId || activeSubagentId;
   const activeSub =
-    subagents.find((s) => s.id === preferredSubagentId) ?? subagents[0] ?? null;
+    subagents.find((s) => s.id === preferredSubagentId) ??
+    (preferredSubagentId ? subagentsById[preferredSubagentId] : undefined) ??
+    subagents[0] ??
+    null;
 
   const hasRunning = subagents.some((s) => s.status === "running");
 
@@ -205,22 +232,29 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
     );
   }
 
-  const statusMeta = (status: SubagentViewState["status"]) => {
-    if (status === "running") {
+  const statusMeta = (sub: SubagentViewState) => {
+    if (sub.status === "running" && isSubagentWaitingApproval(sub)) {
+      return {
+        dot: "bg-amber-400 animate-pulse",
+        label: isZh ? "待审批" : "Needs approval",
+        badge: "bg-amber-500/15 text-amber-400",
+      };
+    }
+    if (sub.status === "running") {
       return {
         dot: "bg-emerald-400 animate-pulse",
         label: isZh ? "运行中" : "Running",
         badge: "bg-emerald-500/15 text-emerald-400",
       };
     }
-    if (status === "completed") {
+    if (sub.status === "completed") {
       return {
         dot: "bg-emerald-400",
         label: isZh ? "已完成" : "Completed",
         badge: "bg-[var(--bg-subtle)] text-[var(--text-secondary)]",
       };
     }
-    if (status === "failed") {
+    if (sub.status === "failed") {
       return {
         dot: "bg-rose-400",
         label: isZh ? "失败" : "Failed",
@@ -243,7 +277,7 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
       >
         {subagents.map((sub) => {
           const selected = sub.id === activeSub?.id;
-          const sm = statusMeta(sub.status);
+          const sm = statusMeta(sub);
           const endTime = sub.status === "running" ? nowTick : sub.updatedAt;
           return (
             <button
@@ -277,10 +311,10 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
                 </span>
                 <span
                   className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                    statusMeta(activeSub.status).badge
+                    statusMeta(activeSub).badge
                   }`}
                 >
-                  {statusMeta(activeSub.status).label}
+                  {statusMeta(activeSub).label}
                 </span>
               </div>
 
@@ -471,9 +505,13 @@ const ArtifactsTab: React.FC = () => {
   }
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(active.content).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
+    try {
+      await navigator.clipboard.writeText(active.content);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    } catch {
+      // ignore clipboard denial without showing false confirmation
+    }
   };
 
   return (
@@ -1113,6 +1151,9 @@ const TraceTab: React.FC = () => {
   const t = useI18n();
   const locale = useAppStore((s) => s.locale);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
+  const activeConvStatus = useAppStore(
+    (s) => s.conversations.find((c) => c.id === s.activeConversationId)?.status ?? "idle"
+  );
   const contextBreakdown = useAppStore(
     (s) => s.contextByConversation[activeConversationId] ?? null
   );
@@ -1121,6 +1162,7 @@ const TraceTab: React.FC = () => {
   const clearEventTrace = useAppStore((s) => s.clearEventTrace);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const isZh = locale === "zh-CN";
+  const isBusy = activeConvStatus !== "idle";
 
   return (
     <div className="flex h-full flex-col">
@@ -1139,8 +1181,16 @@ const TraceTab: React.FC = () => {
               </span>
               <button
                 type="button"
+                disabled={isBusy}
+                title={
+                  isBusy
+                    ? isZh
+                      ? "任务运行中暂不可手动压缩"
+                      : "Cannot compact while agent is running"
+                    : undefined
+                }
                 onClick={() => void compactActiveSession()}
-                className="rounded border border-[var(--border-strong)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="rounded border border-[var(--border-strong)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {isZh ? "压缩" : "Compact"}
               </button>
@@ -1329,7 +1379,7 @@ const LauncherTabView: React.FC = () => {
   const convSubagents = useMemo(
     () =>
       Object.values(subagentsById)
-        .filter((s) => s.parentConversationId === activeConversationId)
+        .filter((s) => resolveRootConversationId(s, subagentsById) === activeConversationId)
         .sort((a, b) => {
           if (a.status === "running" && b.status !== "running") return -1;
           if (b.status === "running" && a.status !== "running") return 1;
@@ -1857,7 +1907,9 @@ export const SidePane: React.FC = () => {
         return subagentsById[tab.subagentId]?.status === "running";
       }
       return Object.values(subagentsById).some(
-        (s) => s.parentConversationId === activeConversationId && s.status === "running"
+        (s) =>
+          resolveRootConversationId(s, subagentsById) === activeConversationId &&
+          s.status === "running"
       );
     }
     return false;

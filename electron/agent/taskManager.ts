@@ -60,9 +60,26 @@ export class TaskManager {
   private tasks = new Map<string, InternalTask>();
   private onUnconsumedCallback: UnconsumedCallbackHandler;
   private changeListeners = new Set<() => void>();
+  private sessionWakeups = new Map<string, Set<() => void>>();
 
   constructor(onUnconsumedCallback: UnconsumedCallbackHandler) {
     this.onUnconsumedCallback = onUnconsumedCallback;
+  }
+
+  /**
+   * Wakes any active `waitForTasks` call belonging to `sessionId` so mid-run user
+   * interjections detach immediately WITHOUT killing running background tasks.
+   */
+  notifySessionInterjection(sessionId: string) {
+    const listeners = this.sessionWakeups.get(sessionId);
+    if (!listeners || listeners.size === 0) return;
+    for (const wake of Array.from(listeners)) {
+      try {
+        wake();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   onChange(listener: () => void): () => void {
@@ -410,6 +427,7 @@ export class TaskManager {
   }): Promise<{
     timedOut: boolean;
     aborted: boolean;
+    interjected: boolean;
     completed: TrackedTaskSnapshot[];
     stillRunning: TrackedTaskSnapshot[];
     missing: string[];
@@ -445,13 +463,21 @@ export class TaskManager {
     }
 
     if (matched.length === 0) {
-      return { timedOut: false, aborted: false, completed: [], stillRunning: [], missing };
+      return {
+        timedOut: false,
+        aborted: false,
+        interjected: false,
+        completed: [],
+        stillRunning: [],
+        missing,
+      };
     }
 
     if (params.signal?.aborted) {
       return {
         timedOut: false,
         aborted: true,
+        interjected: false,
         completed: [],
         stillRunning: matched.filter((t) => t.status === "running").map((t) => this.toSnapshot(t)),
         missing,
@@ -473,6 +499,7 @@ export class TaskManager {
       return {
         timedOut: false,
         aborted: false,
+        interjected: false,
         completed: matched.filter((t) => t.status !== "running").map((t) => this.toSnapshot(t)),
         stillRunning: matched.filter((t) => t.status === "running").map((t) => this.toSnapshot(t)),
         missing,
@@ -487,6 +514,7 @@ export class TaskManager {
 
     let timedOut = false;
     let aborted = false;
+    let interjected = false;
 
     const waiter =
       mode === "any"
@@ -496,16 +524,29 @@ export class TaskManager {
     try {
       await new Promise<void>((resolve) => {
         let settled = false;
+        const wakeSet =
+          this.sessionWakeups.get(params.callbackSessionId) ?? new Set<() => void>();
+        this.sessionWakeups.set(params.callbackSessionId, wakeSet);
+
         const done = () => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
           params.signal?.removeEventListener("abort", onAbort);
+          wakeSet.delete(onInterject);
+          if (wakeSet.size === 0) {
+            this.sessionWakeups.delete(params.callbackSessionId);
+          }
           resolve();
         };
 
         const onAbort = () => {
           aborted = true;
+          done();
+        };
+
+        const onInterject = () => {
+          interjected = true;
           done();
         };
 
@@ -520,6 +561,7 @@ export class TaskManager {
           done();
           return;
         }
+        wakeSet.add(onInterject);
         params.signal?.addEventListener("abort", onAbort, { once: true });
         void waiter.then(done);
       });
@@ -538,6 +580,7 @@ export class TaskManager {
     return {
       timedOut,
       aborted,
+      interjected,
       completed: matched.filter((t) => t.status !== "running").map((t) => this.toSnapshot(t)),
       stillRunning: matched.filter((t) => t.status === "running").map((t) => this.toSnapshot(t)),
       missing,

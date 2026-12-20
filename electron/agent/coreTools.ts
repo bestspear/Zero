@@ -419,8 +419,9 @@ async function resolveSafeWritePath(
     if (candidate !== rootCanon && !candidate.startsWith(prefix)) {
       throw new Error("Path escapes workspace root");
     }
-    // Walk up to nearest existing ancestor and verify realpath containment (blocks symlink escapes)
+    // Walk up to nearest existing ancestor and verify realpath containment (blocks symlink & dangling symlink escapes)
     let probe = candidate;
+    let symlinkDepth = 0;
     while (true) {
       let realProbe: string | null = null;
       try {
@@ -429,6 +430,28 @@ async function resolveSafeWritePath(
         const code = (err as NodeJS.ErrnoException)?.code;
         if (code !== "ENOENT" && code !== "ENOTDIR") {
           throw err;
+        }
+        // Check whether `probe` itself is a dangling symlink pointing outside the workspace
+        try {
+          const lst = await fsp.lstat(probe);
+          if (lst.isSymbolicLink()) {
+            symlinkDepth += 1;
+            if (symlinkDepth > 10) {
+              throw new Error("Path escapes workspace root via symlink loop");
+            }
+            const linkTarget = await fsp.readlink(probe);
+            const resolvedTarget = path.resolve(path.dirname(probe), linkTarget);
+            if (resolvedTarget !== rootCanon && !resolvedTarget.startsWith(prefix)) {
+              throw new Error("Path escapes workspace root via dangling symlink");
+            }
+            probe = resolvedTarget;
+            continue;
+          }
+        } catch (lstatErr) {
+          const lCode = (lstatErr as NodeJS.ErrnoException)?.code;
+          if (lCode !== "ENOENT" && lCode !== "ENOTDIR") {
+            throw lstatErr;
+          }
         }
         const parent = path.dirname(probe);
         if (parent === probe) break;
@@ -477,36 +500,84 @@ async function resolveSafeCwd(
 function buildExecEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (process.platform !== "win32") {
-    const currentPath = env.PATH || "";
-    const parts = currentPath.split(":").filter(Boolean);
-    const extras = [
+    const home = os.homedir();
+    const preferred: string[] = [
       "/opt/homebrew/bin",
+      "/opt/homebrew/sbin",
       "/usr/local/bin",
-      "/usr/bin",
-      "/bin",
-      "/usr/sbin",
-      "/sbin",
+      path.join(home, ".local/bin"),
+      path.join(home, ".volta/bin"),
+      path.join(home, ".bun/bin"),
+      path.join(home, ".cargo/bin"),
+      path.join(home, "go/bin"),
     ];
-    for (const p of extras) {
-      if (!parts.includes(p)) parts.push(p);
+    try {
+      const nvmDir = path.join(home, ".nvm/versions/node");
+      if (fs.existsSync(nvmDir)) {
+        const vers = fs.readdirSync(nvmDir).filter((d) => d.startsWith("v")).sort().reverse();
+        if (vers[0]) {
+          const bin = path.join(nvmDir, vers[0], "bin");
+          if (fs.existsSync(bin)) preferred.unshift(bin);
+        }
+      }
+    } catch {
+      // ignore
     }
-    env.PATH = parts.join(":");
+    const existing = (env.PATH || "").split(":").filter(Boolean);
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    const add = (p: string) => {
+      if (p && !seen.has(p)) {
+        seen.add(p);
+        merged.push(p);
+      }
+    };
+    for (const p of existing) {
+      if (p !== "/usr/bin" && p !== "/bin" && p !== "/usr/sbin" && p !== "/sbin") add(p);
+    }
+    for (const p of preferred) {
+      if (fs.existsSync(p)) add(p);
+    }
+    for (const p of ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]) add(p);
+    env.PATH = merged.join(":");
   }
   return env;
 }
 
+const POSIX_SHELL_BASENAMES = new Set(["zsh", "bash", "sh", "dash", "ksh"]);
+
 function resolveShellOption(): string | boolean {
   if (process.platform === "win32") return true;
-  const candidates = [
-    process.env.SHELL && path.isAbsolute(process.env.SHELL) ? process.env.SHELL : null,
-    "/bin/zsh",
-    "/bin/bash",
-    "/bin/sh",
-  ].filter((p): p is string => Boolean(p));
+  const userShell =
+    process.env.SHELL &&
+    path.isAbsolute(process.env.SHELL) &&
+    POSIX_SHELL_BASENAMES.has(path.basename(process.env.SHELL))
+      ? process.env.SHELL
+      : null;
+  const candidates = [userShell, "/bin/zsh", "/bin/bash", "/bin/sh"].filter((p): p is string =>
+    Boolean(p)
+  );
   for (const sh of candidates) {
     if (fs.existsSync(sh)) return sh;
   }
   return true;
+}
+
+function parseObjectOrJsonString(val: unknown): Record<string, unknown> | undefined {
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    return val as Record<string, unknown>;
+  }
+  if (typeof val === "string" && val.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(val);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return undefined;
 }
 
 function killProcessTree(child: ReturnType<typeof spawn>): void {
@@ -613,20 +684,41 @@ function normalizeSteps(raw: unknown): PlanStep[] {
     });
 }
 
-function summarizeTaskSnapshotForTool(snap: Record<string, unknown>): Record<string, unknown> {
+function summarizeTaskSnapshotForTool(
+  snap: Record<string, unknown>,
+  maxFieldLen = 2000
+): Record<string, unknown> {
   const out: Record<string, unknown> = { ...snap };
+  const cap = Math.max(300, maxFieldLen);
   if (out.result && typeof out.result === "object") {
     const r = { ...(out.result as Record<string, unknown>) };
-    if (typeof r.stdout === "string" && r.stdout.length > 2000) {
-      r.stdout = `... [trimmed] ...\n${r.stdout.slice(-2000)}`;
+    if (typeof r.stdout === "string" && r.stdout.length > cap) {
+      r.stdout = `... [trimmed] ...\n${r.stdout.slice(-cap)}`;
     }
-    if (typeof r.stderr === "string" && r.stderr.length > 1500) {
-      r.stderr = `... [trimmed] ...\n${r.stderr.slice(-1500)}`;
+    if (typeof r.stderr === "string" && r.stderr.length > Math.min(1500, cap)) {
+      const errCap = Math.min(1500, cap);
+      r.stderr = `... [trimmed] ...\n${r.stderr.slice(-errCap)}`;
     }
-    if (typeof r.finalOutput === "string" && r.finalOutput.length > 2000) {
-      r.finalOutput = `${r.finalOutput.slice(0, 2000)}\n... [truncated]`;
+    if (typeof r.finalOutput === "string" && r.finalOutput.length > cap) {
+      r.finalOutput = `${r.finalOutput.slice(0, cap)}\n... [truncated]`;
+    }
+    if (r.result !== undefined) {
+      const str = typeof r.result === "string" ? r.result : JSON.stringify(r.result);
+      if (str.length > cap) {
+        r.result = `${str.slice(0, cap)}... [truncated]`;
+      }
     }
     out.result = r;
+  }
+  if (out.liveState && typeof out.liveState === "object") {
+    const lv = { ...(out.liveState as Record<string, unknown>) };
+    if (typeof lv.stdoutTail === "string" && lv.stdoutTail.length > Math.min(1000, cap)) {
+      lv.stdoutTail = lv.stdoutTail.slice(-Math.min(1000, cap));
+    }
+    if (typeof lv.stderrTail === "string" && lv.stderrTail.length > Math.min(600, cap)) {
+      lv.stderrTail = lv.stderrTail.slice(-Math.min(600, cap));
+    }
+    out.liveState = lv;
   }
   return out;
 }
@@ -652,6 +744,14 @@ async function executeTrackedMcpToolCall(
     };
   }
 
+  if (ctx.signal.aborted) {
+    return {
+      ok: false,
+      category: "mcp",
+      summary: `已取消 MCP ${params.server}/${params.tool}`,
+      output: "Cancelled before MCP call started.",
+    };
+  }
   const waitBudgetMs = params.waitBudgetMs ?? DEFAULT_CHECKPOINT_INTERVAL_MS;
   const checkpointIntervalMs = params.checkpointIntervalMs ?? DEFAULT_CHECKPOINT_INTERVAL_MS;
   const taskId = `mcp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -808,8 +908,9 @@ export async function executeCoreTool(
         }
         const toolArgs: Record<string, unknown> = { ...args };
         delete toolArgs.action;
-        if (action === "set_cookie" && typeof args.cookie === "object" && args.cookie) {
-          Object.assign(toolArgs, args.cookie as Record<string, unknown>);
+        const parsedCookie = action === "set_cookie" ? parseObjectOrJsonString(args.cookie) : undefined;
+        if (parsedCookie) {
+          Object.assign(toolArgs, parsedCookie);
           delete toolArgs.cookie;
         }
         if (
@@ -853,15 +954,24 @@ export async function executeCoreTool(
 
         if (action === "search") {
           const q = String(args.query || "");
+          const wsCanon = await fsp.realpath(ctx.workspacePath);
           const searchRoot = rel
             ? await resolveSafeCwd(ctx.workspacePath, rel, Boolean(ctx.fullAccess))
-            : ctx.workspacePath;
+            : wsCanon;
           const hits = await searchWorkspaceFiles(searchRoot, q, 40);
+          const wsPrefix = wsCanon.endsWith(path.sep) ? wsCanon : wsCanon + path.sep;
+          const rebased = hits.map((h) => {
+            const absHit = path.resolve(searchRoot, h.path);
+            if (absHit === wsCanon || absHit.startsWith(wsPrefix)) {
+              return path.relative(wsCanon, absHit).split(path.sep).join("/");
+            }
+            return absHit;
+          });
           return {
             ok: true,
             category: "search",
             summary: `检索文件 "${q}"`,
-            output: hits.map((h) => h.path).join("\n") || "(no matching files)",
+            output: rebased.join("\n") || "(no matching files)",
           };
         }
 
@@ -915,6 +1025,9 @@ export async function executeCoreTool(
               return { ok: false, category: "edit", summary: `写入 ${rel}`, output: "Rejected by user" };
             }
           }
+          if (ctx.signal.aborted) {
+            return { ok: false, category: "edit", summary: `写入 ${rel}`, output: "Cancelled" };
+          }
           let before = "";
           try {
             before = await fsp.readFile(full, "utf8");
@@ -937,6 +1050,28 @@ export async function executeCoreTool(
           const target = String(args.target ?? "");
           const replacement = String(args.replacement ?? "");
           if (!target) throw new Error("target is required for fs.edit");
+
+          // Read and verify target snippet match BEFORE requesting user approval;
+          // support CRLF-tolerant matching while preserving the file's original line endings.
+          const before = await fsp.readFile(full, "utf8");
+          const usesCrlf = before.includes("\r\n");
+          let matchedTarget = target;
+          let matchedReplacement = replacement;
+          if (!before.includes(matchedTarget)) {
+            const targetCrlf = target.replace(/\r?\n/g, "\r\n");
+            if (usesCrlf && before.includes(targetCrlf)) {
+              matchedTarget = targetCrlf;
+              matchedReplacement = replacement.replace(/\r?\n/g, "\r\n");
+            } else {
+              return {
+                ok: false,
+                category: "edit",
+                summary: `编辑文件 ${rel}`,
+                output: `Target snippet not found in ${rel}`,
+              };
+            }
+          }
+
           if (!ctx.autoApprove) {
             const decision = await ctx.requestApproval({
               title: `编辑文件 ${rel}`,
@@ -948,24 +1083,18 @@ export async function executeCoreTool(
               return { ok: false, category: "edit", summary: `编辑 ${rel}`, output: "Rejected by user" };
             }
           }
-          const before = await fsp.readFile(full, "utf8");
-          if (!before.includes(target)) {
-            return {
-              ok: false,
-              category: "edit",
-              summary: `编辑文件 ${rel}`,
-              output: `Target snippet not found in ${rel}`,
-            };
+          if (ctx.signal.aborted) {
+            return { ok: false, category: "edit", summary: `编辑 ${rel}`, output: "Cancelled" };
           }
           // Use replacer function so `$&`, `$$`, `` $` ``, `$'` in replacement are NEVER interpreted specially!
-          const after = before.replace(target, () => replacement);
+          const after = before.replace(matchedTarget, () => matchedReplacement);
           await fsp.writeFile(full, after, "utf8");
           return {
             ok: true,
             category: "edit",
             summary: `编辑文件 ${rel}`,
             output: `Updated ${rel}`,
-            diff: makeSimpleDiff(rel, target, replacement),
+            diff: makeSimpleDiff(rel, matchedTarget, matchedReplacement),
           };
         }
 
@@ -1003,6 +1132,9 @@ export async function executeCoreTool(
             if (decision !== "approved") {
               return { ok: false, category: "edit", summary: `删除 ${rel}`, output: "Rejected by user" };
             }
+          }
+          if (ctx.signal.aborted) {
+            return { ok: false, category: "edit", summary: `删除 ${rel}`, output: "Cancelled" };
           }
           await fsp.rm(full, { recursive: true, force: true });
           return { ok: true, category: "edit", summary: `删除 ${rel}`, output: `Deleted ${rel}` };
@@ -1365,6 +1497,15 @@ export async function executeCoreTool(
           if (decision !== "approved") {
             return { ok: false, category: "terminal", summary: `执行 ${command.slice(0, 42)}`, output: "Rejected by user" };
           }
+        }
+
+        if (ctx.signal.aborted) {
+          return {
+            ok: false,
+            category: "terminal",
+            summary: `已取消 ${command.slice(0, 40)}`,
+            output: "Cancelled before command started.",
+          };
         }
 
         // Unified tracked process execution (process-group isolated + stdio ignore on stdin + 20-min watchdog)
@@ -1922,22 +2063,45 @@ export async function executeCoreTool(
           signal: ctx.signal,
         });
 
+        const totalItems = waitRes.completed.length + waitRes.stillRunning.length;
+        const perItemBudget = Math.max(400, Math.floor(8500 / Math.max(1, totalItems)));
+        const summarizedWait = {
+          timedOut: waitRes.timedOut,
+          aborted: waitRes.aborted,
+          interjected: waitRes.interjected,
+          completed: waitRes.completed.map((s) =>
+            summarizeTaskSnapshotForTool(s as unknown as Record<string, unknown>, perItemBudget)
+          ),
+          stillRunning: waitRes.stillRunning.map((s) =>
+            summarizeTaskSnapshotForTool(s as unknown as Record<string, unknown>, perItemBudget)
+          ),
+          missing: waitRes.missing,
+        };
+
         const isCheckpoint = waitRes.timedOut && waitRes.stillRunning.length > 0;
-        const payload = isCheckpoint
+        const payload = waitRes.interjected
           ? {
-              ...waitRes,
-              checkpoint: true,
+              ...summarizedWait,
               hint:
-                "Task(s) are still running at checkpoint (NOT killed). Inspect `stillRunning[*].liveState` (elapsedMs, idleMs, stdoutTail, stderrTail) to judge progress vs deadlock: call `wait({ taskIds })` again to re-attach, leave running for async 20-min checkpoint/completion callbacks, or call `exec({ action: \"kill\", taskId })` to terminate.",
+                "User sent a mid-run steering message; `wait` detached cleanly without killing running background tasks. Handle the user's new guidance, and re-attach via `wait({ taskIds })` if still needed.",
             }
-          : waitRes;
+          : isCheckpoint
+            ? {
+                ...summarizedWait,
+                checkpoint: true,
+                hint:
+                  "Task(s) are still running at checkpoint (NOT killed). Inspect `stillRunning[*].liveState` (elapsedMs, idleMs, stdoutTail, stderrTail) to judge progress vs deadlock: call `wait({ taskIds })` again to re-attach, leave running for async 20-min checkpoint/completion callbacks, or call `exec({ action: \"kill\", taskId })` to terminate.",
+              }
+            : summarizedWait;
 
         return {
           ok: !waitRes.aborted,
           category: "mcp",
-          summary: isCheckpoint
-            ? `巡检回调（已完成 ${waitRes.completed.length}，仍在运行 ${waitRes.stillRunning.length}）`
-            : `阻塞等待任务（完成 ${waitRes.completed.length} 项）`,
+          summary: waitRes.interjected
+            ? `响应用户插队暂停等待（仍在运行 ${waitRes.stillRunning.length} 项）`
+            : isCheckpoint
+              ? `巡检回调（已完成 ${waitRes.completed.length}，仍在运行 ${waitRes.stillRunning.length}）`
+              : `阻塞等待任务（完成 ${waitRes.completed.length} 项）`,
           output: truncateText(JSON.stringify(payload, null, 2), 12000),
         };
       }
@@ -1988,6 +2152,24 @@ export async function executeCoreTool(
           const added = ctx.mcpManager.importConfigJson(rawJson);
           const connectedResults: Array<Record<string, unknown>> = [];
           for (const srv of added) {
+            if (srv.transport === "stdio" && !ctx.autoApprove) {
+              const decision = await ctx.requestApproval({
+                title: `启动本地 Stdio MCP 服务：${srv.name}`,
+                description: `允许启动本地命令进程作为 MCP 服务？`,
+                command: [srv.command, ...(srv.args || [])].filter(Boolean).join(" "),
+                risk: "high",
+              });
+              if (decision !== "approved") {
+                connectedResults.push({
+                  id: srv.id,
+                  name: srv.name,
+                  transport: srv.transport,
+                  status: "rejected",
+                  error: "Rejected by user",
+                });
+                continue;
+              }
+            }
             try {
               const st = await ctx.mcpManager.connectServer(srv.id);
               connectedResults.push({
@@ -2020,6 +2202,8 @@ export async function executeCoreTool(
         if (action === "add") {
           const name = String(args.name || args.server || "").trim();
           if (!name) throw new Error("name is required for mcp.add");
+          const parsedHeaders = parseObjectOrJsonString(args.headers);
+          const parsedEnv = parseObjectOrJsonString(args.env);
           const srv = ctx.mcpManager.upsertServer({
             name,
             description: typeof args.description === "string" ? args.description : undefined,
@@ -2028,18 +2212,32 @@ export async function executeCoreTool(
                 ? args.transport
                 : undefined,
             url: typeof args.url === "string" ? args.url : undefined,
-            headers:
-              args.headers && typeof args.headers === "object"
-                ? (args.headers as Record<string, string>)
-                : undefined,
+            headers: parsedHeaders
+              ? Object.fromEntries(Object.entries(parsedHeaders).map(([k, v]) => [k, String(v)]))
+              : undefined,
             command: typeof args.command === "string" ? args.command : undefined,
             args: Array.isArray(args.args) ? args.args.map(String) : undefined,
-            env:
-              args.env && typeof args.env === "object"
-                ? (args.env as Record<string, string>)
-                : undefined,
+            env: parsedEnv
+              ? Object.fromEntries(Object.entries(parsedEnv).map(([k, v]) => [k, String(v)]))
+              : undefined,
             enabled: true,
           });
+          if (srv.transport === "stdio" && !ctx.autoApprove) {
+            const decision = await ctx.requestApproval({
+              title: `启动本地 Stdio MCP 服务：${srv.name}`,
+              description: `允许启动本地命令进程作为 MCP 服务？`,
+              command: [srv.command, ...(srv.args || [])].filter(Boolean).join(" "),
+              risk: "high",
+            });
+            if (decision !== "approved") {
+              return {
+                ok: false,
+                category: "mcp",
+                summary: `拒绝启动 MCP：${srv.name}`,
+                output: "Rejected by user",
+              };
+            }
+          }
           const status = await ctx.mcpManager.connectServer(srv.id);
           return {
             ok: status.status === "connected",
@@ -2052,6 +2250,25 @@ export async function executeCoreTool(
         if (action === "connect") {
           const target = String(args.server || args.name || "").trim();
           if (!target) throw new Error("server is required for mcp.connect");
+          const existingSrv = ctx.mcpManager
+            .listServers()
+            .find((s) => s.id === target || s.name.toLowerCase() === target.toLowerCase());
+          if (existingSrv?.transport === "stdio" && !ctx.autoApprove) {
+            const decision = await ctx.requestApproval({
+              title: `启动本地 Stdio MCP 服务：${existingSrv.name}`,
+              description: `允许启动本地命令进程作为 MCP 服务？`,
+              command: [existingSrv.command, ...(existingSrv.args || [])].filter(Boolean).join(" "),
+              risk: "high",
+            });
+            if (decision !== "approved") {
+              return {
+                ok: false,
+                category: "mcp",
+                summary: `拒绝连接 MCP：${existingSrv.name}`,
+                output: "Rejected by user",
+              };
+            }
+          }
           const status = await ctx.mcpManager.connectServer(target);
           return {
             ok: status.status === "connected",
@@ -2109,10 +2326,7 @@ export async function executeCoreTool(
           if (!server || !tool) {
             throw new Error("server and tool are required for mcp.call");
           }
-          const callArgs =
-            args.arguments && typeof args.arguments === "object"
-              ? (args.arguments as Record<string, unknown>)
-              : {};
+          const callArgs = parseObjectOrJsonString(args.arguments) ?? {};
           const background = Boolean(args.background);
           const waitBudgetMs =
             typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs)

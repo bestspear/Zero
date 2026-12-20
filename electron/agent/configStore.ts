@@ -309,7 +309,9 @@ export class ConfigStore {
     const modId = override?.modelId || this.config.activeModelId;
 
     let prov = provId
-      ? this.config.providers.find((p) => p.id === provId && p.enabled)
+      ? this.config.providers.find(
+          (p) => p.id === provId && p.enabled && p.models.some((m) => m.enabled)
+        )
       : undefined;
 
     // If modelId was explicitly requested WITHOUT an explicit providerId (or that provider is gone),

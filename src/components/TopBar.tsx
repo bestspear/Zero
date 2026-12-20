@@ -113,9 +113,8 @@ export const TopBar: React.FC = () => {
         </button>
       </div>
 
-      {/* Center: Live Focus Status Pill + Quick Stop */}
-      {(activeConv?.liveFocus ||
-        activeConv?.status === "running" ||
+      {/* Center: Live Focus Status Pill + Quick Stop (only when actually running or waiting_approval) */}
+      {(activeConv?.status === "running" ||
         activeConv?.status === "waiting_approval") && (
         <div className="no-drag hidden max-w-[340px] shrink-0 items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] py-0.5 pr-1 pl-2.5 text-[11.5px] text-[var(--text-secondary)] sm:flex">
           {activeConv?.status === "waiting_approval" ? (
