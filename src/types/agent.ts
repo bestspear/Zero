@@ -197,6 +197,8 @@ export interface Conversation {
   pinned: boolean;
   createdAt: number;
   updatedAt: number;
+  /** Timestamp of the user's latest prompt/input (drives stable sidebar ordering, never jumps on model replies) */
+  lastUserInputAt?: number;
   messages: TimelineMessage[];
   status: "idle" | "running" | "waiting_approval";
   liveFocus?: string;

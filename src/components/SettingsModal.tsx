@@ -162,8 +162,8 @@ export const SettingsModal: React.FC = () => {
   const [provSaved, setProvSaved] = useState(false);
 
   // Context & Constraints tab state
-  const [contextWindowTokens, setContextWindowTokens] = useState(64000);
-  const [contextWindowDraft, setContextWindowDraft] = useState("64000");
+  const [contextWindowTokens, setContextWindowTokens] = useState(200_000);
+  const [contextWindowDraft, setContextWindowDraft] = useState("200000");
   const [compactionThreshold, setCompactionThreshold] = useState(0.78);
   const [maxOutputTokens, setMaxOutputTokens] = useState(4096);
   const [maxOutputDraft, setMaxOutputDraft] = useState("4096");
@@ -440,7 +440,7 @@ export const SettingsModal: React.FC = () => {
     const parsedCtx = Number(contextWindowDraft);
     const clampedCtx = Math.min(
       MAX_CONTEXT_TOKENS,
-      Math.max(4096, Number.isFinite(parsedCtx) && parsedCtx > 0 ? Math.round(parsedCtx) : contextWindowTokens || 64000)
+      Math.max(4096, Number.isFinite(parsedCtx) && parsedCtx > 0 ? Math.round(parsedCtx) : contextWindowTokens || 200_000)
     );
     const parsedMaxOut = Number(maxOutputDraft);
     const clampedMaxOut = Math.min(
@@ -1071,7 +1071,7 @@ export const SettingsModal: React.FC = () => {
                       const val = Number(contextWindowDraft);
                       const clamped = Math.min(
                         MAX_CONTEXT_TOKENS,
-                        Math.max(4096, Number.isFinite(val) && val > 0 ? Math.round(val) : 64000)
+                        Math.max(4096, Number.isFinite(val) && val > 0 ? Math.round(val) : 200_000)
                       );
                       setContextWindowTokens(clamped);
                       setContextWindowDraft(String(clamped));

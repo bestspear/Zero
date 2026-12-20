@@ -46,7 +46,7 @@ const DEFAULT_AGENT_CONFIG: AgentConfig = {
   providers: [],
   activeProviderId: null,
   activeModelId: null,
-  contextWindowTokens: 64000,
+  contextWindowTokens: 200_000,
   compactionThreshold: 0.78,
   maxOutputTokens: 4096,
   temperature: 0.2,

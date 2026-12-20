@@ -34,6 +34,16 @@ const MODE_ICONS: Record<AgentMode, React.FC<{ className?: string }>> = {
   auto: Compass,
 };
 
+const MODEL_CTX_PRESETS = [100_000, 200_000, 400_000, 512_000, 1_000_000] as const;
+
+function formatCtxSize(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
+  }
+  return `${Math.round(tokens / 1000)}K`;
+}
+
 export const Composer: React.FC = () => {
   const t = useI18n();
   const locale = useAppStore((s) => s.locale);
@@ -45,6 +55,7 @@ export const Composer: React.FC = () => {
   const agentConfig = useAppStore((s) => s.agentConfig);
   const updateAgentConfig = useAppStore((s) => s.updateAgentConfig);
   const setConversationModel = useAppStore((s) => s.setConversationModel);
+  const setModelContextWindow = useAppStore((s) => s.setModelContextWindow);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const workspace = useAppStore((s) => s.workspace);
   const sendPrompt = useAppStore((s) => s.sendPrompt);
@@ -114,6 +125,7 @@ export const Composer: React.FC = () => {
   const [openMenu, setOpenMenu] = useState<"mode" | "permission" | "thinking" | "model" | null>(
     null
   );
+  const [editingModelCtxKey, setEditingModelCtxKey] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   useEffect(() => {
@@ -201,6 +213,9 @@ export const Composer: React.FC = () => {
   }, [mentionQuery, workspace.path, activeConversationId]);
 
   useEffect(() => {
+    if (openMenu !== "model") {
+      setEditingModelCtxKey(null);
+    }
     if (!openMenu) return;
     const close = () => setOpenMenu(null);
     window.addEventListener("click", close);
@@ -1054,9 +1069,9 @@ export const Composer: React.FC = () => {
               {openMenu === "model" && (
                 <div
                   style={{ boxShadow: "var(--shadow-popover)" }}
-                  className="absolute right-2 bottom-full z-30 mb-1.5 w-72 max-w-[calc(100%-1rem)] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
+                  className="absolute right-2 bottom-full z-30 mb-1.5 w-80 max-w-[calc(100%-1rem)] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
                 >
-                  <div className="max-h-72 overflow-y-auto p-1">
+                  <div className="max-h-80 overflow-y-auto p-1">
                     {enabledProviderGroups.length === 0 ? (
                       <div className="px-3 py-4 text-center text-[12px] text-[var(--text-muted)]">
                         {isZh
@@ -1064,52 +1079,147 @@ export const Composer: React.FC = () => {
                           : "No models loaded yet. Add a provider first."}
                       </div>
                     ) : (
-                      enabledProviderGroups.map(({ provider, models }) => (
-                        <div key={provider.id} className="mb-1 last:mb-0">
-                          <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-                            {provider.name}
+                      (() => {
+                        const defaultCtx = agentConfig?.contextWindowTokens || 200_000;
+                        const defaultCtxLabel = formatCtxSize(defaultCtx);
+                        return enabledProviderGroups.map(({ provider, models }) => (
+                          <div key={provider.id} className="mb-1 last:mb-0">
+                            <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+                              {provider.name}
+                            </div>
+                            {models.map((m) => {
+                              const modelKey = `${provider.id}:${m.id}`;
+                              const selected =
+                                activeModelDisplay?.providerId === provider.id &&
+                                activeModelDisplay?.modelId === m.id;
+                              const isCustomCtx = typeof m.contextWindowTokens === "number";
+                              const isEditingCtx = editingModelCtxKey === modelKey;
+                              return (
+                                <div key={modelKey} className="mb-0.5 last:mb-0">
+                                  <div
+                                    className={`flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-[12px] transition ${
+                                      selected
+                                        ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+                                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (activeConversationId) {
+                                          void setConversationModel(
+                                            activeConversationId,
+                                            provider.id,
+                                            m.id
+                                          );
+                                        }
+                                        setOpenMenu(null);
+                                      }}
+                                      className="min-w-0 flex-1 truncate py-0.5 text-left font-mono"
+                                    >
+                                      {m.id}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setEditingModelCtxKey(isEditingCtx ? null : modelKey);
+                                      }}
+                                      title={
+                                        isZh
+                                          ? `设置 ${m.id} 的上下文大小（当前：${
+                                              isCustomCtx
+                                                ? formatCtxSize(m.contextWindowTokens!)
+                                                : `默认 ${defaultCtxLabel}`
+                                            }）`
+                                          : `Set context window for ${m.id} (current: ${
+                                              isCustomCtx
+                                                ? formatCtxSize(m.contextWindowTokens!)
+                                                : `Default ${defaultCtxLabel}`
+                                            })`
+                                      }
+                                      aria-label={
+                                        isZh
+                                          ? `设置 ${m.id} 上下文大小`
+                                          : `Set context window for ${m.id}`
+                                      }
+                                      className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[10px] transition ${
+                                        isEditingCtx
+                                          ? "bg-[var(--accent)] text-[var(--accent-fg)]"
+                                          : isCustomCtx
+                                            ? "border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                                            : "bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                                      }`}
+                                    >
+                                      {isCustomCtx
+                                        ? formatCtxSize(m.contextWindowTokens!)
+                                        : isZh
+                                          ? `默认 ${defaultCtxLabel}`
+                                          : `Default ${defaultCtxLabel}`}
+                                    </button>
+                                  </div>
+
+                                  {isEditingCtx && (
+                                    <div
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="mx-1 mt-1 mb-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] p-2"
+                                    >
+                                      <div className="mb-1.5 text-[10.5px] text-[var(--text-muted)]">
+                                        {isZh
+                                          ? "上下文大小（默认沿用设置项）"
+                                          : "Context window (default uses Settings)"}
+                                      </div>
+                                      <div className="flex flex-wrap gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            void setModelContextWindow(
+                                              provider.id,
+                                              m.id,
+                                              undefined
+                                            );
+                                            setEditingModelCtxKey(null);
+                                          }}
+                                          className={`rounded-md px-2 py-0.5 text-[10.5px] transition ${
+                                            !isCustomCtx
+                                              ? "bg-[var(--accent)] font-medium text-[var(--accent-fg)]"
+                                              : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                          }`}
+                                        >
+                                          {isZh
+                                            ? `默认 (${defaultCtxLabel})`
+                                            : `Default (${defaultCtxLabel})`}
+                                        </button>
+                                        {MODEL_CTX_PRESETS.map((preset) => (
+                                          <button
+                                            key={preset}
+                                            type="button"
+                                            onClick={() => {
+                                              void setModelContextWindow(
+                                                provider.id,
+                                                m.id,
+                                                preset
+                                              );
+                                              setEditingModelCtxKey(null);
+                                            }}
+                                            className={`rounded-md px-2 py-0.5 font-mono text-[10.5px] transition ${
+                                              m.contextWindowTokens === preset
+                                                ? "bg-[var(--accent)] font-medium text-[var(--accent-fg)]"
+                                                : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                            }`}
+                                          >
+                                            {formatCtxSize(preset)}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
                           </div>
-                          {models.map((m) => {
-                            const selected =
-                              activeModelDisplay?.providerId === provider.id &&
-                              activeModelDisplay?.modelId === m.id;
-                            return (
-                              <button
-                                key={`${provider.id}:${m.id}`}
-                                type="button"
-                                onClick={() => {
-                                  if (activeConversationId) {
-                                    void setConversationModel(
-                                      activeConversationId,
-                                      provider.id,
-                                      m.id
-                                    );
-                                  }
-                                  setOpenMenu(null);
-                                }}
-                                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition ${
-                                  selected
-                                    ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
-                                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                                }`}
-                              >
-                                <span className="truncate font-mono">{m.id}</span>
-                                {m.contextWindowTokens && (
-                                  <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-                                    {m.contextWindowTokens >= 1_000_000
-                                      ? `${
-                                          Number.isInteger(m.contextWindowTokens / 1_000_000)
-                                            ? m.contextWindowTokens / 1_000_000
-                                            : (m.contextWindowTokens / 1_000_000).toFixed(1)
-                                        }M`
-                                      : `${Math.round(m.contextWindowTokens / 1000)}K`}
-                                  </span>
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      ))
+                        ));
+                      })()
                     )}
                   </div>
 

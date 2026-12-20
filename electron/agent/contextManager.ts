@@ -576,7 +576,7 @@ export class ContextManager {
     const MAX_COMPACT_INPUT_CHARS = 120_000;
     const defaultMaxTokens = Math.max(
       4_000,
-      Math.floor((config.contextWindowTokens || 64_000) * 0.55)
+      Math.floor((config.contextWindowTokens || 200_000) * 0.55)
     );
     const maxCompactTokens =
       typeof options?.maxInputTokens === "number" && options.maxInputTokens > 0

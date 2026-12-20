@@ -533,41 +533,103 @@ function upsertSidePaneTab(
 export function resolveConversationModel(
   conv: Pick<Conversation, "providerId" | "modelId"> | undefined | null,
   config: AgentConfig | null
-): { providerId: string; providerName: string; modelId: string } | null {
+): {
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  contextWindowTokens?: number;
+  effectiveContextWindowTokens: number;
+} | null {
   if (!config) return null;
+  const defaultCtx = config.contextWindowTokens || 200_000;
+  const pack = (prov: ProviderConfig, mod: ConfiguredModel) => ({
+    providerId: prov.id,
+    providerName: prov.name,
+    modelId: mod.id,
+    contextWindowTokens: mod.contextWindowTokens,
+    effectiveContextWindowTokens: mod.contextWindowTokens || defaultCtx,
+  });
 
   if (conv?.providerId && conv?.modelId) {
     const prov = config.providers.find((p) => p.id === conv.providerId && p.enabled);
     const mod = prov?.models.find((m) => m.id === conv.modelId && m.enabled);
-    if (prov && mod) {
-      return { providerId: prov.id, providerName: prov.name, modelId: mod.id };
-    }
+    if (prov && mod) return pack(prov, mod);
   } else if (conv?.modelId) {
     const prov = config.providers.find(
       (p) => p.enabled && p.models.some((m) => m.id === conv.modelId && m.enabled)
     );
     const mod = prov?.models.find((m) => m.id === conv.modelId && m.enabled);
-    if (prov && mod) {
-      return { providerId: prov.id, providerName: prov.name, modelId: mod.id };
-    }
+    if (prov && mod) return pack(prov, mod);
   }
 
   if (config.activeProviderId && config.activeModelId) {
     const prov = config.providers.find((p) => p.id === config.activeProviderId && p.enabled);
     const mod = prov?.models.find((m) => m.id === config.activeModelId && m.enabled);
-    if (prov && mod) {
-      return { providerId: prov.id, providerName: prov.name, modelId: mod.id };
-    }
+    if (prov && mod) return pack(prov, mod);
   }
 
   for (const p of config.providers) {
     if (!p.enabled) continue;
     const first = p.models.find((m) => m.enabled);
-    if (first) {
-      return { providerId: p.id, providerName: p.name, modelId: first.id };
-    }
+    if (first) return pack(p, first);
   }
   return null;
+}
+
+/**
+ * Returns the timestamp of the user's most recent input in a conversation
+ * (falling back to the last user message's `createdAt`, then `createdAt`).
+ * Model replies, streaming tokens, tool callbacks, and run completions NEVER
+ * alter this value so the sidebar list stays rock-steady while agents work.
+ */
+export function getConversationUserOrderTime(
+  conv: Pick<Conversation, "lastUserInputAt" | "messages" | "createdAt">
+): number {
+  if (typeof conv.lastUserInputAt === "number" && Number.isFinite(conv.lastUserInputAt)) {
+    return conv.lastUserInputAt;
+  }
+  if (Array.isArray(conv.messages)) {
+    for (let i = conv.messages.length - 1; i >= 0; i--) {
+      const m = conv.messages[i];
+      if (m && m.role === "user" && typeof m.createdAt === "number" && Number.isFinite(m.createdAt)) {
+        return m.createdAt;
+      }
+    }
+  }
+  return typeof conv.createdAt === "number" && Number.isFinite(conv.createdAt) ? conv.createdAt : 0;
+}
+
+export function compareConversationsByUserInput(a: Conversation, b: Conversation): number {
+  const diff = getConversationUserOrderTime(b) - getConversationUserOrderTime(a);
+  if (diff !== 0) return diff;
+  const createdDiff = (b.createdAt || 0) - (a.createdAt || 0);
+  if (createdDiff !== 0) return createdDiff;
+  return a.id.localeCompare(b.id);
+}
+
+function syncContextWindowOnBreakdowns(
+  conversations: Conversation[],
+  config: AgentConfig | null,
+  current: Record<string, ContextBreakdown>
+): Record<string, ContextBreakdown> {
+  if (!config) return current;
+  let changed = false;
+  const next: Record<string, ContextBreakdown> = { ...current };
+  for (const conv of conversations) {
+    const existing = next[conv.id];
+    if (!existing) continue;
+    const resolved = resolveConversationModel(conv, config);
+    const targetWindow = resolved?.effectiveContextWindowTokens ?? (config.contextWindowTokens || 200_000);
+    if (existing.contextWindowTokens !== targetWindow) {
+      changed = true;
+      next[conv.id] = {
+        ...existing,
+        contextWindowTokens: targetWindow,
+        usageRatio: Number((existing.totalTokens / Math.max(1, targetWindow)).toFixed(3)),
+      };
+    }
+  }
+  return changed ? next : current;
 }
 
 function hasUsableModel(conv: Conversation, config: AgentConfig | null) {
@@ -723,6 +785,7 @@ function createFreshState(defaultPath: string, locale: Locale): PersistedWorkspa
     pinned: false,
     createdAt: now,
     updatedAt: now,
+    lastUserInputAt: now,
     messages: [],
     status: "idle",
   };
@@ -822,6 +885,22 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
           typeof c.providerId === "string" && c.providerId.trim() ? c.providerId.trim() : undefined;
         const modelId =
           typeof c.modelId === "string" && c.modelId.trim() ? c.modelId.trim() : undefined;
+        const cleanMessages = sanitizePersistedMessages(c.messages ?? []);
+        const safeCreatedAt =
+          typeof c.createdAt === "number" && Number.isFinite(c.createdAt)
+            ? c.createdAt
+            : Date.now();
+        const safeUpdatedAt =
+          typeof c.updatedAt === "number" && Number.isFinite(c.updatedAt)
+            ? c.updatedAt
+            : safeCreatedAt;
+        const derivedUserInputAt =
+          typeof c.lastUserInputAt === "number" && Number.isFinite(c.lastUserInputAt)
+            ? c.lastUserInputAt
+            : getConversationUserOrderTime({
+                createdAt: safeCreatedAt,
+                messages: cleanMessages,
+              });
         conversations.push({
           id,
           projectId: ownerProj.id,
@@ -831,15 +910,10 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
               : TRANSLATIONS[locale].store.newConversationTitle,
           workspacePath,
           pinned: Boolean(c.pinned),
-          createdAt:
-            typeof c.createdAt === "number" && Number.isFinite(c.createdAt)
-              ? c.createdAt
-              : Date.now(),
-          updatedAt:
-            typeof c.updatedAt === "number" && Number.isFinite(c.updatedAt)
-              ? c.updatedAt
-              : Date.now(),
-          messages: sanitizePersistedMessages(c.messages ?? []),
+          createdAt: safeCreatedAt,
+          updatedAt: safeUpdatedAt,
+          lastUserInputAt: derivedUserInputAt,
+          messages: cleanMessages,
           status: "idle" as const,
           liveFocus: undefined,
           activeRunId: undefined,
@@ -1082,6 +1156,11 @@ interface AppState {
     providerId: string,
     modelId: string
   ) => Promise<void>;
+  setModelContextWindow: (
+    providerId: string,
+    modelId: string,
+    contextWindowTokens?: number
+  ) => Promise<void>;
   fetchProviderModels: (params: {
     providerId?: string;
     protocol: LlmProvider;
@@ -1187,6 +1266,7 @@ interface AppState {
       attachments?: AttachmentRef[];
       keepComposer?: boolean;
       mode?: AgentMode;
+      fromQueue?: boolean;
     }
   ) => Promise<void>;
   enqueuePrompt: (promptOverride?: string, attachmentsOverride?: AttachmentRef[]) => void;
@@ -1597,12 +1677,26 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   updateAgentConfig: async (patch) => {
     const updated = await agentDesktopBridge.updateConfig(patch);
-    set({ agentConfig: updated });
+    set((s) => ({
+      agentConfig: updated,
+      contextByConversation: syncContextWindowOnBreakdowns(
+        s.conversations,
+        updated,
+        s.contextByConversation
+      ),
+    }));
   },
 
   upsertProvider: async (provider) => {
     const updated = await agentDesktopBridge.upsertProvider(provider);
-    set({ agentConfig: updated });
+    set((s) => ({
+      agentConfig: updated,
+      contextByConversation: syncContextWindowOnBreakdowns(
+        s.conversations,
+        updated,
+        s.contextByConversation
+      ),
+    }));
   },
 
   deleteProvider: async (providerId) => {
@@ -1645,23 +1739,30 @@ export const useAppStore = create<AppState>((set, get) => ({
     //    session afterwards defaults to it (persisted across both localStorage and backend config.json).
     set((s) => {
       const prevFallback = resolveNewSessionModel(s.lastSelectedModel, s.agentConfig);
+      const nextConfig = s.agentConfig
+        ? { ...s.agentConfig, activeProviderId: providerId, activeModelId: modelId }
+        : s.agentConfig;
+      const nextConvs = s.conversations.map((c) => {
+        if (c.id === conversationId) {
+          return { ...c, providerId, modelId };
+        }
+        if (!c.providerId || !c.modelId) {
+          const frozen = resolveConversationModel(c, s.agentConfig) ?? prevFallback;
+          if (frozen) {
+            return { ...c, providerId: frozen.providerId, modelId: frozen.modelId };
+          }
+        }
+        return c;
+      });
       return {
         lastSelectedModel: { providerId, modelId },
-        agentConfig: s.agentConfig
-          ? { ...s.agentConfig, activeProviderId: providerId, activeModelId: modelId }
-          : s.agentConfig,
-        conversations: s.conversations.map((c) => {
-          if (c.id === conversationId) {
-            return { ...c, providerId, modelId };
-          }
-          if (!c.providerId || !c.modelId) {
-            const frozen = resolveConversationModel(c, s.agentConfig) ?? prevFallback;
-            if (frozen) {
-              return { ...c, providerId: frozen.providerId, modelId: frozen.modelId };
-            }
-          }
-          return c;
-        }),
+        agentConfig: nextConfig,
+        conversations: nextConvs,
+        contextByConversation: syncContextWindowOnBreakdowns(
+          nextConvs,
+          nextConfig,
+          s.contextByConversation
+        ),
       };
     });
     const [, updatedConfig] = await Promise.all([
@@ -1669,8 +1770,57 @@ export const useAppStore = create<AppState>((set, get) => ({
       agentDesktopBridge.setActiveModel(providerId, modelId),
     ]);
     if (seq === activeModelUpdateSeq && updatedConfig) {
-      set({ agentConfig: updatedConfig });
+      set((s) => ({
+        agentConfig: updatedConfig,
+        contextByConversation: syncContextWindowOnBreakdowns(
+          s.conversations,
+          updatedConfig,
+          s.contextByConversation
+        ),
+      }));
     }
+  },
+
+  setModelContextWindow: async (providerId, modelId, contextWindowTokens) => {
+    const cfg = get().agentConfig;
+    if (!cfg) return;
+    const provider = cfg.providers.find((p) => p.id === providerId);
+    if (!provider) return;
+    const clamped =
+      typeof contextWindowTokens === "number" && Number.isFinite(contextWindowTokens) && contextWindowTokens >= 4096
+        ? Math.min(1_000_000, Math.round(contextWindowTokens))
+        : undefined;
+    const updatedProvider: ProviderConfig = {
+      ...provider,
+      models: provider.models.map((m) =>
+        m.id === modelId ? { ...m, contextWindowTokens: clamped } : m
+      ),
+    };
+    // Optimistically reflect immediately in UI & context gauge
+    set((s) => {
+      if (!s.agentConfig) return {};
+      const nextConfig: AgentConfig = {
+        ...s.agentConfig,
+        providers: s.agentConfig.providers.map((p) => (p.id === providerId ? updatedProvider : p)),
+      };
+      return {
+        agentConfig: nextConfig,
+        contextByConversation: syncContextWindowOnBreakdowns(
+          s.conversations,
+          nextConfig,
+          s.contextByConversation
+        ),
+      };
+    });
+    const updated = await agentDesktopBridge.upsertProvider(updatedProvider);
+    set((s) => ({
+      agentConfig: updated,
+      contextByConversation: syncContextWindowOnBreakdowns(
+        s.conversations,
+        updated,
+        s.contextByConversation
+      ),
+    }));
   },
 
   fetchProviderModels: async (params) => {
@@ -2016,7 +2166,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? currentConv
         : state.conversations
             .filter((c) => c.projectId === proj.id)
-            .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+            .sort(compareConversationsByUserInput)[0];
 
     set({
       activeProjectId: proj.id,
@@ -2268,6 +2418,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       pinned: false,
       createdAt: now,
       updatedAt: now,
+      lastUserInputAt: now,
       messages: [],
       status: "idle",
       providerId: defModel?.providerId,
@@ -2552,19 +2703,23 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     // When this session is already running or waiting for approval, enqueue FIFO instead of dropping!
     if (conv.status === "running" || conv.status === "waiting_approval") {
+      const queuedAt = Date.now();
       const queuedItem: QueuedPromptItem = {
         id: makeId("qmsg"),
         mode: options?.mode ?? draft.mode,
         held: state.queuedMessagesByConversation[conv.id]?.some(item => item.held),
         prompt: text,
         attachments,
-        createdAt: Date.now(),
+        createdAt: queuedAt,
       };
       set((s) => ({
         ...(!keepComposer && changeComposer(s, {
           text: promptOverride ? draft.text : "",
           attachments: options?.attachments ? draft.attachments : [],
         }, conv.id)),
+        conversations: s.conversations.map((c) =>
+          c.id === conv.id ? { ...c, lastUserInputAt: queuedAt } : c
+        ),
         queuedMessagesByConversation: {
           ...s.queuedMessagesByConversation,
           [conv.id]: [...(s.queuedMessagesByConversation[conv.id] ?? []), queuedItem],
@@ -2615,6 +2770,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               ...c,
               title: autoTitle,
               updatedAt: now,
+              lastUserInputAt: options?.fromQueue ? getConversationUserOrderTime(c) : now,
               status: "running",
               activeRunId: runId,
               liveFocus: TRANSLATIONS[s.locale].store.initializingLoop,
@@ -2693,12 +2849,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
 
+    const interjectedAt = Date.now();
     const item: QueuedPromptItem = {
       id: makeId("intj"),
       mode: options?.mode ?? draft.mode,
       prompt: text,
       attachments,
-      createdAt: Date.now(),
+      createdAt: interjectedAt,
     };
 
     set((s) => ({
@@ -2706,6 +2863,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         text: promptOverride ? draft.text : "",
         attachments: attachmentsOverride ? draft.attachments : [],
       }, conv.id)),
+      conversations: s.conversations.map((c) =>
+        c.id === conv.id ? { ...c, lastUserInputAt: interjectedAt } : c
+      ),
       pendingInterjectionsByConversation: {
         ...s.pendingInterjectionsByConversation,
         [conv.id]: [...(s.pendingInterjectionsByConversation[conv.id] ?? []), item],
@@ -2868,6 +3028,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       attachments: nextItem.attachments,
       mode: nextItem.mode,
       keepComposer: true,
+      fromQueue: true,
     });
   },
 

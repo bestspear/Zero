@@ -20,7 +20,12 @@ import {
 import type { Messages } from "../i18n/translations";
 import { isMacDesktop } from "../services/desktopBridge";
 import { backgroundActivity } from "../store/conversationActivity";
-import { useAppStore, useI18n } from "../store/useAppStore";
+import {
+  compareConversationsByUserInput,
+  getConversationUserOrderTime,
+  useAppStore,
+  useI18n,
+} from "../store/useAppStore";
 import type { Conversation, Project } from "../types/agent";
 
 export const ZeroLogo: React.FC<{ className?: string }> = ({ className = "h-5 w-5" }) => (
@@ -97,7 +102,7 @@ export const Sidebar: React.FC = () => {
     () =>
       [...conversations]
         .filter((c) => c.pinned)
-        .sort((a, b) => b.updatedAt - a.updatedAt),
+        .sort(compareConversationsByUserInput),
     [conversations]
   );
 
@@ -106,7 +111,7 @@ export const Sidebar: React.FC = () => {
     for (const p of projects) {
       map.set(p.id, { unpinned: [], pinnedCount: 0 });
     }
-    const sorted = [...conversations].sort((a, b) => b.updatedAt - a.updatedAt);
+    const sorted = [...conversations].sort(compareConversationsByUserInput);
     for (const c of sorted) {
       const bucket = map.get(c.projectId);
       if (!bucket) continue;
@@ -181,7 +186,7 @@ export const Sidebar: React.FC = () => {
           <>
             <span className="min-w-0 flex-1 truncate">{conv.title}</span>
             <span className="shrink-0 text-[11px] text-[var(--text-muted)] group-hover:hidden">
-              {formatRelative(conv.updatedAt, t)}
+              {formatRelative(getConversationUserOrderTime(conv), t)}
             </span>
             <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
               <button
