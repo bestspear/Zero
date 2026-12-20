@@ -3,6 +3,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import type { BrowserEngine } from "../browserEngine";
 import {
@@ -418,6 +419,27 @@ async function resolveSafeWritePath(
     if (candidate !== rootCanon && !candidate.startsWith(prefix)) {
       throw new Error("Path escapes workspace root");
     }
+    // Walk up to nearest existing ancestor and verify realpath containment (blocks symlink escapes)
+    let probe = candidate;
+    while (true) {
+      let realProbe: string | null = null;
+      try {
+        realProbe = await fsp.realpath(probe);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          throw err;
+        }
+        const parent = path.dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+        continue;
+      }
+      if (realProbe !== rootCanon && !realProbe.startsWith(prefix)) {
+        throw new Error("Path escapes workspace root via symlink");
+      }
+      break;
+    }
   }
   return candidate;
 }
@@ -519,11 +541,20 @@ function killProcessTree(child: ReturnType<typeof spawn>): void {
       }
     }, 1500);
     hardKill.unref?.();
+    // Clear SIGKILL timer as soon as child exits so we never signal a recycled PID
+    child.once("exit", () => clearTimeout(hardKill));
   } else {
     try {
-      child.kill("SIGTERM");
+      spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      }).unref();
     } catch {
-      // ignore
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
     }
   }
 }
@@ -559,17 +590,45 @@ function truncateText(text: string, maxChars = 12000): string {
 
 function normalizeSteps(raw: unknown): PlanStep[] {
   if (!Array.isArray(raw)) return [];
+  const usedIds = new Set<string>();
   return raw
     .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
-    .map((s, idx) => ({
-      id: String(s.id || `s-${idx + 1}`),
-      title: String(s.title || `Step ${idx + 1}`),
-      status: (
-        ["pending", "in_progress", "done", "skipped", "failed"].includes(String(s.status))
-          ? String(s.status)
-          : "pending"
-      ) as PlanStep["status"],
-    }));
+    .map((s, idx) => {
+      let id = String(s.id || `s-${idx + 1}`).trim() || `s-${idx + 1}`;
+      if (usedIds.has(id)) {
+        let suffix = 2;
+        while (usedIds.has(`${id}-${suffix}`)) suffix += 1;
+        id = `${id}-${suffix}`;
+      }
+      usedIds.add(id);
+      return {
+        id,
+        title: String(s.title || `Step ${idx + 1}`),
+        status: (
+          ["pending", "in_progress", "done", "skipped", "failed"].includes(String(s.status))
+            ? String(s.status)
+            : "pending"
+        ) as PlanStep["status"],
+      };
+    });
+}
+
+function summarizeTaskSnapshotForTool(snap: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...snap };
+  if (out.result && typeof out.result === "object") {
+    const r = { ...(out.result as Record<string, unknown>) };
+    if (typeof r.stdout === "string" && r.stdout.length > 2000) {
+      r.stdout = `... [trimmed] ...\n${r.stdout.slice(-2000)}`;
+    }
+    if (typeof r.stderr === "string" && r.stderr.length > 1500) {
+      r.stderr = `... [trimmed] ...\n${r.stderr.slice(-1500)}`;
+    }
+    if (typeof r.finalOutput === "string" && r.finalOutput.length > 2000) {
+      r.finalOutput = `${r.finalOutput.slice(0, 2000)}\n... [truncated]`;
+    }
+    out.result = r;
+  }
+  return out;
 }
 
 async function executeTrackedMcpToolCall(
@@ -794,10 +853,9 @@ export async function executeCoreTool(
 
         if (action === "search") {
           const q = String(args.query || "");
-          const searchRoot =
-            rel && ctx.fullAccess
-              ? await resolveSafeCwd(ctx.workspacePath, rel, true)
-              : ctx.workspacePath;
+          const searchRoot = rel
+            ? await resolveSafeCwd(ctx.workspacePath, rel, Boolean(ctx.fullAccess))
+            : ctx.workspacePath;
           const hits = await searchWorkspaceFiles(searchRoot, q, 40);
           return {
             ok: true,
@@ -820,21 +878,43 @@ export async function executeCoreTool(
           const lines = file.content.split("\n");
           const start = Math.max(1, Number(args.startLine) || 1);
           const end = Math.min(lines.length, Number(args.endLine) || lines.length);
+          if (start > lines.length) {
+            return {
+              ok: true,
+              category: "file",
+              summary: `读取 ${rel} (${start}-${end})`,
+              output: `Requested startLine ${start} exceeds loaded line count (${lines.length} lines${file.truncated ? `, file truncated at preview limit from ${file.size} bytes` : ""}).`,
+            };
+          }
           const numbered = lines
             .slice(start - 1, end)
             .map((line, i) => `${start + i}: ${line}`)
             .join("\n");
+          const truncNotice = file.truncated
+            ? `\n... [file truncated at preview byte limit; total file size: ${file.size} bytes]`
+            : "";
           return {
             ok: true,
             category: "file",
             summary: `读取 ${rel} (${start}-${end})`,
-            output: truncateText(numbered, 12000),
+            output: truncateText(`${numbered}${truncNotice}`, 12000),
           };
         }
 
         if (action === "write") {
           const full = await resolveSafeWritePath(ctx.workspacePath, rel, Boolean(ctx.fullAccess));
           const content = String(args.content ?? "");
+          if (!ctx.autoApprove) {
+            const decision = await ctx.requestApproval({
+              title: `写入文件 ${rel}`,
+              description: `允许 Agent 写入或覆盖文件 ${rel}（${content.length} 字符）？`,
+              command: `write ${rel}`,
+              risk: "medium",
+            });
+            if (decision !== "approved") {
+              return { ok: false, category: "edit", summary: `写入 ${rel}`, output: "Rejected by user" };
+            }
+          }
           let before = "";
           try {
             before = await fsp.readFile(full, "utf8");
@@ -857,6 +937,17 @@ export async function executeCoreTool(
           const target = String(args.target ?? "");
           const replacement = String(args.replacement ?? "");
           if (!target) throw new Error("target is required for fs.edit");
+          if (!ctx.autoApprove) {
+            const decision = await ctx.requestApproval({
+              title: `编辑文件 ${rel}`,
+              description: `允许 Agent 修改文件 ${rel}？`,
+              command: `edit ${rel}`,
+              risk: "medium",
+            });
+            if (decision !== "approved") {
+              return { ok: false, category: "edit", summary: `编辑 ${rel}`, output: "Rejected by user" };
+            }
+          }
           const before = await fsp.readFile(full, "utf8");
           if (!before.includes(target)) {
             return {
@@ -866,7 +957,8 @@ export async function executeCoreTool(
               output: `Target snippet not found in ${rel}`,
             };
           }
-          const after = before.replace(target, replacement);
+          // Use replacer function so `$&`, `$$`, `` $` ``, `$'` in replacement are NEVER interpreted specially!
+          const after = before.replace(target, () => replacement);
           await fsp.writeFile(full, after, "utf8");
           return {
             ok: true,
@@ -889,7 +981,19 @@ export async function executeCoreTool(
         }
 
         if (action === "delete") {
-          if (!ctx.autoApprove && ctx.mode === "planning" && ctx.session.role === "primary") {
+          const full = await resolveSafeWritePath(ctx.workspacePath, rel, Boolean(ctx.fullAccess));
+          const rootCanon = await fsp.realpath(ctx.workspacePath);
+          const fsRoot = path.parse(full).root;
+          const homeDir = path.resolve(os.homedir());
+          if (full === rootCanon || full === fsRoot || full === homeDir) {
+            return {
+              ok: false,
+              category: "edit",
+              summary: `拒绝删除 ${rel}`,
+              output: `Refusing to delete protected root directory: ${full}`,
+            };
+          }
+          if (!ctx.autoApprove) {
             const decision = await ctx.requestApproval({
               title: `删除路径 ${rel}`,
               description: "删除文件/目录不可逆，请确认是否继续。",
@@ -900,7 +1004,6 @@ export async function executeCoreTool(
               return { ok: false, category: "edit", summary: `删除 ${rel}`, output: "Rejected by user" };
             }
           }
-          const full = await resolveSafeWritePath(ctx.workspacePath, rel, Boolean(ctx.fullAccess));
           await fsp.rm(full, { recursive: true, force: true });
           return { ok: true, category: "edit", summary: `删除 ${rel}`, output: `Deleted ${rel}` };
         }
@@ -934,7 +1037,10 @@ export async function executeCoreTool(
         }
 
         if (action === "clipboard_read" && isMac) {
-          const { stdout } = await execFileAsync("pbpaste", [], { timeout: 3000 });
+          const { stdout } = await execFileAsync("pbpaste", [], {
+            timeout: 5000,
+            signal: ctx.signal,
+          });
           return { ok: true, category: "terminal", summary: "读取剪贴板", output: truncateText(stdout, 4000) };
         }
 
@@ -942,35 +1048,79 @@ export async function executeCoreTool(
           const text = String(args.text ?? "");
           await new Promise<void>((resolve, reject) => {
             const p = spawn("pbcopy");
-            p.on("error", reject);
-            p.on("close", () => resolve());
+            const timer = setTimeout(() => {
+              try {
+                p.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              reject(new Error("pbcopy timed out"));
+            }, 5000);
+            timer.unref?.();
+            const onAbort = () => {
+              clearTimeout(timer);
+              try {
+                p.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              reject(new Error("Aborted"));
+            };
+            ctx.signal.addEventListener("abort", onAbort, { once: true });
+            const cleanup = () => {
+              clearTimeout(timer);
+              ctx.signal.removeEventListener("abort", onAbort);
+            };
+            p.on("error", (err) => {
+              cleanup();
+              reject(err);
+            });
+            p.on("close", (code) => {
+              cleanup();
+              if (code === 0 || code === null) resolve();
+              else reject(new Error(`pbcopy exited with code ${code}`));
+            });
+            p.stdin.on("error", () => {
+              // ignore EPIPE
+            });
             p.stdin.end(text);
           });
           return { ok: true, category: "terminal", summary: "写入剪贴板", output: `Copied ${text.length} chars` };
         }
 
         if (action === "active_app" && isMac) {
-          const { stdout } = await execFileAsync("osascript", [
-            "-e",
-            'tell application "System Events" to get name of first application process whose frontmost is true',
-          ]);
+          const { stdout } = await execFileAsync(
+            "osascript",
+            [
+              "-e",
+              'tell application "System Events" to get name of first application process whose frontmost is true',
+            ],
+            { timeout: 10_000, signal: ctx.signal }
+          );
           return { ok: true, category: "terminal", summary: "获取前台应用", output: stdout.trim() };
         }
 
         if (action === "notify" && isMac) {
-          const text = String(args.text ?? "").replace(/"/g, '\\"');
-          const title = String(args.target || "Zero").replace(/"/g, '\\"');
-          await execFileAsync("osascript", [
-            "-e",
-            `display notification "${text}" with title "${title}"`,
-          ]);
+          const text = String(args.text ?? "");
+          const title = String(args.target || "Zero");
+          await execFileAsync(
+            "osascript",
+            [
+              "-e",
+              "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run",
+              "--",
+              text,
+              title,
+            ],
+            { timeout: 10_000, signal: ctx.signal }
+          );
           return { ok: true, category: "terminal", summary: "发送系统通知", output: "Notification sent" };
         }
 
         if (action === "open_app" && isMac) {
           const target = String(args.target || "").trim();
           if (!target) throw new Error("target app name is required");
-          if (!ctx.autoApprove && ctx.mode === "planning" && ctx.session.role === "primary") {
+          if (!ctx.autoApprove) {
             const decision = await ctx.requestApproval({
               title: `打开应用：${target}`,
               description: "允许 Agent 打开本机应用程序？",
@@ -981,13 +1131,16 @@ export async function executeCoreTool(
               return { ok: false, category: "terminal", summary: `打开 ${target}`, output: "Rejected by user" };
             }
           }
-          await execFileAsync("open", ["-a", target]);
+          await execFileAsync("open", ["-a", target], { timeout: 10_000, signal: ctx.signal });
           return { ok: true, category: "terminal", summary: `打开应用 ${target}`, output: `Opened ${target}` };
         }
 
         if (action === "screenshot" && isMac) {
           const outPath = path.join(os.tmpdir(), `zero-screen-${Date.now()}.png`);
-          await execFileAsync("screencapture", ["-x", outPath], { timeout: 5000 });
+          await execFileAsync("screencapture", ["-x", outPath], {
+            timeout: 10_000,
+            signal: ctx.signal,
+          });
           const stat = await fsp.stat(outPath);
           return {
             ok: true,
@@ -998,22 +1151,28 @@ export async function executeCoreTool(
         }
 
         if (action === "keystroke" && isMac) {
-          const text = String(args.text ?? "").replace(/"/g, '\\"');
+          const text = String(args.text ?? "");
           if (!ctx.autoApprove) {
             const decision = await ctx.requestApproval({
               title: "模拟桌面按键输入",
               description: "该操作将向当前前台应用发送键盘按键。",
-              command: `keystroke "${text}"`,
+              command: `keystroke "${text.slice(0, 80)}"`,
               risk: "high",
             });
             if (decision !== "approved") {
               return { ok: false, category: "terminal", summary: "模拟按键", output: "Rejected by user" };
             }
           }
-          await execFileAsync("osascript", [
-            "-e",
-            `tell application "System Events" to keystroke "${text}"`,
-          ]);
+          await execFileAsync(
+            "osascript",
+            [
+              "-e",
+              'on run argv\ntell application "System Events" to keystroke (item 1 of argv)\nend run',
+              "--",
+              text,
+            ],
+            { timeout: 10_000, signal: ctx.signal }
+          );
           return { ok: true, category: "terminal", summary: "模拟按键输入", output: `Sent keystroke (${text.length} chars)` };
         }
 
@@ -1034,14 +1193,17 @@ export async function executeCoreTool(
             ok: true,
             category: "mcp",
             summary: domain ? `列举领域 ${domain} 的 Skill` : "列举 Skill 摘要",
-            output: JSON.stringify(
-              {
-                total: ctx.skillStore.count(),
-                domains: ctx.skillStore.listDomains(),
-                skills: items,
-              },
-              null,
-              2
+            output: truncateText(
+              JSON.stringify(
+                {
+                  total: ctx.skillStore.count(),
+                  domains: ctx.skillStore.listDomains(),
+                  skills: items,
+                },
+                null,
+                2
+              ),
+              12000
             ),
           };
         }
@@ -1056,7 +1218,7 @@ export async function executeCoreTool(
             ok: true,
             category: "mcp",
             summary: `加载 Skill 第三层正文：${skill.id}`,
-            output: JSON.stringify(skill, null, 2),
+            output: truncateText(JSON.stringify(skill, null, 2), 16000),
           };
         }
 
@@ -1120,19 +1282,49 @@ export async function executeCoreTool(
       case "exec": {
         const execAction = String(args.action || "run");
         if (execAction === "status") {
-          const tid = String(args.taskId || "");
-          const snap = tid
-            ? ctx.taskManager.getTask(tid)
-            : ctx.taskManager.listTasks(ctx.session.id, "command");
+          const tid = String(args.taskId || "").trim();
+          if (tid) {
+            const snap = ctx.taskManager.getTask(tid);
+            if (!snap || snap.callbackSessionId !== ctx.session.id || snap.kind !== "command") {
+              return {
+                ok: false,
+                category: "terminal",
+                summary: `查看命令任务 ${tid}`,
+                output: `Command task "${tid}" not found in this session`,
+              };
+            }
+            return {
+              ok: true,
+              category: "terminal",
+              summary: `查看命令任务 ${tid}`,
+              output: truncateText(
+                JSON.stringify(summarizeTaskSnapshotForTool(snap as unknown as Record<string, unknown>), null, 2),
+                12000
+              ),
+            };
+          }
+          const snaps = ctx.taskManager
+            .listTasks(ctx.session.id, "command")
+            .slice(0, 20)
+            .map((s) => summarizeTaskSnapshotForTool(s as unknown as Record<string, unknown>));
           return {
             ok: true,
             category: "terminal",
-            summary: tid ? `查看命令任务 ${tid}` : "查看后台命令列表",
-            output: JSON.stringify(snap, null, 2),
+            summary: "查看后台命令列表",
+            output: truncateText(JSON.stringify(snaps, null, 2), 12000),
           };
         }
         if (execAction === "kill") {
-          const tid = String(args.taskId || "");
+          const tid = String(args.taskId || "").trim();
+          const snap = tid ? ctx.taskManager.getTask(tid) : null;
+          if (!snap || snap.callbackSessionId !== ctx.session.id || snap.kind !== "command") {
+            return {
+              ok: false,
+              category: "terminal",
+              summary: `终止后台命令 ${tid}`,
+              output: `Command task "${tid}" not found in this session`,
+            };
+          }
           const ok = ctx.taskManager.cancelTask(tid);
           return {
             ok,
@@ -1163,7 +1355,7 @@ export async function executeCoreTool(
         const background = Boolean(args.background);
         const autoCallback = args.autoCallback !== false;
 
-        if (!ctx.autoApprove && ctx.mode === "planning" && ctx.session.role === "primary") {
+        if (!ctx.autoApprove) {
           const decision = await ctx.requestApproval({
             title: background ? "启动后台终端命令" : "执行终端命令",
             description: `在目录 ${cwd} 中执行以下命令：`,
@@ -1198,10 +1390,13 @@ export async function executeCoreTool(
 
         const startedAt = Date.now();
         let lastOutputAt = startedAt;
+        const stdoutDecoder = new StringDecoder("utf8");
+        const stderrDecoder = new StringDecoder("utf8");
         let stdout = "";
         let stderr = "";
         let killed = false;
         let finished = false;
+        let outputDeltaActive = !background;
         let exitGraceTimer: ReturnType<typeof setTimeout> | undefined;
 
         const handle = ctx.taskManager.registerTask({
@@ -1225,10 +1420,15 @@ export async function executeCoreTool(
           },
           cancelFn: () => {
             killed = true;
+            outputDeltaActive = false;
             killProcessTree(child);
             if (!finished) {
               finished = true;
               if (exitGraceTimer) clearTimeout(exitGraceTimer);
+              stdout = appendRollingBuffer(stdout, stdoutDecoder.end());
+              stderr = appendRollingBuffer(stderr, stderrDecoder.end());
+              child.stdout?.removeAllListeners("data");
+              child.stderr?.removeAllListeners("data");
               handle.complete(
                 "cancelled",
                 { command, cwd, pid: child.pid ?? null, exitCode: -1, stdout, stderr },
@@ -1241,10 +1441,15 @@ export async function executeCoreTool(
         const finalize = (code: number | null, spawnError?: string) => {
           if (finished) return;
           finished = true;
+          outputDeltaActive = false;
           if (exitGraceTimer) {
             clearTimeout(exitGraceTimer);
             exitGraceTimer = undefined;
           }
+          stdout = appendRollingBuffer(stdout, stdoutDecoder.end());
+          stderr = appendRollingBuffer(stderr, stderrDecoder.end());
+          child.stdout?.removeAllListeners("data");
+          child.stderr?.removeAllListeners("data");
           const ok = code === 0 && !killed && !spawnError;
           handle.complete(
             killed ? "cancelled" : ok ? "completed" : "failed",
@@ -1263,7 +1468,7 @@ export async function executeCoreTool(
 
         let lastLiveEmit = 0;
         const emitLiveTail = () => {
-          if (!ctx.onOutputDelta) return;
+          if (!outputDeltaActive || !ctx.onOutputDelta) return;
           const now = Date.now();
           if (now - lastLiveEmit < 350) return;
           lastLiveEmit = now;
@@ -1278,12 +1483,12 @@ export async function executeCoreTool(
 
         child.stdout?.on("data", (chunk: Buffer) => {
           lastOutputAt = Date.now();
-          stdout = appendRollingBuffer(stdout, chunk.toString("utf8"));
+          stdout = appendRollingBuffer(stdout, stdoutDecoder.write(chunk));
           emitLiveTail();
         });
         child.stderr?.on("data", (chunk: Buffer) => {
           lastOutputAt = Date.now();
-          stderr = appendRollingBuffer(stderr, chunk.toString("utf8"));
+          stderr = appendRollingBuffer(stderr, stderrDecoder.write(chunk));
           emitLiveTail();
         });
         child.on("error", (err) => {
@@ -1316,7 +1521,7 @@ export async function executeCoreTool(
                 autoCallback,
                 checkpointIntervalMs,
                 hint:
-                  "Call `wait({ taskIds: [taskId] })` to attach/block (20-min window), `exec({ action: \"status\", taskId })` to inspect live output, or finish turn to receive 20-min checkpoint & completion callbacks in this session.",
+                  'Call `wait({ taskIds: [taskId] })` to attach/block (20-min window), `exec({ action: "status", taskId })` to inspect live output, or finish turn to receive 20-min checkpoint & completion callbacks in this session.',
               },
               null,
               2
@@ -1325,13 +1530,19 @@ export async function executeCoreTool(
         }
 
         // Foreground mode: block via TaskManager up to `waitBudgetMs` (default 20 min)
-        const waitRes = await ctx.taskManager.waitForTasks({
-          taskIds: [taskId],
-          callbackSessionId: ctx.session.id,
-          mode: "all",
-          timeoutMs: waitBudgetMs,
-          signal: ctx.signal,
-        });
+        let waitRes;
+        try {
+          waitRes = await ctx.taskManager.waitForTasks({
+            taskIds: [taskId],
+            callbackSessionId: ctx.session.id,
+            mode: "all",
+            timeoutMs: waitBudgetMs,
+            signal: ctx.signal,
+          });
+        } finally {
+          // Stop pushing live deltas to this foreground tool card once it settles or yields to background
+          outputDeltaActive = false;
+        }
 
         if (waitRes.aborted) {
           ctx.taskManager.cancelTask(taskId);
@@ -1351,10 +1562,21 @@ export async function executeCoreTool(
             stderr?: string;
             spawnError?: string;
           };
+          // Independently cap stdout (8KB tail) and stderr (4KB tail) so noisy stdout NEVER hides stderr errors!
+          const stdoutPart = r.stdout
+            ? r.stdout.length > 8000
+              ? `--- stdout (tail 8000/${r.stdout.length} chars) ---\n${r.stdout.slice(-8000)}`
+              : `--- stdout ---\n${r.stdout}`
+            : "";
+          const stderrPart = r.stderr
+            ? r.stderr.length > 4000
+              ? `--- stderr (tail 4000/${r.stderr.length} chars) ---\n${r.stderr.slice(-4000)}`
+              : `--- stderr ---\n${r.stderr}`
+            : "";
           const combined = [
             `exitCode: ${r.exitCode ?? -1}${r.spawnError ? ` (SPAWN ERROR: ${r.spawnError})` : ""}`,
-            r.stdout ? `--- stdout ---\n${r.stdout}` : "",
-            r.stderr ? `--- stderr ---\n${r.stderr}` : "",
+            stdoutPart,
+            stderrPart,
           ]
             .filter(Boolean)
             .join("\n");
@@ -1363,7 +1585,7 @@ export async function executeCoreTool(
             ok: doneSnap.status === "completed",
             category: "terminal",
             summary: `执行命令 ${command.slice(0, 48)}`,
-            output: truncateText(combined, 12000),
+            output: truncateText(combined, 13000),
           };
         }
 
@@ -1417,7 +1639,7 @@ export async function executeCoreTool(
             ok: true,
             category: "search",
             summary: "查看会话列表",
-            output: JSON.stringify(ctx.sessionStore.listSessions(limit), null, 2),
+            output: truncateText(JSON.stringify(ctx.sessionStore.listSessions(limit), null, 2), 12000),
           };
         }
         if (action === "read") {
@@ -1445,7 +1667,7 @@ export async function executeCoreTool(
             ok: true,
             category: "search",
             summary: `跨会话检索 "${q}"`,
-            output: JSON.stringify(hits, null, 2),
+            output: truncateText(JSON.stringify(hits, null, 2), 12000),
           };
         }
         return { ok: false, category: "search", summary: `session.${action}`, output: `Unsupported session action: ${action}` };
@@ -1478,6 +1700,7 @@ export async function executeCoreTool(
           return steps.findIndex((s) => s.title.toLowerCase() === rawId.toLowerCase());
         };
 
+        let missingBatchIds: string[] = [];
         if (action === "set") {
           steps = normalizeSteps(args.steps);
         } else if (action === "clear") {
@@ -1511,6 +1734,7 @@ export async function executeCoreTool(
               const r = applyOne(rawItem as Record<string, unknown>);
               if (!r.ok && r.sid) missing.push(r.sid);
             }
+            missingBatchIds = missing;
             if (missing.length > 0 && missing.length === args.updates.length) {
               return {
                 ok: false,
@@ -1558,9 +1782,15 @@ export async function executeCoreTool(
         } else if (action === "remove") {
           const sid = String(args.stepId || "").trim();
           const idx = findStepIndex(sid);
-          if (idx !== -1) {
-            steps.splice(idx, 1);
+          if (idx === -1) {
+            return {
+              ok: false,
+              category: "mcp",
+              summary: `移除步骤 ${sid}`,
+              output: `Step "${sid}" not found in current plan`,
+            };
           }
+          steps.splice(idx, 1);
         } else {
           return { ok: false, category: "mcp", summary: `plan.${action}`, output: `Unsupported plan action: ${action}` };
         }
@@ -1591,6 +1821,7 @@ export async function executeCoreTool(
               pendingCount,
               remainingCount,
               allResolved: remainingCount === 0,
+              ...(missingBatchIds.length > 0 ? { missingStepIds: missingBatchIds } : {}),
               steps,
             },
             null,
@@ -1602,15 +1833,28 @@ export async function executeCoreTool(
       case "subagent": {
         const action = String(args.action || "spawn");
         if (action === "list") {
+          const snaps = ctx.taskManager
+            .listTasks(ctx.session.id, "subagent")
+            .slice(0, 20)
+            .map((s) => summarizeTaskSnapshotForTool(s as unknown as Record<string, unknown>));
           return {
             ok: true,
             category: "mcp",
             summary: "查看子 Agent 任务列表",
-            output: JSON.stringify(ctx.taskManager.listTasks(ctx.session.id, "subagent"), null, 2),
+            output: truncateText(JSON.stringify(snaps, null, 2), 12000),
           };
         }
         if (action === "cancel") {
-          const tid = String(args.taskId || "");
+          const tid = String(args.taskId || "").trim();
+          const snap = tid ? ctx.taskManager.getTask(tid) : null;
+          if (!snap || snap.callbackSessionId !== ctx.session.id || snap.kind !== "subagent") {
+            return {
+              ok: false,
+              category: "mcp",
+              summary: `取消子 Agent ${tid}`,
+              output: `Subagent task "${tid}" not found in this session`,
+            };
+          }
           const ok = ctx.taskManager.cancelTask(tid);
           return {
             ok,
@@ -1725,7 +1969,7 @@ export async function executeCoreTool(
             ok: true,
             category: "mcp",
             summary: `查看 MCP 服务（${list.length} 个）`,
-            output: JSON.stringify(list, null, 2),
+            output: truncateText(JSON.stringify(list, null, 2), 12000),
           };
         }
 
@@ -1829,7 +2073,16 @@ export async function executeCoreTool(
         }
 
         if (action === "cancel") {
-          const tid = String(args.taskId || "");
+          const tid = String(args.taskId || "").trim();
+          const snap = tid ? ctx.taskManager.getTask(tid) : null;
+          if (!snap || snap.callbackSessionId !== ctx.session.id || snap.kind !== "mcp") {
+            return {
+              ok: false,
+              category: "mcp",
+              summary: `取消 MCP 任务 ${tid}`,
+              output: `MCP task "${tid}" not found in this session`,
+            };
+          }
           const ok = ctx.taskManager.cancelTask(tid);
           return {
             ok,

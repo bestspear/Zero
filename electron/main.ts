@@ -24,21 +24,32 @@ let mainWindow: BrowserWindow | null = null;
 let browserEngine: BrowserEngine | null = null;
 let agentBridge: AgentBridge | null = null;
 
-// Official app identity & seamless one-time migration from legacy `zero-agent` userData directory
+// Official app identity & atomic one-time migration from legacy `zero-agent` userData directory
 app.setName("Zero");
 (function ensureZeroUserDataDir() {
   try {
     const appDataDir = app.getPath("appData");
     const legacyDir = path.join(appDataDir, "zero-agent");
     const targetDir = path.join(appDataDir, "Zero");
+    const tempDir = path.join(appDataDir, `Zero.migrating.${process.pid}`);
     if (fs.existsSync(legacyDir) && !fs.existsSync(targetDir)) {
-      fs.cpSync(legacyDir, targetDir, {
-        recursive: true,
-        filter: (src) => {
-          const base = path.basename(src);
-          return !base.startsWith("Singleton") && base !== "lockfile";
-        },
-      });
+      try {
+        fs.cpSync(legacyDir, tempDir, {
+          recursive: true,
+          filter: (src) => {
+            const base = path.basename(src);
+            return !base.startsWith("Singleton") && base !== "lockfile";
+          },
+        });
+        fs.renameSync(tempDir, targetDir);
+      } catch (copyErr) {
+        try {
+          if (fs.existsSync(tempDir)) fs.rmSync(tempDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+        throw copyErr;
+      }
     }
     if (fs.existsSync(targetDir) || !fs.existsSync(legacyDir)) {
       app.setPath("userData", targetDir);
@@ -176,7 +187,26 @@ function createMainWindow() {
     }
   });
 
+  // Harden main window against untrusted popups or accidental external navigation
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: "deny" };
+  });
   const devUrl = process.env.VITE_DEV_SERVER_URL;
+  mainWindow.webContents.on("will-navigate", (event, url) => {
+    const allowed = devUrl
+      ? url.startsWith(devUrl)
+      : url.startsWith("file://");
+    if (!allowed) {
+      event.preventDefault();
+      if (/^https?:\/\//i.test(url)) {
+        void shell.openExternal(url);
+      }
+    }
+  });
+
   if (devUrl) {
     void mainWindow.loadURL(devUrl);
   } else {
@@ -184,10 +214,11 @@ function createMainWindow() {
   }
 
   mainWindow.on("closed", () => {
-    browserEngine?.dispose();
+    // Dispose agentBridge FIRST so in-flight browser tool calls abort cleanly before browserEngine tears down
     agentBridge?.dispose();
-    browserEngine = null;
+    browserEngine?.dispose();
     agentBridge = null;
+    browserEngine = null;
     mainWindow = null;
   });
 }
@@ -196,7 +227,7 @@ function registerIpcHandlers() {
   // Workspace
   ipcMain.handle("workspace:getDefault", () => getDefaultWorkspace());
   ipcMain.handle("workspace:pickFolder", async (_e, defaultPath?: string, title?: string) => {
-    if (!mainWindow) return null;
+    if (!mainWindow || mainWindow.isDestroyed()) return null;
     const result = await dialog.showOpenDialog(mainWindow, {
       title: title || "选择文件夹",
       defaultPath,
@@ -210,7 +241,7 @@ function registerIpcHandlers() {
     };
   });
   ipcMain.handle("workspace:pickFiles", async (_e, defaultPath?: string, title?: string) => {
-    if (!mainWindow) return [];
+    if (!mainWindow || mainWindow.isDestroyed()) return [];
     const result = await dialog.showOpenDialog(mainWindow, {
       title: title || "选择文件",
       defaultPath,
@@ -282,6 +313,10 @@ function registerIpcHandlers() {
   ipcMain.handle("agent:listSubagentSessions", (_e, parentConversationId?: string) =>
     agentBridge?.listSubagentSessions(parentConversationId) ?? []
   );
+  ipcMain.handle("agent:deleteSession", (_e, conversationId: string) =>
+    agentBridge?.deleteSession(conversationId) ?? { deletedIds: [] }
+  );
+  ipcMain.handle("agent:listActiveRuns", () => agentBridge?.listActiveRuns() ?? []);
   // MCP Server Management
   ipcMain.handle("agent:listMcpServers", () => agentBridge?.listMcpServers() ?? []);
   ipcMain.handle(
@@ -290,11 +325,14 @@ function registerIpcHandlers() {
       agentBridge?.upsertMcpServer(server as Parameters<NonNullable<typeof agentBridge>["upsertMcpServer"]>[0]) ?? []
   );
   ipcMain.handle("agent:importMcpJson", (_e, rawJson: string) =>
-    agentBridge?.importMcpJson(rawJson)
+    agentBridge
+      ? agentBridge.importMcpJson(rawJson)
+      : { servers: [], imported: [], errors: [{ id: "bridge", error: "AgentBridge unavailable" }] }
   );
-  ipcMain.handle("agent:connectMcpServer", (_e, idOrName: string) =>
-    agentBridge?.connectMcpServer(idOrName)
-  );
+  ipcMain.handle("agent:connectMcpServer", (_e, idOrName: string) => {
+    if (!agentBridge) throw new Error("AgentBridge unavailable");
+    return agentBridge.connectMcpServer(idOrName);
+  });
   ipcMain.handle("agent:disconnectMcpServer", (_e, idOrName: string) =>
     agentBridge?.disconnectMcpServer(idOrName) ?? []
   );
@@ -312,7 +350,7 @@ function registerIpcHandlers() {
       payload: {
         id: string;
         prompt: string;
-        attachments?: Array<{ name: string; path: string; kind: string }>;
+        attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
       }
     ) => agentBridge?.interjectSession(conversationId, payload) ?? { ok: false, mode: "run_now" }
   );
@@ -392,16 +430,22 @@ function registerIpcHandlers() {
   ipcMain.handle(
     "browser:navigate",
     (_e, url: string, tabId?: string, mode?: BrowserTabMode) =>
-      browserEngine?.navigateTab(url, tabId, mode)
+      browserEngine ? browserEngine.navigateTab(url, tabId, mode) : null
   );
   ipcMain.handle("browser:goBack", (_e, tabId?: string) =>
-    browserEngine?.executeTool("browser_back", tabId ? { tabId } : {})
+    browserEngine
+      ? browserEngine.executeTool("browser_back", tabId ? { tabId } : {})
+      : { ok: false, tool: "browser_back", error: "BrowserEngine unavailable", durationMs: 0 }
   );
   ipcMain.handle("browser:goForward", (_e, tabId?: string) =>
-    browserEngine?.executeTool("browser_forward", tabId ? { tabId } : {})
+    browserEngine
+      ? browserEngine.executeTool("browser_forward", tabId ? { tabId } : {})
+      : { ok: false, tool: "browser_forward", error: "BrowserEngine unavailable", durationMs: 0 }
   );
   ipcMain.handle("browser:reload", (_e, tabId?: string) =>
-    browserEngine?.executeTool("browser_reload", tabId ? { tabId } : {})
+    browserEngine
+      ? browserEngine.executeTool("browser_reload", tabId ? { tabId } : {})
+      : { ok: false, tool: "browser_reload", error: "BrowserEngine unavailable", durationMs: 0 }
   );
   ipcMain.handle("browser:toggleDevTools", (_e, tabId?: string) => {
     browserEngine?.toggleDevTools(tabId);
@@ -409,12 +453,14 @@ function registerIpcHandlers() {
   ipcMain.handle(
     "browser:executeTool",
     (_e, name: string, args: Record<string, unknown>) =>
-      browserEngine?.executeTool(name, args)
+      browserEngine
+        ? browserEngine.executeTool(name, args)
+        : { ok: false, tool: name, error: "BrowserEngine unavailable", durationMs: 0 }
   );
   ipcMain.handle(
     "browser:clearSession",
     (_e, options: { cookies?: boolean; cache?: boolean }) =>
-      browserEngine?.clearSharedSessionData(options)
+      browserEngine ? browserEngine.clearSharedSessionData(options) : null
   );
 
   // External links
@@ -453,23 +499,28 @@ app.whenReady().then(() => {
   createMainWindow();
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (!mainWindow || mainWindow.isDestroyed()) {
       createMainWindow();
+    } else {
+      mainWindow.show();
     }
   });
 });
 
 app.on("before-quit", () => {
-  agentBridge?.prepareShutdown();
+  agentBridge?.dispose();
+  browserEngine?.dispose();
 });
 
 process.on("SIGTERM", () => {
-  agentBridge?.prepareShutdown();
+  agentBridge?.dispose();
+  browserEngine?.dispose();
   app.quit();
 });
 
 process.on("SIGINT", () => {
-  agentBridge?.prepareShutdown();
+  agentBridge?.dispose();
+  browserEngine?.dispose();
   app.quit();
 });
 

@@ -35,7 +35,7 @@ const UserTurn: React.FC<{ msg: UserMessage }> = ({ msg }) => {
     <div className="group flex min-w-0 flex-col items-end">
       <div className="relative max-w-[85%] min-w-0 break-words [overflow-wrap:anywhere] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-3 text-[13.5px] leading-relaxed text-[var(--text-primary)]">
         {msg.interjected && (
-          <div className="mb-1.5 inline-flex items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-medium text-amber-300">
+          <div className="mb-1.5 inline-flex items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
             <Zap className="h-2.5 w-2.5" />
             <span>{isZh ? "插队引导" : "Interjected"}</span>
           </div>
@@ -74,7 +74,8 @@ const UserTurn: React.FC<{ msg: UserMessage }> = ({ msg }) => {
 const AssistantTurn: React.FC<{
   msg: AssistantMessage;
   conversationId: string;
-}> = ({ msg, conversationId }) => {
+  conversationRunning: boolean;
+}> = ({ msg, conversationId, conversationRunning }) => {
   const t = useI18n();
   const [copied, setCopied] = useState(false);
 
@@ -90,13 +91,15 @@ const AssistantTurn: React.FC<{
     setTimeout(() => setCopied(false), 1400);
   };
 
+  const isMsgActivelyStreaming = conversationRunning && msg.status === "streaming";
+
   return (
     <div className="group w-full min-w-0">
       <div className="mb-1.5 flex items-center gap-1.5">
         <ZeroLogo className="h-4 w-4 opacity-85" />
       </div>
       <div className="w-full min-w-0">
-        {msg.blocks.length === 0 && msg.status === "streaming" && (
+        {msg.blocks.length === 0 && isMsgActivelyStreaming && (
           <div className="flex items-center gap-2 py-1 text-[12.5px] text-[var(--text-muted)]">
             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--text-secondary)]" />
             <span className="thinking-shimmer">{t.chat.preparing}</span>
@@ -108,7 +111,7 @@ const AssistantTurn: React.FC<{
             key={block.id}
             block={block}
             conversationId={conversationId}
-            isRunning={msg.status === "streaming" || msg.status === "waiting_approval"}
+            isRunning={isMsgActivelyStreaming}
           />
         ))}
 
@@ -119,8 +122,8 @@ const AssistantTurn: React.FC<{
         )}
 
         {msg.status === "error" && (
-          <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-[12.5px] text-rose-300">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+          <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-[12.5px] text-rose-700 dark:text-rose-300">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500 dark:text-rose-400" />
             <span>{msg.errorMessage || t.chat.genericError}</span>
           </div>
         )}
@@ -175,23 +178,27 @@ export const ChatStage: React.FC = () => {
 
   const isPinnedToBottomRef = useRef(true);
   const programmaticScrollUntilRef = useRef(0);
+  const prevScrollTopRef = useRef(0);
   const prevConvIdRef = useRef(activeConversationId);
   const prevLatestUserMsgRef = useRef<string | null>(latestUserMessageId);
 
   const turns = useMemo(() => buildTurnNavItems(messages, isZh), [messages, isZh]);
+  const turnsRef = useRef(turns);
+  turnsRef.current = turns;
 
   const updateActiveTurnFromScroll = useCallback(() => {
     const el = scrollRef.current;
-    if (!el || turns.length === 0) return;
+    const list = turnsRef.current;
+    if (!el || list.length === 0) return;
     // Near bottom -> highlight latest turn
     if (el.scrollHeight - el.scrollTop - el.clientHeight < 60) {
-      setActiveTurnId(turns[turns.length - 1].id);
+      setActiveTurnId(list[list.length - 1].id);
       return;
     }
     const containerTop = el.getBoundingClientRect().top;
     const anchorLine = containerTop + Math.min(180, el.clientHeight * 0.3);
-    let currentId = turns[0].id;
-    for (const turn of turns) {
+    let currentId = list[0].id;
+    for (const turn of list) {
       const node = messageNodeRefs.current[turn.anchorMessageId];
       if (!node) continue;
       if (node.getBoundingClientRect().top <= anchorLine) {
@@ -201,11 +208,14 @@ export const ChatStage: React.FC = () => {
       }
     }
     setActiveTurnId(currentId);
-  }, [turns]);
+  }, []);
 
   const jumpToTurn = useCallback((anchorMessageId: string) => {
     const node = messageNodeRefs.current[anchorMessageId];
     if (!node) return;
+    // Explicitly unpin from bottom so live streaming doesn't yank user back down
+    programmaticScrollUntilRef.current = 0;
+    isPinnedToBottomRef.current = false;
     setActiveTurnId(anchorMessageId);
     node.scrollIntoView({ behavior: "smooth", block: "start" });
   }, []);
@@ -268,8 +278,9 @@ export const ChatStage: React.FC = () => {
     isPinnedToBottomRef.current = true;
     programmaticScrollUntilRef.current = Date.now() + 450;
     setShowJumpDown(false);
-    if (turns.length > 0) {
-      setActiveTurnId(turns[turns.length - 1].id);
+    const list = turnsRef.current;
+    if (list.length > 0) {
+      setActiveTurnId(list[list.length - 1].id);
     }
 
     const raf1 = requestAnimationFrame(() => {
@@ -286,7 +297,7 @@ export const ChatStage: React.FC = () => {
       cancelAnimationFrame(raf1);
       clearTimeout(t1);
     };
-  }, [activeConversationId, latestUserMessageId, turns]);
+  }, [activeConversationId, latestUserMessageId]);
 
   // Stick to bottom during live streaming unless user intentionally scrolled up
   useEffect(() => {
@@ -296,14 +307,23 @@ export const ChatStage: React.FC = () => {
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     } else {
       el.scrollTop = el.scrollHeight;
+      prevScrollTopRef.current = el.scrollTop;
     }
   }, [messages, activeConv?.liveFocus, activeConv?.currentPlan]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (Date.now() >= programmaticScrollUntilRef.current) {
+    const curTop = el.scrollTop;
+    const scrolledUp = curTop < prevScrollTopRef.current - 2;
+    prevScrollTopRef.current = curTop;
+
+    const dist = el.scrollHeight - curTop - el.clientHeight;
+    if (scrolledUp) {
+      // Any upward scroll (wheel, scrollbar thumb drag, trackpad, PageUp) immediately disengages auto-pin
+      programmaticScrollUntilRef.current = 0;
+      isPinnedToBottomRef.current = false;
+    } else if (Date.now() >= programmaticScrollUntilRef.current) {
       isPinnedToBottomRef.current = dist < 120;
     } else if (dist < 24) {
       isPinnedToBottomRef.current = true;
@@ -395,6 +415,7 @@ export const ChatStage: React.FC = () => {
                     <AssistantTurn
                       msg={msg}
                       conversationId={activeConversationId}
+                      conversationRunning={activeConv?.status === "running"}
                     />
                   )}
                 </div>

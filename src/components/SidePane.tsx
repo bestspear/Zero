@@ -85,7 +85,18 @@ function useHorizontalWheelScroll() {
   }, []);
 }
 
-const SubagentsTab: React.FC = () => {
+const traceEventIds = new WeakMap<object, number>();
+let nextTraceEventUid = 1;
+function getTraceEventKey(ev: object): string {
+  let id = traceEventIds.get(ev);
+  if (!id) {
+    id = nextTraceEventUid++;
+    traceEventIds.set(ev, id);
+  }
+  return `trace-${id}`;
+}
+
+const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) => {
   const locale = useAppStore((s) => s.locale);
   const isZh = locale === "zh-CN";
   const activeConversationId = useAppStore((s) => s.activeConversationId);
@@ -100,6 +111,8 @@ const SubagentsTab: React.FC = () => {
   const subTabsRef = useHorizontalWheelScroll();
   const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const isPinnedRef = useRef(true);
+  const prevScrollTopRef = useRef(0);
 
   const subagents: SubagentViewState[] = useMemo(
     () =>
@@ -113,8 +126,9 @@ const SubagentsTab: React.FC = () => {
     [subagentsById, activeConversationId]
   );
 
+  const preferredSubagentId = tabSubagentId || activeSubagentId;
   const activeSub =
-    subagents.find((s) => s.id === activeSubagentId) ?? subagents[0] ?? null;
+    subagents.find((s) => s.id === preferredSubagentId) ?? subagents[0] ?? null;
 
   const hasRunning = subagents.some((s) => s.status === "running");
 
@@ -146,15 +160,19 @@ const SubagentsTab: React.FC = () => {
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el || !activeSub?.id) return;
+    isPinnedRef.current = true;
     el.scrollTop = el.scrollHeight;
+    prevScrollTopRef.current = el.scrollTop;
     const raf = requestAnimationFrame(() => {
-      if (scrollRef.current) {
+      if (scrollRef.current && isPinnedRef.current) {
         scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        prevScrollTopRef.current = scrollRef.current.scrollTop;
       }
     });
     const timer = setTimeout(() => {
-      if (scrollRef.current) {
+      if (scrollRef.current && isPinnedRef.current) {
         scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        prevScrollTopRef.current = scrollRef.current.scrollTop;
       }
     }, 60);
     return () => {
@@ -166,11 +184,9 @@ const SubagentsTab: React.FC = () => {
   // Stick to bottom while active subagent streams new blocks (unless user scrolled up)
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el || activeSub?.status !== "running") return;
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (dist < 160) {
-      el.scrollTop = el.scrollHeight;
-    }
+    if (!el || activeSub?.status !== "running" || !isPinnedRef.current) return;
+    el.scrollTop = el.scrollHeight;
+    prevScrollTopRef.current = el.scrollTop;
   }, [activeSub?.id, activeSub?.status, blockCount, streamSignature]);
 
   if (subagents.length === 0) {
@@ -342,6 +358,20 @@ const SubagentsTab: React.FC = () => {
           {/* Chat-Like Live Conversation Feed (Identical visual grammar to Main Agent!) */}
           <div
             ref={scrollRef}
+            onWheel={(e) => {
+              if (e.deltaY < 0) isPinnedRef.current = false;
+            }}
+            onScroll={() => {
+              const el = scrollRef.current;
+              if (!el) return;
+              const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+              if (el.scrollTop < prevScrollTopRef.current - 4) {
+                isPinnedRef.current = false;
+              } else if (dist < 48) {
+                isPinnedRef.current = true;
+              }
+              prevScrollTopRef.current = el.scrollTop;
+            }}
             className="min-w-0 flex-1 space-y-4 overflow-x-hidden overflow-y-auto px-3.5 py-4"
           >
             {/* Assigned Task Bubble (Parent -> Subagent prompt) */}
@@ -368,7 +398,7 @@ const SubagentsTab: React.FC = () => {
                       key={block.id}
                       block={block}
                       conversationId={activeSub.id}
-                      isRunning={activeSub.status === "running"}
+                      isRunning={activeSub.status === "running" && activeMsg.status === "streaming"}
                     />
                   ))
                 ) : activeSub.status === "running" ? (
@@ -422,11 +452,11 @@ const ArtifactsTab: React.FC = () => {
 
   const list = useMemo(() => {
     const all = Object.values(artifacts).sort((a, b) => b.updatedAt - a.updatedAt);
-    const forConv = all.filter((a) => a.conversationId === activeConversationId);
-    return forConv.length > 0 ? forConv : all;
+    return all.filter((a) => a.conversationId === activeConversationId);
   }, [artifacts, activeConversationId]);
 
-  const active = (activeArtifactId && artifacts[activeArtifactId]) || list[0] || null;
+  const active =
+    (activeArtifactId && list.find((a) => a.id === activeArtifactId)) || list[0] || null;
 
   if (!active) {
     return (
@@ -675,28 +705,37 @@ const FilesTab: React.FC = () => {
           </div>
 
           <div className="flex-1 overflow-auto p-3 font-mono text-[11.5px] leading-relaxed">
-            {loadingFile ? (
+            {loadingFile || !selectedFileContent || selectedFileContent.path !== selectedFilePath ? (
               <div className="flex items-center gap-2 text-[var(--text-muted)]">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 {t.sidePane.files.readingFile}
               </div>
-            ) : selectedFileContent?.isBinary ? (
+            ) : selectedFileContent.isBinary ? (
               <div className="text-[var(--text-muted)]">
                 {t.sidePane.files.binaryNotice(selectedFileContent.size)}
               </div>
             ) : (
-              <table className="w-full border-collapse">
-                <tbody>
-                  {(selectedFileContent?.content ?? "").split("\n").map((line, idx) => (
-                    <tr key={idx} className="hover:bg-[var(--bg-hover)]">
-                      <td className="w-9 pr-3 text-right align-top text-[var(--text-muted)] select-none opacity-60">
-                        {idx + 1}
-                      </td>
-                      <td className="whitespace-pre text-[var(--text-primary)]">{line}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <>
+                {selectedFileContent.truncated && (
+                  <div className="mb-2 rounded-md border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 font-sans text-[11px] text-amber-700 dark:text-amber-300">
+                    {t.common.close === "关闭"
+                      ? `文件较大（${(selectedFileContent.size / 1024).toFixed(0)} KB），预览已截断显示前部内容。`
+                      : `Large file (${(selectedFileContent.size / 1024).toFixed(0)} KB) — preview truncated.`}
+                  </div>
+                )}
+                <table className="w-full border-collapse">
+                  <tbody>
+                    {selectedFileContent.content.split("\n").map((line, idx) => (
+                      <tr key={idx} className="hover:bg-[var(--bg-hover)]">
+                        <td className="w-9 pr-3 text-right align-top text-[var(--text-muted)] select-none opacity-60">
+                          {idx + 1}
+                        </td>
+                        <td className="whitespace-pre text-[var(--text-primary)]">{line}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </>
             )}
           </div>
         </div>
@@ -767,9 +806,9 @@ const ChangesTab: React.FC = () => {
                     key={i}
                     className={`px-3 whitespace-pre ${
                       isAdd
-                        ? "bg-emerald-500/12 text-emerald-300"
+                        ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
                         : isDel
-                          ? "bg-rose-500/12 text-rose-300"
+                          ? "bg-rose-500/12 text-rose-700 dark:text-rose-300"
                           : isHunk
                             ? "bg-[var(--bg-subtle)]/70 text-[var(--accent-text)]"
                             : "text-[var(--text-secondary)]"
@@ -967,10 +1006,10 @@ const CommandsTab: React.FC = () => {
 
               {stderrTail && (
                 <div>
-                  <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-rose-400">
+                  <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-rose-600 dark:text-rose-400">
                     stderr
                   </div>
-                  <pre className="max-h-36 overflow-auto rounded-lg border border-rose-500/25 bg-rose-500/[0.06] p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-rose-300">
+                  <pre className="max-h-36 overflow-auto rounded-lg border border-rose-500/25 bg-rose-500/[0.06] p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-rose-700 dark:text-rose-300">
                     {stderrTail}
                   </pre>
                 </div>
@@ -1080,7 +1119,7 @@ const TraceTab: React.FC = () => {
   const compactActiveSession = useAppStore((s) => s.compactActiveSession);
   const eventTrace = useAppStore((s) => s.eventTrace);
   const clearEventTrace = useAppStore((s) => s.clearEventTrace);
-  const [expandedIdx, setExpandedIdx] = useState<number | null>(0);
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const isZh = locale === "zh-CN";
 
   return (
@@ -1170,8 +1209,9 @@ const TraceTab: React.FC = () => {
             <p className="mt-1 text-[11.5px]">{t.sidePane.trace.emptyDesc}</p>
           </div>
         ) : (
-          eventTrace.map((ev, idx) => {
-            const open = expandedIdx === idx;
+          eventTrace.map((ev) => {
+            const evKey = getTraceEventKey(ev);
+            const open = expandedKey === evKey;
             const time = new Date(ev.timestamp).toLocaleTimeString([], {
               hour12: false,
               hour: "2-digit",
@@ -1180,12 +1220,12 @@ const TraceTab: React.FC = () => {
             });
             return (
               <div
-                key={`${ev.timestamp}-${idx}`}
+                key={evKey}
                 className="overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
               >
                 <button
                   type="button"
-                  onClick={() => setExpandedIdx(open ? null : idx)}
+                  onClick={() => setExpandedKey(open ? null : evKey)}
                   className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-[11.5px] hover:bg-[var(--bg-hover)]"
                 >
                   <span className="font-mono font-medium text-[var(--accent-text)]">
@@ -1209,6 +1249,15 @@ const TraceTab: React.FC = () => {
   );
 };
 
+const NON_URL_FILE_EXTS = new Set([
+  "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "md", "mdx", "css", "scss", "sass", "less",
+  "html", "htm", "yml", "yaml", "toml", "xml", "svg", "png", "jpg", "jpeg", "gif", "webp", "ico",
+  "py", "rs", "go", "java", "c", "cpp", "cc", "h", "hpp", "sh", "bash", "zsh", "sql", "txt",
+  "lock", "env", "log", "map", "vue", "svelte", "php", "rb", "swift", "kt", "kts", "dart", "cs",
+  "ini", "cfg", "conf", "csv", "tsv", "pdf", "zip", "tar", "gz", "dmg", "pkg", "exe", "dll",
+  "so", "dylib", "wasm", "prisma", "graphql", "gql",
+]);
+
 function detectNavigableUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || /\s/.test(trimmed)) return null;
@@ -1216,7 +1265,15 @@ function detectNavigableUrl(raw: string): string | null {
   if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/\S*)?$/i.test(trimmed)) {
     return `http://${trimmed}`;
   }
-  if (/^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+(:\d+)?(\/\S*)?$/.test(trimmed)) {
+  const hostMatch = /^([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(:\d+)?(\/\S*)?$/.exec(trimmed);
+  if (hostMatch) {
+    const host = hostMatch[1];
+    const hasPortOrPath = Boolean(hostMatch[2] || hostMatch[3]);
+    const tld = host.slice(host.lastIndexOf(".") + 1).toLowerCase();
+    // Avoid hijacking local code/config filenames like package.json or App.tsx as https:// URLs
+    if (!hasPortOrPath && (tld.length < 2 || NON_URL_FILE_EXTS.has(tld))) {
+      return null;
+    }
     return `https://${trimmed}`;
   }
   return null;
@@ -1426,7 +1483,7 @@ const LauncherTabView: React.FC = () => {
   );
 
   // Unified background task list (live running tasks first, then recent completed commands)
-  const taskEntries = useMemo(() => {
+  const allTaskEntries = useMemo(() => {
     const items: Array<{
       id: string;
       taskId: string | null;
@@ -1468,8 +1525,13 @@ const LauncherTabView: React.FC = () => {
       });
     }
 
-    return items.filter((item) => !q || item.label.toLowerCase().includes(q));
-  }, [activeCommands, recentCommandBlocks, nowTick, q]);
+    return items;
+  }, [activeCommands, recentCommandBlocks, nowTick]);
+
+  const taskEntries = useMemo(
+    () => allTaskEntries.filter((item) => !q || item.label.toLowerCase().includes(q)),
+    [allTaskEntries, q]
+  );
 
   const matchingFiles = useMemo(() => {
     if (!q) return [];
@@ -1526,7 +1588,7 @@ const LauncherTabView: React.FC = () => {
     }
   };
 
-  const totalBgTaskCount = activeCommands.length + recentCommandBlocks.length;
+  const totalBgTaskCount = allTaskEntries.length;
 
   return (
     <div className="flex h-full flex-col overflow-y-auto bg-[var(--bg-app)] px-5 pt-10 pb-8">
@@ -1895,7 +1957,9 @@ export const SidePane: React.FC = () => {
       <div className="min-h-0 flex-1">
         {(!activeTab || activeTab.kind === "launcher") && <LauncherTabView />}
         {activeTab?.kind === "commands" && <CommandsTab />}
-        {activeTab?.kind === "subagents" && <SubagentsTab />}
+        {activeTab?.kind === "subagents" && (
+          <SubagentsTab tabSubagentId={activeTab.subagentId} />
+        )}
         {activeTab?.kind === "browser" && <BrowserPane />}
         {activeTab?.kind === "artifacts" && <ArtifactsTab />}
         {activeTab?.kind === "files" && <FilesTab />}

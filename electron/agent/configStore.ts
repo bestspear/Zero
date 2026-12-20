@@ -136,6 +136,13 @@ export class ConfigStore {
             : [...DEFAULT_HARD_CONSTRAINTS],
       };
     } catch {
+      try {
+        if (fs.existsSync(this.filePath)) {
+          fs.copyFileSync(this.filePath, `${this.filePath}.corrupt.${Date.now()}`);
+        }
+      } catch {
+        // ignore backup failure
+      }
       return {
         ...DEFAULT_AGENT_CONFIG,
         providers: [],
@@ -145,7 +152,9 @@ export class ConfigStore {
   }
 
   private persist() {
-    fs.writeFileSync(this.filePath, JSON.stringify(this.config, null, 2), "utf8");
+    const tmpPath = `${this.filePath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(this.config, null, 2), "utf8");
+    fs.renameSync(tmpPath, this.filePath);
   }
 
   getConfig(): AgentConfig {
@@ -160,6 +169,10 @@ export class ConfigStore {
   }
 
   updateConfig(patch: Partial<AgentConfig>): AgentConfig {
+    const clampFinite = (val: unknown, fallback: number, min: number, max: number): number => {
+      const n = typeof val === "number" ? val : Number(val);
+      return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+    };
     const next: AgentConfig = {
       ...this.config,
       ...patch,
@@ -170,32 +183,26 @@ export class ConfigStore {
           : this.config.activeProviderId,
       activeModelId:
         patch.activeModelId !== undefined ? patch.activeModelId : this.config.activeModelId,
-      contextWindowTokens: Math.max(
+      contextWindowTokens: clampFinite(
+        patch.contextWindowTokens,
+        this.config.contextWindowTokens,
         4096,
-        Math.min(
-          MAX_CONTEXT_WINDOW_TOKENS,
-          Number(patch.contextWindowTokens ?? this.config.contextWindowTokens)
-        )
+        MAX_CONTEXT_WINDOW_TOKENS
       ),
-      compactionThreshold: Math.max(
+      compactionThreshold: clampFinite(
+        patch.compactionThreshold,
+        this.config.compactionThreshold,
         0.45,
-        Math.min(
-          0.92,
-          Number(patch.compactionThreshold ?? this.config.compactionThreshold)
-        )
+        0.92
       ),
-      maxOutputTokens: Math.max(
+      maxOutputTokens: clampFinite(
+        patch.maxOutputTokens,
+        this.config.maxOutputTokens,
         256,
-        Math.min(65536, Number(patch.maxOutputTokens ?? this.config.maxOutputTokens))
+        65536
       ),
-      temperature:
-        typeof patch.temperature === "number"
-          ? Math.max(0, Math.min(2, patch.temperature))
-          : this.config.temperature,
-      maxIterations: Math.max(
-        1,
-        Math.min(500, Number(patch.maxIterations ?? this.config.maxIterations))
-      ),
+      temperature: clampFinite(patch.temperature, this.config.temperature, 0, 2),
+      maxIterations: clampFinite(patch.maxIterations, this.config.maxIterations, 1, 500),
       thinkingEnabled:
         typeof patch.thinkingEnabled === "boolean"
           ? patch.thinkingEnabled
@@ -305,10 +312,11 @@ export class ConfigStore {
       ? this.config.providers.find((p) => p.id === provId && p.enabled)
       : undefined;
 
-    // If modelId was explicitly requested without a matching providerId, find the enabled provider owning that model
-    if (override?.modelId && (!prov || !prov.models.some((m) => m.id === override.modelId))) {
+    // If modelId was explicitly requested WITHOUT an explicit providerId (or that provider is gone),
+    // find an enabled provider owning that enabled model.
+    if (override?.modelId && (!override.providerId || !prov)) {
       const owner = this.config.providers.find(
-        (p) => p.enabled && p.models.some((m) => m.id === override.modelId)
+        (p) => p.enabled && p.models.some((m) => m.id === override.modelId && m.enabled)
       );
       if (owner) prov = owner;
     }
@@ -321,9 +329,8 @@ export class ConfigStore {
     if (!prov) return null;
 
     const model =
-      (modId ? prov.models.find((m) => m.id === modId) : undefined) ||
-      prov.models.find((m) => m.enabled) ||
-      prov.models[0];
+      (modId ? prov.models.find((m) => m.id === modId && m.enabled) : undefined) ||
+      prov.models.find((m) => m.enabled);
 
     if (!model) return null;
 

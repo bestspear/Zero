@@ -16,8 +16,12 @@ export const App: React.FC = () => {
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const sidePaneOpen = useAppStore((s) => s.sidePaneOpen);
   const browserFullView = useAppStore((s) => s.browserFullView);
+  const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
+  const settingsOpen = useAppStore((s) => s.settingsOpen);
+  const addProjectModalOpen = useAppStore((s) => s.addProjectModalOpen);
   const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
   const setSidePaneWidth = useAppStore((s) => s.setSidePaneWidth);
+  const setIsResizingLayout = useAppStore((s) => s.setIsResizingLayout);
   const createConversation = useAppStore((s) => s.createConversation);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const toggleSidePane = useAppStore((s) => s.toggleSidePane);
@@ -27,16 +31,26 @@ export const App: React.FC = () => {
   const dragMode = useRef<"left" | "right" | null>(null);
 
   useEffect(() => {
+    let disposed = false;
     void initWorkspace();
     let cleanupBrowser: (() => void) | undefined;
     let cleanupAgent: (() => void) | undefined;
     void initBrowser().then((unsub) => {
-      cleanupBrowser = unsub;
+      if (disposed) {
+        unsub();
+      } else {
+        cleanupBrowser = unsub;
+      }
     });
     void initAgent().then((unsub) => {
-      cleanupAgent = unsub;
+      if (disposed) {
+        unsub();
+      } else {
+        cleanupAgent = unsub;
+      }
     });
     return () => {
+      disposed = true;
       cleanupBrowser?.();
       cleanupAgent?.();
     };
@@ -76,40 +90,49 @@ export const App: React.FC = () => {
     toggleSidebar,
   ]);
 
-  // Smooth drag resizing for left & right splitters
+  // Smooth drag resizing for left & right splitters (also handles release over native WebContentsView / window blur)
   useEffect(() => {
+    const endResize = () => {
+      if (dragMode.current) {
+        dragMode.current = null;
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+        setIsResizingLayout(false);
+      }
+    };
     const onMouseMove = (e: MouseEvent) => {
+      if (!dragMode.current) return;
+      if (e.buttons === 0) {
+        endResize();
+        return;
+      }
       if (dragMode.current === "left") {
         setSidebarWidth(e.clientX);
       } else if (dragMode.current === "right") {
         setSidePaneWidth(window.innerWidth - e.clientX);
       }
     };
-    const onMouseUp = () => {
-      if (dragMode.current) {
-        dragMode.current = null;
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-      }
-    };
     window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("mouseup", endResize);
+    window.addEventListener("blur", endResize);
     return () => {
       window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("mouseup", endResize);
+      window.removeEventListener("blur", endResize);
     };
-  }, [setSidePaneWidth, setSidebarWidth]);
+  }, [setIsResizingLayout, setSidePaneWidth, setSidebarWidth]);
 
   const startResize = (side: "left" | "right") => {
     dragMode.current = side;
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
+    setIsResizingLayout(true);
   };
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-app)] text-[var(--text-primary)]">
       {/* Left Navigation Sidebar */}
-      <Sidebar />
+      {sidebarOpen && <Sidebar />}
       {sidebarOpen && (
         <div
           onMouseDown={() => startResize("left")}
@@ -136,12 +159,12 @@ export const App: React.FC = () => {
           className="w-[3px] shrink-0 cursor-col-resize bg-transparent transition hover:bg-[var(--accent)]/40"
         />
       )}
-      <SidePane />
+      {sidePaneOpen && !browserFullView && <SidePane />}
 
-      {/* Overlays */}
-      <AddProjectModal />
-      <CommandPalette />
-      <SettingsModal />
+      {/* Overlays — mount only when open so hidden modals never re-render on streaming deltas */}
+      {addProjectModalOpen && <AddProjectModal />}
+      {commandPaletteOpen && <CommandPalette />}
+      {settingsOpen && <SettingsModal />}
     </div>
   );
 };

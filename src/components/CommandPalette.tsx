@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   FileText,
@@ -43,6 +43,7 @@ export const CommandPalette: React.FC = () => {
 
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const actions: PaletteItem[] = [
@@ -175,6 +176,23 @@ export const CommandPalette: React.FC = () => {
     setActiveIdx(0);
   }, [query]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, setOpen]);
+
+  useEffect(() => {
+    if (!open) return;
+    itemRefs.current[activeIdx]?.scrollIntoView({ block: "nearest" });
+  }, [open, activeIdx]);
+
   if (!open) return null;
 
   const runItem = (item: PaletteItem) => {
@@ -202,7 +220,11 @@ export const CommandPalette: React.FC = () => {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Escape") setOpen(false);
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setOpen(false);
+              }
               if (e.key === "ArrowDown") {
                 e.preventDefault();
                 setActiveIdx((i) => (items.length ? (i + 1) % items.length : 0));
@@ -243,6 +265,9 @@ export const CommandPalette: React.FC = () => {
                     </div>
                   )}
                   <button
+                    ref={(el) => {
+                      itemRefs.current[idx] = el;
+                    }}
                     type="button"
                     onMouseEnter={() => setActiveIdx(idx)}
                     onClick={() => runItem(item)}

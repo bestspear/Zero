@@ -75,7 +75,11 @@ function readWebConfig(): AgentConfig {
 
 function writeWebConfig(cfg: AgentConfig): AgentConfig {
   if (typeof window !== "undefined") {
-    window.localStorage.setItem(WEB_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+    try {
+      window.localStorage.setItem(WEB_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+    } catch {
+      // ignore storage quota errors in web preview
+    }
   }
   return cfg;
 }
@@ -373,6 +377,14 @@ export const agentDesktopBridge = {
   ): Promise<SubagentSessionRecord[]> => {
     if (!window.zeroDesktop) return [];
     return window.zeroDesktop.agent.listSubagentSessions(parentConversationId);
+  },
+  deleteSession: async (conversationId: string): Promise<{ deletedIds: string[] }> => {
+    if (!window.zeroDesktop) return { deletedIds: [] };
+    return window.zeroDesktop.agent.deleteSession(conversationId);
+  },
+  listActiveRuns: async (): Promise<Array<{ conversationId: string; runId: string }>> => {
+    if (!window.zeroDesktop) return [];
+    return window.zeroDesktop.agent.listActiveRuns();
   },
   cancelTask: async (taskId: string): Promise<boolean> => {
     if (!window.zeroDesktop) return false;

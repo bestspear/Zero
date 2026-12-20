@@ -59,16 +59,15 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
 
   const sidePaneOpen = useAppStore((s) => s.sidePaneOpen);
   const sidePaneTab = useAppStore((s) => s.sidePaneTab);
-  const sidePaneWidth = useAppStore((s) => s.sidePaneWidth);
   const browserFullView = useAppStore((s) => s.browserFullView);
   const setBrowserFullView = useAppStore((s) => s.setBrowserFullView);
   const setSidePaneTab = useAppStore((s) => s.setSidePaneTab);
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
-  const sidebarWidth = useAppStore((s) => s.sidebarWidth);
   const settingsOpen = useAppStore((s) => s.settingsOpen);
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
   const addProjectModalOpen = useAppStore((s) => s.addProjectModalOpen);
+  const isResizingLayout = useAppStore((s) => s.isResizingLayout);
   const conversations = useAppStore((s) => s.conversations);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const activeConv = conversations.find((c) => c.id === activeConversationId);
@@ -90,10 +89,13 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
   const [selectedTool, setSelectedTool] = useState("browser_snapshot");
   const [toolTargetMode, setToolTargetMode] = useState<"active" | "headless" | "webview">("active");
   const [toolArgsDraft, setToolArgsDraft] = useState(DEFAULT_TOOL_ARGS.browser_snapshot);
+  const [toolJsonError, setToolJsonError] = useState<string | null>(null);
   const [runningTool, setRunningTool] = useState(false);
   const [capturingHeadless, setCapturingHeadless] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement>(null);
+  const boundsRafRef = useRef<number | null>(null);
+  const didAutoInitTabRef = useRef(false);
 
   // Sync address bar when active tab navigates (unless user is typing)
   useEffect(() => {
@@ -102,8 +104,9 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
     }
   }, [activeTab?.id, activeTab?.url, addressFocused]);
 
-  // Any modal overlay or non-webview tab must cleanly detach the native Chromium WebContentsView
-  const hasOverlay = settingsOpen || commandPaletteOpen || addProjectModalOpen;
+  // Any modal overlay, layout resize drag, or non-webview tab must cleanly detach the native Chromium WebContentsView
+  const hasOverlay =
+    settingsOpen || commandPaletteOpen || addProjectModalOpen || isResizingLayout;
   const isBrowserVisible = fullView
     ? browserFullView
     : sidePaneOpen && sidePaneTab === "browser" && !browserFullView;
@@ -115,16 +118,22 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
 
   const syncBounds = useCallback(() => {
     if (!shouldMountWebview || !viewportRef.current) return;
-    const rect = viewportRef.current.getBoundingClientRect();
-    void browserBridge.setBounds({
-      x: rect.left,
-      y: rect.top,
-      width: rect.width,
-      height: rect.height,
+    if (boundsRafRef.current !== null) return;
+    boundsRafRef.current = requestAnimationFrame(() => {
+      boundsRafRef.current = null;
+      const el = viewportRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      void browserBridge.setBounds({
+        x: rect.left,
+        y: rect.top,
+        width: rect.width,
+        height: rect.height,
+      });
     });
   }, [shouldMountWebview]);
 
-  // Attach / detach native WebContentsView cleanly
+  // Attach / detach native WebContentsView cleanly (ResizeObserver tracks all layout/panel size changes)
   useEffect(() => {
     if (!inDesktop) return;
 
@@ -155,21 +164,14 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
     window.addEventListener("resize", syncBounds);
 
     return () => {
+      if (boundsRafRef.current !== null) {
+        cancelAnimationFrame(boundsRafRef.current);
+        boundsRafRef.current = null;
+      }
       observer.disconnect();
       window.removeEventListener("resize", syncBounds);
     };
-  }, [
-    inDesktop,
-    shouldMountWebview,
-    syncBounds,
-    fullView,
-    browserFullView,
-    sidebarOpen,
-    sidebarWidth,
-    sidePaneWidth,
-    sessionPanelOpen,
-    toolsPanelOpen,
-  ]);
+  }, [inDesktop, shouldMountWebview, syncBounds, fullView, browserFullView]);
 
   // Detach on unmount
   useEffect(() => {
@@ -180,9 +182,15 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
     };
   }, [inDesktop]);
 
-  // Auto-open one WebView tab if user visits Browser in Electron with 0 tabs
+  // One-shot auto-open WebView tab on first Browser visit when 0 tabs exist (respects user closing last tab)
   useEffect(() => {
-    if (inDesktop && isBrowserVisible && browserState.tabs.length === 0) {
+    if (!isBrowserVisible) return;
+    if (browserState.tabs.length > 0) {
+      didAutoInitTabRef.current = true;
+      return;
+    }
+    if (inDesktop && !didAutoInitTabRef.current) {
+      didAutoInitTabRef.current = true;
       void browserBridge.createTab("webview", "https://example.com").then(() => {
         void refreshBrowserSession();
       });
@@ -221,15 +229,29 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
   const handleToolSelect = (name: string) => {
     setSelectedTool(name);
     setToolArgsDraft(DEFAULT_TOOL_ARGS[name] ?? "{}");
+    setToolJsonError(null);
   };
 
   const handleExecuteTool = async () => {
+    let parsed: Record<string, unknown> = {};
+    if (toolArgsDraft.trim()) {
+      try {
+        const raw = JSON.parse(toolArgsDraft);
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          setToolJsonError(isZh ? "工具参数必须是 JSON 对象（{ ... }）" : "Tool args must be a JSON object");
+          return;
+        }
+        parsed = raw as Record<string, unknown>;
+      } catch (err) {
+        setToolJsonError(
+          `${isZh ? "JSON 语法错误：" : "Invalid JSON: "}${err instanceof Error ? err.message : String(err)}`
+        );
+        return;
+      }
+    }
+    setToolJsonError(null);
     setRunningTool(true);
     try {
-      let parsed: Record<string, unknown> = {};
-      if (toolArgsDraft.trim()) {
-        parsed = JSON.parse(toolArgsDraft) as Record<string, unknown>;
-      }
       if (toolTargetMode === "headless" && !parsed.tabId) {
         parsed.mode = "headless";
       } else if (toolTargetMode === "webview" && !parsed.tabId) {
@@ -238,8 +260,6 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
         parsed.tabId = activeTab.id;
       }
       await runBrowserTool(selectedTool, parsed);
-    } catch (err) {
-      await runBrowserTool(selectedTool, { _parseError: String(err) });
     } finally {
       setRunningTool(false);
     }
@@ -694,7 +714,11 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
               className="h-full w-full resize-none bg-[var(--bg-app)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)] focus:outline-none"
             />
             <div className="overflow-auto bg-[var(--bg-app)]/70 p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-              {latestLog ? (
+              {toolJsonError ? (
+                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2 text-rose-600 dark:text-rose-400">
+                  {toolJsonError}
+                </div>
+              ) : latestLog ? (
                 <>
                   <div className="mb-1 flex items-center justify-between text-[10.5px]">
                     <span className={latestLog.result.ok ? "text-emerald-400" : "text-rose-400"}>

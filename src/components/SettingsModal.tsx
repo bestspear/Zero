@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   Check,
@@ -165,25 +165,36 @@ export const SettingsModal: React.FC = () => {
   const [contextWindowTokens, setContextWindowTokens] = useState(64000);
   const [compactionThreshold, setCompactionThreshold] = useState(0.78);
   const [maxOutputTokens, setMaxOutputTokens] = useState(4096);
+  const [maxOutputDraft, setMaxOutputDraft] = useState("4096");
   const [autoApprove, setAutoApprove] = useState(true);
   const [fullAccess, setFullAccess] = useState(true);
   const [constraintsText, setConstraintsText] = useState("");
   const [ctxSaved, setCtxSaved] = useState(false);
 
   const [expandedSkillId, setExpandedSkillId] = useState<string | null>(null);
+  const fetchSeqRef = useRef(0);
+  const selectedProviderIdRef = useRef<string | null>(null);
+  selectedProviderIdRef.current = selectedProviderId;
 
   const providers = agentConfig?.providers ?? [];
 
-  // Select active or first provider when modal opens
+  // Initialize Context & Rules fields when modal opens (do NOT overwrite user's unsaved edits when switching providers)
   useEffect(() => {
     if (!open || !agentConfig) return;
     setContextWindowTokens(agentConfig.contextWindowTokens);
     setCompactionThreshold(agentConfig.compactionThreshold);
     setMaxOutputTokens(agentConfig.maxOutputTokens);
+    setMaxOutputDraft(String(agentConfig.maxOutputTokens));
     setAutoApprove(agentConfig.autoApprove ?? true);
     setFullAccess(agentConfig.fullAccess ?? true);
     setConstraintsText(agentConfig.hardConstraints.join("\n"));
+    setAddingPresetOpen(false);
+    setShowApiKey(false);
+  }, [open, agentConfig]);
 
+  // Ensure selectedProviderId points to an existing provider when modal opens or providers list changes
+  useEffect(() => {
+    if (!open || !agentConfig) return;
     if (
       !selectedProviderId ||
       !agentConfig.providers.some((p) => p.id === selectedProviderId)
@@ -196,14 +207,14 @@ export const SettingsModal: React.FC = () => {
     }
   }, [open, agentConfig, selectedProviderId]);
 
-  // Sync editor fields when selectedProviderId changes
+  // Sync editor fields when modal opens or selectedProvider changes
   const selectedProvider = useMemo(
     () => providers.find((p) => p.id === selectedProviderId) ?? null,
     [providers, selectedProviderId]
   );
 
   useEffect(() => {
-    if (!selectedProvider) return;
+    if (!open || !selectedProvider) return;
     setProvName(selectedProvider.name);
     setProvProtocol(selectedProvider.protocol);
     setProvBaseUrl(selectedProvider.baseUrl);
@@ -212,8 +223,33 @@ export const SettingsModal: React.FC = () => {
     setProvModels(selectedProvider.models);
     setModelSearch("");
     setFetchStatus(null);
+    setFetchingModels(false);
     setShowApiKey(false);
-  }, [selectedProvider?.id]);
+  }, [open, selectedProvider?.id]);
+
+  // Escape key closes preset dropdown first, then the modal; outside click closes preset dropdown
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (addingPresetOpen) {
+          setAddingPresetOpen(false);
+        } else {
+          setOpen(false);
+        }
+      }
+    };
+    const onClick = () => {
+      if (addingPresetOpen) setAddingPresetOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("click", onClick);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("click", onClick);
+    };
+  }, [open, addingPresetOpen, setOpen]);
 
   const filteredModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
@@ -262,6 +298,8 @@ export const SettingsModal: React.FC = () => {
 
   const handleFetchModels = async () => {
     if (!selectedProvider) return;
+    const targetProvId = selectedProvider.id;
+    const seq = ++fetchSeqRef.current;
     // Save latest baseUrl / apiKey / protocol before fetching
     await upsertProvider({
       ...selectedProvider,
@@ -277,12 +315,15 @@ export const SettingsModal: React.FC = () => {
     setFetchStatus(null);
     try {
       const res = await fetchProviderModels({
-        providerId: selectedProvider.id,
+        providerId: targetProvId,
         protocol: provProtocol,
         baseUrl: provBaseUrl.trim(),
         apiKey: provApiKey.trim(),
         existingModels: provModels,
       });
+      if (fetchSeqRef.current !== seq || selectedProviderIdRef.current !== targetProvId) {
+        return;
+      }
       if (res.ok) {
         setProvModels(res.models);
         setFetchStatus({
@@ -298,7 +339,9 @@ export const SettingsModal: React.FC = () => {
         });
       }
     } finally {
-      setFetchingModels(false);
+      if (fetchSeqRef.current === seq) {
+        setFetchingModels(false);
+      }
     }
   };
 
@@ -364,11 +407,18 @@ export const SettingsModal: React.FC = () => {
       MAX_CONTEXT_TOKENS,
       Math.max(4096, Number(contextWindowTokens) || 64000)
     );
+    const parsedMaxOut = Number(maxOutputDraft);
+    const clampedMaxOut = Math.min(
+      65536,
+      Math.max(256, Number.isFinite(parsedMaxOut) && parsedMaxOut > 0 ? Math.round(parsedMaxOut) : maxOutputTokens || 4096)
+    );
     setContextWindowTokens(clampedCtx);
+    setMaxOutputTokens(clampedMaxOut);
+    setMaxOutputDraft(String(clampedMaxOut));
     await updateAgentConfig({
       contextWindowTokens: clampedCtx,
       compactionThreshold: Number(compactionThreshold) || 0.78,
-      maxOutputTokens: Number(maxOutputTokens) || 4096,
+      maxOutputTokens: clampedMaxOut,
       autoApprove,
       fullAccess,
       hardConstraints,
@@ -412,6 +462,27 @@ export const SettingsModal: React.FC = () => {
   const handleAddManualMcp = async () => {
     const name = mcpManualName.trim();
     if (!name) return;
+    if (!inDesktop) {
+      setMcpStatusMsg({
+        ok: false,
+        msg: isZh ? "请在桌面端运行环境下配置 MCP 服务。" : "MCP servers require the desktop app runtime.",
+      });
+      return;
+    }
+    if (mcpManualTransport !== "stdio" && !mcpManualUrl.trim()) {
+      setMcpStatusMsg({
+        ok: false,
+        msg: isZh ? "请填写 MCP 服务 URL。" : "Please enter the MCP server URL.",
+      });
+      return;
+    }
+    if (mcpManualTransport === "stdio" && !mcpManualCmd.trim()) {
+      setMcpStatusMsg({
+        ok: false,
+        msg: isZh ? "请填写 Stdio 启动命令。" : "Please enter the stdio command.",
+      });
+      return;
+    }
     setMcpBusy("add");
     setMcpStatusMsg(null);
     try {
@@ -422,6 +493,13 @@ export const SettingsModal: React.FC = () => {
               : `Bearer ${mcpManualAuth.trim()}`,
           }
         : undefined;
+      const parsedArgs =
+        mcpManualTransport === "stdio" && mcpManualArgs.trim()
+          ? Array.from(
+              mcpManualArgs.trim().matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g),
+              (m) => m[1] ?? m[2] ?? m[3]
+            )
+          : undefined;
       await upsertMcpServer({
         name,
         description: mcpManualDesc.trim() || undefined,
@@ -429,10 +507,7 @@ export const SettingsModal: React.FC = () => {
         url: mcpManualTransport !== "stdio" ? mcpManualUrl.trim() : undefined,
         headers,
         command: mcpManualTransport === "stdio" ? mcpManualCmd.trim() : undefined,
-        args:
-          mcpManualTransport === "stdio" && mcpManualArgs.trim()
-            ? mcpManualArgs.trim().split(/\s+/)
-            : undefined,
+        args: parsedArgs && parsedArgs.length > 0 ? parsedArgs : undefined,
         enabled: true,
       });
       await connectMcpServer(name);
@@ -544,7 +619,7 @@ export const SettingsModal: React.FC = () => {
             <div className="flex min-h-0 flex-1">
               {/* Provider List Column */}
               <div className="flex w-52 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-app)]/50 p-2.5">
-                <div className="relative mb-2">
+                <div className="relative mb-2" onClick={(e) => e.stopPropagation()}>
                   <button
                     type="button"
                     onClick={() => setAddingPresetOpen((v) => !v)}
@@ -764,8 +839,8 @@ export const SettingsModal: React.FC = () => {
                       <div
                         className={`rounded-lg px-3 py-2 text-[11.5px] ${
                           fetchStatus.ok
-                            ? "bg-emerald-500/10 text-emerald-400"
-                            : "bg-rose-500/10 text-rose-300"
+                            ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                            : "bg-rose-500/10 text-rose-700 dark:text-rose-300"
                         }`}
                       >
                         {fetchStatus.msg}
@@ -825,6 +900,7 @@ export const SettingsModal: React.FC = () => {
                           value={manualModelId}
                           onChange={(e) => setManualModelId(e.target.value)}
                           onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                             if (e.key === "Enter") {
                               e.preventDefault();
                               void handleAddManualModel();
@@ -992,8 +1068,24 @@ export const SettingsModal: React.FC = () => {
                     type="number"
                     min={256}
                     max={65536}
-                    value={maxOutputTokens}
-                    onChange={(e) => setMaxOutputTokens(Number(e.target.value) || 4096)}
+                    value={maxOutputDraft}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setMaxOutputDraft(raw);
+                      const num = Number(raw);
+                      if (raw.trim() !== "" && Number.isFinite(num) && num > 0) {
+                        setMaxOutputTokens(Math.round(num));
+                      }
+                    }}
+                    onBlur={() => {
+                      const num = Number(maxOutputDraft);
+                      const clamped = Math.min(
+                        65536,
+                        Math.max(256, Number.isFinite(num) && num > 0 ? Math.round(num) : 4096)
+                      );
+                      setMaxOutputTokens(clamped);
+                      setMaxOutputDraft(String(clamped));
+                    }}
                     className="w-24 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-right font-mono text-[12px] text-[var(--text-primary)]"
                   />
                 </div>
@@ -1279,7 +1371,11 @@ export const SettingsModal: React.FC = () => {
                 <div className="mt-2 flex justify-end">
                   <button
                     type="button"
-                    disabled={mcpBusy !== null || !mcpManualName.trim()}
+                    disabled={
+                      mcpBusy !== null ||
+                      !mcpManualName.trim() ||
+                      (mcpManualTransport !== "stdio" ? !mcpManualUrl.trim() : !mcpManualCmd.trim())
+                    }
                     onClick={() => void handleAddManualMcp()}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-[12px] text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-40"
                   >
@@ -1293,8 +1389,8 @@ export const SettingsModal: React.FC = () => {
                 <div
                   className={`rounded-lg border px-3 py-2 text-[12px] ${
                     mcpStatusMsg.ok
-                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
-                      : "border-rose-500/30 bg-rose-500/10 text-rose-400"
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                      : "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-400"
                   }`}
                 >
                   {mcpStatusMsg.msg}
@@ -1355,13 +1451,17 @@ export const SettingsModal: React.FC = () => {
                                 ? isZh
                                   ? `${srv.toolsCount} 个工具`
                                   : `${srv.toolsCount} tools`
-                                : srv.status === "error"
+                                : srv.status === "connecting"
                                   ? isZh
-                                    ? "连接失败"
-                                    : "Error"
-                                  : isZh
-                                    ? "未连接"
-                                    : "Disconnected"}
+                                    ? "连接中..."
+                                    : "Connecting..."
+                                  : srv.status === "error"
+                                    ? isZh
+                                      ? "连接失败"
+                                      : "Error"
+                                    : isZh
+                                      ? "未连接"
+                                      : "Disconnected"}
                             </span>
                           </button>
                           <div className="flex shrink-0 items-center gap-1">
@@ -1479,8 +1579,8 @@ export const SettingsModal: React.FC = () => {
                 <span
                   className={`shrink-0 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
                     inDesktop
-                      ? "bg-emerald-500/15 text-emerald-400"
-                      : "bg-amber-500/15 text-amber-400"
+                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                      : "bg-amber-500/15 text-amber-700 dark:text-amber-400"
                   }`}
                 >
                   {inDesktop

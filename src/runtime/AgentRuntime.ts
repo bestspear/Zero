@@ -11,7 +11,7 @@ export interface AgentRuntime {
   readonly name: string;
   readonly description: string;
   startRun(request: AgentRunRequest, emit: (event: AgentEvent) => void): Promise<void>;
-  cancelRun(runId: string): Promise<void>;
+  cancelRun(runId: string, conversationId?: string): Promise<void>;
   resolveApproval(
     runId: string,
     conversationId: string,

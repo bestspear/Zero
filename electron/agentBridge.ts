@@ -43,9 +43,15 @@ export class AgentBridge {
   private mcpManager: McpManager;
   private loopEngine: AgentLoopEngine;
   private autoResumeTriggered = false;
+  private disposed = false;
   private pendingApprovals = new Map<
     string,
-    { conversationId: string; resolve: (decision: "approved" | "rejected") => void }
+    {
+      runId: string;
+      conversationId: string;
+      parentConversationId?: string;
+      resolve: (decision: "approved" | "rejected") => void;
+    }
   >();
 
   constructor(mainWindow: BrowserWindow, browserEngine: BrowserEngine) {
@@ -71,20 +77,41 @@ export class AgentBridge {
       taskManager: this.taskManager,
       mcpManager: this.mcpManager,
     });
+
+    // Reject dangling approval prompts if the renderer reloads or crashes so tool loops never deadlock
+    this.mainWindow.webContents.on("did-start-navigation", (_e, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) {
+        this.rejectAllPendingApprovals();
+      }
+    });
+    this.mainWindow.webContents.on("render-process-gone", () => {
+      this.rejectAllPendingApprovals();
+    });
+  }
+
+  private rejectAllPendingApprovals() {
+    for (const [id, item] of this.pendingApprovals.entries()) {
+      this.pendingApprovals.delete(id);
+      item.resolve("rejected");
+    }
   }
 
   prepareShutdown() {
+    this.rejectAllPendingApprovals();
     this.loopEngine.prepareShutdown();
   }
 
   dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.rejectAllPendingApprovals();
     this.loopEngine.prepareShutdown();
     this.taskManager.disposeAll();
     this.mcpManager.disposeAll();
   }
 
   private emit(payload: Record<string, unknown>) {
-    if (this.mainWindow.isDestroyed()) return;
+    if (this.disposed || this.mainWindow.isDestroyed()) return;
     this.mainWindow.webContents.send(AGENT_EVENT_CHANNEL, {
       timestamp: Date.now(),
       ...payload,
@@ -92,30 +119,44 @@ export class AgentBridge {
   }
 
   private notifySkillsChanged() {
-    if (this.mainWindow.isDestroyed()) return;
+    if (this.disposed || this.mainWindow.isDestroyed()) return;
     this.mainWindow.webContents.send(SKILLS_CHANGED_CHANNEL, this.getSkillsSnapshot());
   }
 
   private notifyMcpChanged() {
-    if (this.mainWindow.isDestroyed()) return;
+    if (this.disposed || this.mainWindow.isDestroyed()) return;
     this.mainWindow.webContents.send(MCP_CHANGED_CHANNEL, this.mcpManager.listServers());
   }
 
   private notifyTasksChanged() {
-    if (this.mainWindow.isDestroyed()) return;
+    if (this.disposed || this.mainWindow.isDestroyed()) return;
     this.mainWindow.webContents.send(TASKS_CHANGED_CHANNEL, this.taskManager.listRunningTasks());
   }
 
   private notifyResumableChanged() {
-    if (this.mainWindow.isDestroyed()) return;
+    if (this.disposed || this.mainWindow.isDestroyed()) return;
     this.mainWindow.webContents.send(
       RESUMABLE_CHANGED_CHANNEL,
-      this.sessionStore.listResumableSessions()
+      this.listResumableSessions()
     );
   }
 
   listResumableSessions() {
-    return this.sessionStore.listResumableSessions();
+    return this.sessionStore
+      .listResumableSessions()
+      .filter((s) => !this.loopEngine.isSessionRunning(s.id));
+  }
+
+  listActiveRuns() {
+    return this.loopEngine.listActiveRuns();
+  }
+
+  deleteSession(conversationId: string): { deletedIds: string[] } {
+    this.cancelSession(conversationId);
+    const deletedIds = this.sessionStore.deleteSession(conversationId);
+    this.notifyTasksChanged();
+    this.notifyResumableChanged();
+    return { deletedIds };
   }
 
   private createHooks() {
@@ -128,7 +169,14 @@ export class AgentBridge {
         description: string;
         command?: string;
         risk: "low" | "medium" | "high";
+        isSubagentEvent?: boolean;
+        parentConversationId?: string;
+        subagentSessionId?: string;
+        subagentTitle?: string;
       }) => {
+        if (this.disposed || this.mainWindow.isDestroyed()) {
+          return Promise.resolve<"rejected">("rejected");
+        }
         if (this.configStore.getConfig().autoApprove) {
           return Promise.resolve<"approved">("approved");
         }
@@ -137,7 +185,9 @@ export class AgentBridge {
             .toString(36)
             .slice(2, 6)}`;
           this.pendingApprovals.set(approvalId, {
+            runId: info.runId,
             conversationId: info.conversationId,
+            parentConversationId: info.parentConversationId,
             resolve,
           });
           this.emit({
@@ -149,6 +199,14 @@ export class AgentBridge {
             description: info.description,
             command: info.command,
             risk: info.risk,
+            ...(info.isSubagentEvent
+              ? {
+                  isSubagentEvent: true,
+                  parentConversationId: info.parentConversationId,
+                  subagentSessionId: info.subagentSessionId,
+                  subagentTitle: info.subagentTitle,
+                }
+              : {}),
           });
         });
       },
@@ -167,24 +225,28 @@ export class AgentBridge {
       locale?: "zh-CN" | "en-US";
     }
   ): { started: boolean; runId?: string } {
-    if (this.loopEngine.isSessionRunning(conversationId)) {
+    if (this.disposed || this.loopEngine.isSessionRunning(conversationId)) {
       return { started: false };
     }
     const sess = this.sessionStore.get(conversationId);
     if (!sess) return { started: false };
     const runId = `run-res-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
-    void this.loopEngine.resumeFromSnapshot(
-      {
-        runId,
-        conversationId,
-        reason,
-        mode: overrides?.mode,
-        providerId: overrides?.providerId,
-        model: overrides?.model,
-        locale: overrides?.locale,
-      },
-      this.createHooks()
-    );
+    void this.loopEngine
+      .resumeFromSnapshot(
+        {
+          runId,
+          conversationId,
+          reason,
+          mode: overrides?.mode,
+          providerId: overrides?.providerId,
+          model: overrides?.model,
+          locale: overrides?.locale,
+        },
+        this.createHooks()
+      )
+      .catch((err) => {
+        console.error("[Zero AgentBridge] resumeFromSnapshot failed:", err);
+      });
     return { started: true, runId };
   }
 
@@ -197,7 +259,10 @@ export class AgentBridge {
     autoResumedIds: string[];
     resumable: ReturnType<SessionStore["listResumableSessions"]>;
   } {
-    const resumable = this.sessionStore.listResumableSessions();
+    if (this.disposed) {
+      return { autoResumedIds: [], resumable: [] };
+    }
+    const resumable = this.listResumableSessions();
     if (this.autoResumeTriggered) {
       return { autoResumedIds: [], resumable };
     }
@@ -211,7 +276,7 @@ export class AgentBridge {
     }
     return {
       autoResumedIds,
-      resumable: this.sessionStore.listResumableSessions(),
+      resumable: this.listResumableSessions(),
     };
   }
 
@@ -224,11 +289,14 @@ export class AgentBridge {
   }
 
   cancelSession(conversationId: string, runId?: string) {
-    // Reject only approvals belonging to this conversation
+    // Reject approvals belonging to this conversation OR any of its child subagents
     for (const [id, item] of this.pendingApprovals.entries()) {
-      if (item.conversationId === conversationId) {
-        item.resolve("rejected");
+      if (
+        item.conversationId === conversationId ||
+        item.parentConversationId === conversationId
+      ) {
         this.pendingApprovals.delete(id);
+        item.resolve("rejected");
       }
     }
     const res = this.loopEngine.cancelSession(conversationId, runId);
@@ -270,21 +338,41 @@ export class AgentBridge {
    * - If that session is idle, wakes up that exact session with a dedicated callback run!
    */
   private handleAsyncCallback(envelope: CallbackEnvelope) {
+    if (this.disposed) return;
     const target = this.sessionStore.get(envelope.targetSessionId);
     if (!target) return;
 
-    // Emit callback notification event onto the target conversation timeline
+    if (this.loopEngine.isSessionRunning(envelope.targetSessionId)) {
+      this.emit({
+        runId: `cb-ev-${envelope.id}`,
+        conversationId: envelope.targetSessionId,
+        type: "callback_received",
+        callback: envelope,
+        ...(target.role === "subagent"
+          ? {
+              isSubagentEvent: true,
+              parentConversationId: target.parentSessionId,
+              subagentSessionId: target.id,
+              subagentTitle: target.title,
+            }
+          : {}),
+      });
+      this.sessionStore.enqueueCallback(envelope.targetSessionId, envelope);
+      return;
+    }
+
+    // Never wake an already-finished subagent session as a primary run
+    if (target.role === "subagent") {
+      return;
+    }
+
+    // Emit callback notification event onto the target primary conversation timeline
     this.emit({
       runId: `cb-ev-${envelope.id}`,
       conversationId: envelope.targetSessionId,
       type: "callback_received",
       callback: envelope,
     });
-
-    if (this.loopEngine.isSessionRunning(envelope.targetSessionId)) {
-      this.sessionStore.enqueueCallback(envelope.targetSessionId, envelope);
-      return;
-    }
 
     // Target session is idle -> wake it up cleanly with the callback payload
     const runId = `run-cb-${Date.now().toString(36)}`;
@@ -485,7 +573,10 @@ export class AgentBridge {
   }
 
   startRun(request: AgentRunRequest): void {
-    void this.loopEngine.run(request, this.createHooks());
+    if (this.disposed) return;
+    void this.loopEngine.run(request, this.createHooks()).catch((err) => {
+      console.error("[Zero AgentBridge] run failed:", err);
+    });
   }
 
   cancelRun(runId: string, conversationId?: string) {
@@ -494,9 +585,12 @@ export class AgentBridge {
       return;
     }
     this.loopEngine.cancel(runId);
+    // Reject ONLY pending approvals matching this specific runId (never other conversations!)
     for (const [id, item] of this.pendingApprovals.entries()) {
-      item.resolve("rejected");
-      this.pendingApprovals.delete(id);
+      if (item.runId === runId) {
+        this.pendingApprovals.delete(id);
+        item.resolve("rejected");
+      }
     }
   }
 
@@ -507,16 +601,26 @@ export class AgentBridge {
     decision: "approved" | "rejected"
   ) {
     const item = this.pendingApprovals.get(approvalId);
+    const parentConversationId = item?.parentConversationId;
     if (item) {
       this.pendingApprovals.delete(approvalId);
       item.resolve(decision);
     }
+    const sess = this.sessionStore.get(conversationId);
+    const isSub = Boolean(parentConversationId || sess?.role === "subagent");
     this.emit({
       runId,
       conversationId,
       type: "approval_resolved",
       approvalId,
       decision,
+      ...(isSub
+        ? {
+            isSubagentEvent: true,
+            parentConversationId: parentConversationId ?? sess?.parentSessionId,
+            subagentSessionId: conversationId,
+          }
+        : {}),
     });
   }
 }

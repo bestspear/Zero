@@ -42,7 +42,7 @@ function isThinkingParamRejection(status: number, errText: string): boolean {
   if (/(context_length|maximum context|too many tokens|rate.?limit|quota|insufficient)/i.test(errText)) {
     return false;
   }
-  return /(reason|think|effort|budget|xhigh|max_tokens|temperature|unknown|extra_forbidden|unrecognized|unsupported|invalid|enum|one of|must be|not allowed|unexpected|schema)/i.test(
+  return /(reason|think|effort|budget|xhigh|max_tokens|max_completion_tokens|temperature|extra_forbidden|extra inputs are not permitted|unrecognized request argument)/i.test(
     errText
   );
 }
@@ -132,13 +132,115 @@ function createThinkTagSplitter(
   };
 }
 
-function safeJsonParse(raw: string): Record<string, unknown> {
+function safeJsonParseWithError(raw: string): {
+  args: Record<string, unknown>;
+  parseError?: string;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { args: {} };
   try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
-  } catch {
-    return {};
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { args: parsed as Record<string, unknown> };
+    }
+    return {
+      args: {},
+      parseError: `Tool arguments must be a JSON object, got ${Array.isArray(parsed) ? "array" : typeof parsed}.`,
+    };
+  } catch (err) {
+    return {
+      args: {},
+      parseError: `Malformed JSON tool arguments: ${err instanceof Error ? err.message : String(err)} (raw: ${trimmed.slice(0, 240)})`,
+    };
   }
+}
+
+const STREAM_INACTIVITY_TIMEOUT_MS = 120_000;
+
+type StreamReadChunk = Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>>;
+
+async function readStreamChunkWithTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal?: AbortSignal,
+  timeoutMs = STREAM_INACTIVITY_TIMEOUT_MS
+): Promise<StreamReadChunk> {
+  if (signal?.aborted) {
+    const abortErr = new Error("Aborted");
+    abortErr.name = "AbortError";
+    throw abortErr;
+  }
+  return await new Promise<StreamReadChunk>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const abortErr = new Error("Aborted");
+      abortErr.name = "AbortError";
+      reject(abortErr);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`LLM stream stalled for ${Math.round(timeoutMs / 1000)}s without data`));
+    }, timeoutMs);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    reader.read().then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    );
+  });
+}
+
+function sanitizeGeminiSchema(schema: unknown, depth = 0): unknown {
+  if (depth > 16 || !schema || typeof schema !== "object") return schema;
+  if (Array.isArray(schema)) {
+    return schema.map((item) => sanitizeGeminiSchema(item, depth + 1));
+  }
+  const src = schema as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const UNSUPPORTED = new Set([
+    "$schema",
+    "$id",
+    "$defs",
+    "definitions",
+    "additionalProperties",
+    "default",
+    "title",
+    "examples",
+    "const",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+  ]);
+  for (const [k, v] of Object.entries(src)) {
+    if (UNSUPPORTED.has(k)) continue;
+    if (k === "properties" && v && typeof v === "object" && !Array.isArray(v)) {
+      const cleanProps: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
+        cleanProps[pk] = sanitizeGeminiSchema(pv, depth + 1);
+      }
+      out[k] = cleanProps;
+    } else {
+      out[k] = sanitizeGeminiSchema(v, depth + 1);
+    }
+  }
+  return out;
 }
 
 function normalizeBaseUrl(provider: ResolvedLlmConfig["provider"], baseUrl: string): string {
@@ -201,6 +303,8 @@ function toOpenAiMessages(
 interface OpenAiThinkingCandidate {
   label: string;
   preserveReasoning: boolean;
+  /** Suggested thinking budget tokens for max_tokens headroom calculation */
+  budgetHintTokens?: number;
   apply: (body: Record<string, unknown>) => void;
 }
 
@@ -225,6 +329,13 @@ function buildOpenAiThinkingLadder(
   const baseLower = baseUrl.toLowerCase();
   const effort = config.thinkingEffort;
 
+  const budgetForLevel = (lvl: string): number => {
+    if (lvl === "xhigh" || lvl === "max") return 32768;
+    if (lvl === "high") return 12288;
+    if (lvl === "low") return 2048;
+    return 6144;
+  };
+
   // 1. OpenAI o1 / o3 / o4 / gpt-5 reasoning series
   if (/(^|\/)(o1|o3|o4|gpt-5)/i.test(modelLower)) {
     const levels: string[] = effort === "max" ? ["xhigh", "high"] : [effort];
@@ -232,6 +343,7 @@ function buildOpenAiThinkingLadder(
       ...levels.map((lvl) => ({
         label: `openai:${lvl}`,
         preserveReasoning: true,
+        budgetHintTokens: budgetForLevel(lvl),
         apply: (body: Record<string, unknown>) => {
           body.reasoning_effort = lvl;
           delete body.temperature;
@@ -252,6 +364,7 @@ function buildOpenAiThinkingLadder(
       ...effortTries.map((lvl) => ({
         label: `thinking+effort:${lvl}`,
         preserveReasoning: true,
+        budgetHintTokens: budgetForLevel(lvl),
         apply: (body: Record<string, unknown>) => {
           body.thinking = { type: "enabled" };
           body.reasoning_effort = lvl;
@@ -260,6 +373,7 @@ function buildOpenAiThinkingLadder(
       {
         label: "thinking:enabled",
         preserveReasoning: true,
+        budgetHintTokens: 12288,
         apply: (body: Record<string, unknown>) => {
           body.thinking = { type: "enabled" };
         },
@@ -279,6 +393,7 @@ function buildOpenAiThinkingLadder(
       ...budgets.map((b) => ({
         label: `enable_thinking:${b}`,
         preserveReasoning: true,
+        budgetHintTokens: b,
         apply: (body: Record<string, unknown>) => {
           body.enable_thinking = true;
           body.thinking_budget = b;
@@ -287,6 +402,7 @@ function buildOpenAiThinkingLadder(
       {
         label: "enable_thinking",
         preserveReasoning: true,
+        budgetHintTokens: 12288,
         apply: (body: Record<string, unknown>) => {
           body.enable_thinking = true;
         },
@@ -301,6 +417,7 @@ function buildOpenAiThinkingLadder(
     ...levels.map((lvl) => ({
       label: `effort:${lvl}`,
       preserveReasoning: true,
+      budgetHintTokens: budgetForLevel(lvl),
       apply: (body: Record<string, unknown>) => {
         body.reasoning_effort = lvl;
       },
@@ -320,13 +437,18 @@ async function callOpenAiCompatible(
   const base = normalizeBaseUrl(config.provider, config.baseUrl);
   const url = base.endsWith("/chat/completions")
     ? base
-    : /\/v\d+$/i.test(base)
+    : /(\/v\d+|\/openai)$/i.test(base)
       ? `${base}/chat/completions`
       : `${base}/v1/chat/completions`;
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (config.apiKey.trim()) {
     headers.Authorization = `Bearer ${config.apiKey.trim()}`;
   }
+
+  const modelLower = config.model.toLowerCase();
+  const baseLower = base.toLowerCase();
+  const isOpenAiReasoningSeries = /(^|\/)(o1|o3|o4|gpt-5)/i.test(modelLower);
+  const allowReasoningContentField = !baseLower.includes("api.openai.com");
 
   const ladder = buildOpenAiThinkingLadder(config, base);
   const cacheKey = thinkingCacheKey(config.provider, base, config.model, config.thinkingEffort);
@@ -336,17 +458,30 @@ async function callOpenAiCompatible(
 
   const buildBody = (candidate: OpenAiThinkingCandidate): Record<string, unknown> => {
     // When thinking is enabled, OpenAI-compatible reasoning models count thinking + answer tokens
-    // together inside `max_tokens`. Ensure enough headroom so thinking never truncates before output/tool_calls.
+    // together inside max_tokens/max_completion_tokens. Scale headroom to the candidate's actual tier.
     const effectiveMaxTokens = candidate.preserveReasoning
-      ? Math.max(config.maxOutputTokens, thinkingBudgetTokens(config.thinkingEffort) + 4096)
+      ? Math.max(
+          config.maxOutputTokens,
+          (candidate.budgetHintTokens ?? thinkingBudgetTokens(config.thinkingEffort)) + 4096
+        )
       : config.maxOutputTokens;
     const body: Record<string, unknown> = {
       model: config.model,
-      messages: toOpenAiMessages(systemPrompt, messages, candidate.preserveReasoning),
-      temperature: config.temperature,
-      max_tokens: effectiveMaxTokens,
+      messages: toOpenAiMessages(
+        systemPrompt,
+        messages,
+        candidate.preserveReasoning && allowReasoningContentField
+      ),
       stream: true,
     };
+
+    if (isOpenAiReasoningSeries) {
+      // OpenAI o1/o3/o4/gpt-5 series require `max_completion_tokens` and forbid `max_tokens` / `temperature`
+      body.max_completion_tokens = effectiveMaxTokens;
+    } else {
+      body.temperature = config.temperature;
+      body.max_tokens = effectiveMaxTokens;
+    }
 
     candidate.apply(body);
 
@@ -439,11 +574,15 @@ async function callOpenAiCompatible(
     return {
       thinking,
       text,
-      toolCalls: (msg?.tool_calls || []).map((tc) => ({
-        id: tc.id || `tc-${Date.now()}`,
-        name: tc.function.name,
-        args: safeJsonParse(tc.function.arguments || "{}"),
-      })),
+      toolCalls: (msg?.tool_calls || []).map((tc, i) => {
+        const parsed = safeJsonParseWithError(tc.function.arguments || "");
+        return {
+          id: tc.id || `tc-${Date.now()}-${i}`,
+          name: tc.function.name,
+          args: parsed.args,
+          parseError: parsed.parseError,
+        };
+      }),
       usage: {
         promptTokens: json.usage?.prompt_tokens,
         completionTokens: json.usage?.completion_tokens,
@@ -451,78 +590,138 @@ async function callOpenAiCompatible(
     };
   }
 
-  // Parse SSE stream
+  // Parse SSE stream with inactivity watchdog, EOF flush, and guaranteed reader cleanup
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   const tcMap = new Map<number, { id: string; name: string; rawArgs: string }>();
+  let lastImplicitIdx = -1;
   let usage: LlmResponse["usage"];
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line.startsWith("data:")) return;
+    const dataStr = line.slice(5).trim();
+    if (!dataStr || dataStr === "[DONE]") return;
 
-    let nlIdx: number;
-    while ((nlIdx = buffer.indexOf("\n")) !== -1) {
-      const line = buffer.slice(0, nlIdx).trim();
-      buffer = buffer.slice(nlIdx + 1);
-      if (!line.startsWith("data:")) continue;
-      const dataStr = line.slice(5).trim();
-      if (!dataStr || dataStr === "[DONE]") continue;
-
-      try {
-        const chunk = JSON.parse(dataStr) as {
-          choices?: Array<{
-            delta?: {
-              content?: string;
-              reasoning_content?: string;
-              reasoning?: string;
-              tool_calls?: Array<{
-                index?: number;
-                id?: string;
-                function?: { name?: string; arguments?: string };
-              }>;
-            };
-          }>;
-          usage?: { prompt_tokens?: number; completion_tokens?: number };
-        };
-
-        if (chunk.usage) {
-          usage = {
-            promptTokens: chunk.usage.prompt_tokens,
-            completionTokens: chunk.usage.completion_tokens,
+    try {
+      const chunk = JSON.parse(dataStr) as {
+        choices?: Array<{
+          finish_reason?: string | null;
+          delta?: {
+            content?: string;
+            reasoning_content?: string;
+            reasoning?: string;
+            tool_calls?: Array<{
+              index?: number;
+              id?: string;
+              function?: { name?: string; arguments?: string };
+            }>;
           };
-        }
+        }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
 
-        const delta = chunk.choices?.[0]?.delta;
-        if (!delta) continue;
+      if (chunk.usage) {
+        usage = {
+          promptTokens: chunk.usage.prompt_tokens,
+          completionTokens: chunk.usage.completion_tokens,
+        };
+      }
 
-        const rDelta = delta.reasoning_content || delta.reasoning;
-        if (rDelta) {
+      const firstChoice = chunk.choices?.[0];
+      const delta = firstChoice?.delta;
+      if (!delta) return;
+      const isTerminalChunk = Boolean(firstChoice?.finish_reason);
+
+      const rDelta = delta.reasoning_content || delta.reasoning;
+      if (rDelta) {
+        // Guard against OpenAI-compatible proxies that echo full accumulated reasoning in the final chunk
+        if (!(isTerminalChunk && thinking.length >= 4 && rDelta === thinking)) {
           thinking += rDelta;
           cb?.onThinkingDelta?.(rDelta);
         }
-        if (delta.content) {
+      }
+      if (delta.content) {
+        // Guard against OpenAI-compatible proxies that echo full accumulated content in the final chunk
+        if (!(isTerminalChunk && text.length >= 4 && delta.content === text)) {
           splitter.push(delta.content);
         }
-        if (Array.isArray(delta.tool_calls)) {
-          for (const tc of delta.tool_calls) {
-            const idx = tc.index ?? 0;
-            const cur = tcMap.get(idx) ?? {
-              id: tc.id || `tc-${idx}-${Date.now()}`,
-              name: "",
-              rawArgs: "",
-            };
-            if (tc.id) cur.id = tc.id;
-            if (tc.function?.name) cur.name += tc.function.name;
-            if (tc.function?.arguments) cur.rawArgs += tc.function.arguments;
-            tcMap.set(idx, cur);
-          }
-        }
-      } catch {
-        // Ignore partial non-JSON keepalive lines
       }
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          let idx: number;
+          if (typeof tc.index === "number" && Number.isFinite(tc.index)) {
+            idx = tc.index;
+            lastImplicitIdx = idx;
+          } else {
+            // Some OpenAI-compatible proxies omit `tc.index`; allocate a new slot when a new `tc.id` arrives
+            const prev = lastImplicitIdx >= 0 ? tcMap.get(lastImplicitIdx) : undefined;
+            if (!prev || (tc.id && prev.id && tc.id !== prev.id)) {
+              idx = tcMap.size;
+              lastImplicitIdx = idx;
+            } else {
+              idx = lastImplicitIdx;
+            }
+          }
+          const cur = tcMap.get(idx) ?? {
+            id: tc.id || `tc-${idx}-${Date.now()}`,
+            name: "",
+            rawArgs: "",
+          };
+          if (tc.id) cur.id = tc.id;
+          if (tc.function?.name) {
+            // Guard against proxies repeating the full function name on subsequent chunks
+            if (!cur.name) {
+              cur.name = tc.function.name;
+            } else if (tc.function.name !== cur.name && !isTerminalChunk) {
+              cur.name += tc.function.name;
+            }
+          }
+          if (tc.function?.arguments) {
+            // Guard against terminal chunk echoing full accumulated arguments
+            if (!(isTerminalChunk && cur.rawArgs.length > 0 && tc.function.arguments === cur.rawArgs)) {
+              cur.rawArgs += tc.function.arguments;
+            }
+          }
+          tcMap.set(idx, cur);
+        }
+      }
+    } catch {
+      // Ignore partial non-JSON keepalive lines
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await readStreamChunkWithTimeout(reader, signal);
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let nlIdx: number;
+      while ((nlIdx = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, nlIdx);
+        buffer = buffer.slice(nlIdx + 1);
+        processLine(line);
+      }
+    }
+    // Flush any remaining UTF-8 bytes and trailing SSE line without final newline
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const line of buffer.split("\n")) {
+        processLine(line);
+      }
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore cancel errors
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
     }
   }
 
@@ -531,11 +730,15 @@ async function callOpenAiCompatible(
   const toolCalls: ToolCallItem[] = Array.from(tcMap.entries())
     .sort((a, b) => a[0] - b[0])
     .filter(([, tc]) => Boolean(tc.name))
-    .map(([, tc]) => ({
-      id: tc.id,
-      name: tc.name,
-      args: safeJsonParse(tc.rawArgs || "{}"),
-    }));
+    .map(([i, tc]) => {
+      const parsed = safeJsonParseWithError(tc.rawArgs || "");
+      return {
+        id: tc.id || `tc-${Date.now()}-${i}`,
+        name: tc.name,
+        args: parsed.args,
+        parseError: parsed.parseError,
+      };
+    });
 
   return { thinking, text, toolCalls, usage };
 }
@@ -555,8 +758,24 @@ async function callAnthropic(
       ? `${base}/messages`
       : `${base}/v1/messages`;
 
-  // Convert MiddleMessages to Anthropic format (sanitized & safely merging adjacent user/tool turns)
+  // Convert MiddleMessages to Anthropic format (sanitized & safely merging adjacent user/tool turns).
+  // Deterministically normalize tool IDs to `^[a-zA-Z0-9_-]{1,40}$` so cross-provider switching never 400s.
   const safeMessages = sanitizeMiddleMessages(messages).messages;
+  const toolIdMap = new Map<string, string>();
+  const normAnthropicToolId = (rawId: string): string => {
+    const existing = toolIdMap.get(rawId);
+    if (existing) return existing;
+    let clean = rawId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+    if (!clean) clean = `toolu_${toolIdMap.size + 1}`;
+    // Avoid collisions after truncation/sanitization
+    const usedValues = new Set(toolIdMap.values());
+    if (usedValues.has(clean)) {
+      clean = `${clean.slice(0, 32)}_${toolIdMap.size + 1}`;
+    }
+    toolIdMap.set(rawId, clean);
+    return clean;
+  };
+
   const anthropicMessages: Array<{ role: "user" | "assistant"; content: unknown }> = [];
   for (const m of safeMessages) {
     if (m.role === "user") {
@@ -572,9 +791,20 @@ async function callAnthropic(
       }
     } else if (m.role === "assistant") {
       const blocks: Record<string, unknown>[] = [];
+      // Replay preserved signed thinking / redacted_thinking blocks verbatim BEFORE text/tool_use
+      if (Array.isArray(m.anthropicThinkingBlocks) && m.anthropicThinkingBlocks.length > 0) {
+        for (const tb of m.anthropicThinkingBlocks) {
+          blocks.push(tb);
+        }
+      }
       if (m.content) blocks.push({ type: "text", text: m.content });
       for (const tc of m.toolCalls || []) {
-        blocks.push({ type: "tool_use", id: tc.id, name: tc.name, input: tc.args });
+        blocks.push({
+          type: "tool_use",
+          id: normAnthropicToolId(tc.id),
+          name: tc.name,
+          input: tc.args,
+        });
       }
       if (blocks.length === 0) blocks.push({ type: "text", text: "(continued)" });
       anthropicMessages.push({ role: "assistant", content: blocks });
@@ -582,7 +812,7 @@ async function callAnthropic(
       const prev = anthropicMessages[anthropicMessages.length - 1];
       const trBlock = {
         type: "tool_result",
-        tool_use_id: m.toolCallId,
+        tool_use_id: normAnthropicToolId(m.toolCallId),
         content: m.content,
       };
       if (prev && prev.role === "user" && Array.isArray(prev.content)) {
@@ -670,33 +900,52 @@ async function callAnthropic(
   }
 
   const json = (await res.json()) as {
-    content?: Array<{
-      type: string;
-      text?: string;
-      thinking?: string;
-      id?: string;
-      name?: string;
-      input?: Record<string, unknown>;
-    }>;
+    content?: Array<
+      Record<string, unknown> & {
+        type: string;
+        text?: string;
+        thinking?: string;
+        signature?: string;
+        data?: string;
+        id?: string;
+        name?: string;
+        input?: Record<string, unknown>;
+      }
+    >;
     usage?: { input_tokens?: number; output_tokens?: number };
   };
 
   let thinking = "";
   let text = "";
   const toolCalls: ToolCallItem[] = [];
+  const anthropicThinkingBlocks: Array<Record<string, unknown>> = [];
 
   for (const block of json.content || []) {
-    if (block.type === "thinking" && block.thinking) {
-      thinking += block.thinking;
-      cb?.onThinkingDelta?.(block.thinking);
+    if (block.type === "thinking") {
+      if (block.thinking) {
+        thinking += block.thinking;
+        cb?.onThinkingDelta?.(block.thinking);
+      }
+      if (block.signature) {
+        anthropicThinkingBlocks.push({
+          type: "thinking",
+          thinking: block.thinking || "",
+          signature: block.signature,
+        });
+      }
+    } else if (block.type === "redacted_thinking" && typeof block.data === "string") {
+      anthropicThinkingBlocks.push({
+        type: "redacted_thinking",
+        data: block.data,
+      });
     } else if (block.type === "text" && block.text) {
       text += block.text;
       cb?.onTextDelta?.(block.text);
     } else if (block.type === "tool_use" && block.name) {
       toolCalls.push({
-        id: block.id || `tc-${Date.now()}`,
+        id: block.id || `tc-${Date.now()}-${toolCalls.length}`,
         name: block.name,
-        args: block.input || {},
+        args: block.input && typeof block.input === "object" ? block.input : {},
       });
     }
   }
@@ -705,6 +954,7 @@ async function callAnthropic(
     thinking,
     text,
     toolCalls,
+    anthropicThinkingBlocks: anthropicThinkingBlocks.length > 0 ? anthropicThinkingBlocks : undefined,
     usage: {
       promptTokens: json.usage?.input_tokens,
       completionTokens: json.usage?.output_tokens,
@@ -739,8 +989,15 @@ async function callGemini(
     } else if (m.role === "assistant") {
       const parts: Record<string, unknown>[] = [];
       if (m.content) parts.push({ text: m.content });
-      for (const tc of m.toolCalls || []) {
-        parts.push({ functionCall: { name: tc.name, args: tc.args } });
+      for (let i = 0; i < (m.toolCalls || []).length; i++) {
+        const tc = m.toolCalls![i];
+        const fcPart: Record<string, unknown> = {
+          functionCall: { name: tc.name, args: tc.args },
+        };
+        if (i === 0 && m.geminiThoughtSignature) {
+          fcPart.thoughtSignature = m.geminiThoughtSignature;
+        }
+        parts.push(fcPart);
       }
       if (parts.length === 0) parts.push({ text: "(continued)" });
       contents.push({ role: "model", parts });
@@ -786,7 +1043,10 @@ async function callGemini(
   }): Record<string, unknown> => {
     const generationConfig: Record<string, unknown> = {
       temperature: config.temperature,
-      maxOutputTokens: config.maxOutputTokens,
+      maxOutputTokens:
+        step.mode === "budget" && step.budget
+          ? Math.max(config.maxOutputTokens, step.budget + 4096)
+          : config.maxOutputTokens,
     };
     if (step.mode === "budget" && step.budget) {
       generationConfig.thinkingConfig = {
@@ -809,7 +1069,7 @@ async function callGemini(
           functionDeclarations: tools.map((t) => ({
             name: t.name,
             description: t.description,
-            parameters: t.parameters,
+            parameters: sanitizeGeminiSchema(t.parameters),
           })),
         },
       ];
@@ -856,6 +1116,7 @@ async function callGemini(
         parts?: Array<{
           text?: string;
           thought?: boolean;
+          thoughtSignature?: string;
           functionCall?: { name: string; args?: Record<string, unknown> };
         }>;
       };
@@ -865,9 +1126,13 @@ async function callGemini(
 
   let thinking = "";
   let text = "";
+  let geminiThoughtSignature: string | undefined;
   const toolCalls: ToolCallItem[] = [];
 
   for (const part of json.candidates?.[0]?.content?.parts || []) {
+    if (part.thoughtSignature && !geminiThoughtSignature) {
+      geminiThoughtSignature = part.thoughtSignature;
+    }
     if (part.thought && part.text) {
       thinking += part.text;
       cb?.onThinkingDelta?.(part.text);
@@ -887,6 +1152,7 @@ async function callGemini(
     thinking,
     text,
     toolCalls,
+    geminiThoughtSignature,
     usage: {
       promptTokens: json.usageMetadata?.promptTokenCount,
       completionTokens: json.usageMetadata?.candidatesTokenCount,

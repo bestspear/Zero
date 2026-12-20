@@ -45,6 +45,10 @@ export interface AgentLoopHooks {
     description: string;
     command?: string;
     risk: "low" | "medium" | "high";
+    isSubagentEvent?: boolean;
+    parentConversationId?: string;
+    subagentSessionId?: string;
+    subagentTitle?: string;
   }) => Promise<"approved" | "rejected">;
   onSkillsChanged: () => void;
   onSessionStateChanged?: () => void;
@@ -118,8 +122,20 @@ function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string {
     .join("\n\n");
 }
 
+function isSyntheticUserMessage(content: string, synthetic?: boolean): boolean {
+  if (synthetic) return true;
+  return (
+    content.startsWith("[Callback Received") ||
+    content.startsWith("[Plan Gate]") ||
+    content.startsWith("[Session Context Continued]") ||
+    content.startsWith("[Continue]") ||
+    content.startsWith("[异步回调到达") ||
+    content.startsWith("[20分钟执行巡检回调")
+  );
+}
+
 /**
- * Returns true if a newer user turn arrived after the last `plan` tool call
+ * Returns true if a newer real user turn arrived after the last `plan` tool call
  * (meaning the stored plan belonged to an earlier turn and is stale for the current turn).
  */
 function hasUserTurnAfterLastPlan(session: AgentSessionRecord): boolean {
@@ -127,7 +143,7 @@ function hasUserTurnAfterLastPlan(session: AgentSessionRecord): boolean {
   let lastUserIdx = -1;
   for (let i = 0; i < session.middleMessages.length; i++) {
     const m = session.middleMessages[i];
-    if (m.role === "user" && !m.content.startsWith("[Callback Received")) {
+    if (m.role === "user" && !isSyntheticUserMessage(m.content, m.synthetic)) {
       lastUserIdx = i;
     } else if (m.role === "assistant" && m.toolCalls?.some((tc) => tc.name === "plan")) {
       lastPlanIdx = i;
@@ -148,6 +164,7 @@ export class AgentLoopEngine {
   private sessionControllers = new Map<string, Set<AbortController>>();
   private runningRunIdsBySession = new Map<string, Set<string>>();
   private latestRunIdBySession = new Map<string, string>();
+  private runAliasesByCtrl = new WeakMap<AbortController, Set<string>>();
   private shuttingDown = false;
 
   constructor(deps: {
@@ -171,8 +188,28 @@ export class AgentLoopEngine {
     return (this.runningRunIdsBySession.get(sessionId)?.size ?? 0) > 0;
   }
 
+  listActiveRuns(): Array<{ conversationId: string; runId: string }> {
+    const out: Array<{ conversationId: string; runId: string }> = [];
+    for (const [conversationId, runIds] of this.runningRunIdsBySession.entries()) {
+      if (runIds.size === 0) continue;
+      const latest =
+        this.latestRunIdBySession.get(conversationId) ||
+        Array.from(runIds)[runIds.size - 1];
+      if (latest) {
+        out.push({ conversationId, runId: latest });
+      }
+    }
+    return out;
+  }
+
   private registerSessionRun(sessionId: string, runId: string, ctrl: AbortController): void {
     this.activeControllers.set(runId, ctrl);
+    let aliases = this.runAliasesByCtrl.get(ctrl);
+    if (!aliases) {
+      aliases = new Set();
+      this.runAliasesByCtrl.set(ctrl, aliases);
+    }
+    aliases.add(runId);
     let sessCtrls = this.sessionControllers.get(sessionId);
     if (!sessCtrls) {
       sessCtrls = new Set();
@@ -188,8 +225,31 @@ export class AgentLoopEngine {
     this.latestRunIdBySession.set(sessionId, runId);
   }
 
+  private aliasSessionRunId(sessionId: string, nextRunId: string, ctrl: AbortController): void {
+    this.activeControllers.set(nextRunId, ctrl);
+    let aliases = this.runAliasesByCtrl.get(ctrl);
+    if (!aliases) {
+      aliases = new Set();
+      this.runAliasesByCtrl.set(ctrl, aliases);
+    }
+    aliases.add(nextRunId);
+    let runIds = this.runningRunIdsBySession.get(sessionId);
+    if (!runIds) {
+      runIds = new Set();
+      this.runningRunIdsBySession.set(sessionId, runIds);
+    }
+    runIds.add(nextRunId);
+    this.latestRunIdBySession.set(sessionId, nextRunId);
+  }
+
   private unregisterSessionRun(sessionId: string, runId: string, ctrl: AbortController): void {
-    this.activeControllers.delete(runId);
+    const aliases = this.runAliasesByCtrl.get(ctrl);
+    const allIds = new Set<string>([runId, ...(aliases ? Array.from(aliases) : [])]);
+    for (const id of allIds) {
+      if (this.activeControllers.get(id) === ctrl) {
+        this.activeControllers.delete(id);
+      }
+    }
     const setForSession = this.sessionControllers.get(sessionId);
     if (setForSession) {
       setForSession.delete(ctrl);
@@ -199,16 +259,27 @@ export class AgentLoopEngine {
     }
     const runIds = this.runningRunIdsBySession.get(sessionId);
     if (runIds) {
-      runIds.delete(runId);
+      for (const id of allIds) {
+        runIds.delete(id);
+      }
       if (runIds.size === 0) {
         this.runningRunIdsBySession.delete(sessionId);
       }
     }
+    const latest = this.latestRunIdBySession.get(sessionId);
+    if (latest && allIds.has(latest)) {
+      this.latestRunIdBySession.delete(sessionId);
+    }
   }
 
-  private isLatestRunForSession(sessionId: string, runId: string): boolean {
+  private isLatestRunForSession(sessionId: string, runId: string, ctrl?: AbortController): boolean {
     const latest = this.latestRunIdBySession.get(sessionId);
-    return !latest || latest === runId;
+    if (!latest || latest === runId) return true;
+    if (ctrl) {
+      const aliases = this.runAliasesByCtrl.get(ctrl);
+      if (aliases?.has(latest)) return true;
+    }
+    return false;
   }
 
   /**
@@ -328,6 +399,10 @@ export class AgentLoopEngine {
     }
     this.activeControllers.clear();
     this.sessionControllers.clear();
+    this.runningRunIdsBySession.clear();
+    this.latestRunIdBySession.clear();
+    // Flush synchronously to disk before process exits so interrupted state is never lost
+    this.sessionStore.flushSync();
     return interruptedIds;
   }
 
@@ -352,6 +427,9 @@ export class AgentLoopEngine {
     afterTokens: number;
     summarizedCount: number;
   }> {
+    if (this.isSessionRunning(conversationId)) {
+      return { compacted: false, beforeTokens: 0, afterTokens: 0, summarizedCount: 0 };
+    }
     const session = this.sessionStore.get(conversationId);
     const resolved = this.configStore.resolveLlmConfig({
       providerId: session?.lastRunConfig?.providerId,
@@ -378,6 +456,7 @@ export class AgentLoopEngine {
   }
 
   async run(input: AgentLoopRunInput, hooks: AgentLoopHooks): Promise<void> {
+    this.shuttingDown = false;
     const isZh = (input.locale ?? "zh-CN") === "zh-CN";
     let latestRunId = input.runId;
     const baseFor = (rid = latestRunId) => ({ runId: rid, conversationId: input.conversationId });
@@ -493,14 +572,18 @@ export class AgentLoopEngine {
         session.skillAuthoringActive = true;
       }
 
-      // Auto-import & connect `{ "mcpServers": { ... } }` if pasted directly in the user prompt
+      // Auto-import & connect `{ "mcpServers": { ... } }` if pasted directly in the user prompt.
+      // When manual approval (`!autoApprove`) is enabled, never auto-spawn arbitrary local `stdio` commands from chat text.
       if (this.mcpManager) {
         const mcpCandidate = extractMcpJsonCandidate(input.prompt);
         if (mcpCandidate) {
           try {
             const added = this.mcpManager.importConfigJson(mcpCandidate);
+            const autoConnectList = effectiveConfig.autoApprove
+              ? added
+              : added.filter((srv) => srv.transport !== "stdio");
             await Promise.allSettled(
-              added.map((srv) =>
+              autoConnectList.map((srv) =>
                 Promise.race([
                   this.mcpManager!.connectServer(srv.id),
                   new Promise((_, reject) =>
@@ -559,12 +642,13 @@ export class AgentLoopEngine {
         initialPlanContinuityMode: hasExistingPlanOnNewTurn ? "new_turn" : undefined,
         onRunIdChanged: (nextRunId) => {
           latestRunId = nextRunId;
+          this.aliasSessionRunId(session.id, nextRunId, ctrl);
         },
       });
       latestRunId = loopOutcome.activeRunId;
 
       // Guard against a slow-unwinding cancelled run clobbering a newer run started right after Stop
-      const isCurrentRun = this.isLatestRunForSession(input.conversationId, input.runId);
+      const isCurrentRun = this.isLatestRunForSession(input.conversationId, input.runId, ctrl);
       if (isCurrentRun) {
         if (ctrl.signal.aborted && !this.shuttingDown) {
           this.sanitizeSessionHistory(
@@ -617,7 +701,7 @@ export class AgentLoopEngine {
         }
       }
     } catch (err) {
-      const isCurrentRun = this.isLatestRunForSession(input.conversationId, input.runId);
+      const isCurrentRun = this.isLatestRunForSession(input.conversationId, input.runId, ctrl);
       const s = this.sessionStore.get(input.conversationId);
       if (s && isCurrentRun) {
         this.sanitizeSessionHistory(
@@ -668,6 +752,7 @@ export class AgentLoopEngine {
     input: ResumeSessionInput,
     hooks: AgentLoopHooks
   ): Promise<void> {
+    this.shuttingDown = false;
     if (this.isSessionRunning(input.conversationId)) return;
     const session = this.sessionStore.get(input.conversationId);
     if (!session) return;
@@ -706,8 +791,11 @@ export class AgentLoopEngine {
         if (mcpCandidate) {
           try {
             const added = this.mcpManager.importConfigJson(mcpCandidate);
+            const autoConnectList = effectiveConfig.autoApprove
+              ? added
+              : added.filter((srv) => srv.transport !== "stdio");
             await Promise.allSettled(
-              added.map((srv) =>
+              autoConnectList.map((srv) =>
                 Promise.race([
                   this.mcpManager!.connectServer(srv.id),
                   new Promise((_, reject) =>
@@ -784,11 +872,12 @@ export class AgentLoopEngine {
         initialPlanContinuityMode: hasNewTurnAfterPlan ? "new_turn" : undefined,
         onRunIdChanged: (nextRunId) => {
           latestRunId = nextRunId;
+          this.aliasSessionRunId(session.id, nextRunId, ctrl);
         },
       });
       latestRunId = loopOutcome.activeRunId;
 
-      const isCurrentRun = this.isLatestRunForSession(session.id, input.runId);
+      const isCurrentRun = this.isLatestRunForSession(session.id, input.runId, ctrl);
       if (isCurrentRun) {
         if (ctrl.signal.aborted && !this.shuttingDown) {
           this.sanitizeSessionHistory(
@@ -840,7 +929,7 @@ export class AgentLoopEngine {
         }
       }
     } catch (err) {
-      const isCurrentRun = this.isLatestRunForSession(session.id, input.runId);
+      const isCurrentRun = this.isLatestRunForSession(session.id, input.runId, ctrl);
       const s = this.sessionStore.get(session.id);
       if (s && isCurrentRun) {
         this.sanitizeSessionHistory(
@@ -908,12 +997,19 @@ export class AgentLoopEngine {
     const subId = `sub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const taskId = `subtask-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
 
-    // Prevent accidental unbounded recursion if parent didn't restrict tools at max depth-1
-    const effectiveOverrides = { ...params.pinnedOverrides };
-    if (parentSession.depth + 1 >= MAX_SUBAGENT_DEPTH && !effectiveOverrides.allowedTools) {
-      effectiveOverrides.allowedTools = CORE_TOOL_SCHEMAS.map((t) => t.name).filter(
-        (n) => n !== "subagent"
-      );
+    // Enforce privilege monotonicity (child tools cannot exceed parent's allowedTools)
+    // and unconditionally strip `subagent` at MAX_SUBAGENT_DEPTH even if parent specified allowedTools.
+    const effectiveOverrides: typeof params.pinnedOverrides = { ...params.pinnedOverrides };
+    const parentAllowed = parentSession.pinnedOverrides?.allowedTools;
+    if (parentAllowed && parentAllowed.length > 0) {
+      const parentSet = new Set(parentAllowed);
+      effectiveOverrides.allowedTools = effectiveOverrides.allowedTools
+        ? effectiveOverrides.allowedTools.filter((t) => parentSet.has(t))
+        : [...parentAllowed];
+    }
+    if (parentSession.depth + 1 >= MAX_SUBAGENT_DEPTH) {
+      const baseAllowed = effectiveOverrides.allowedTools ?? CORE_TOOL_SCHEMAS.map((t) => t.name);
+      effectiveOverrides.allowedTools = baseAllowed.filter((n) => n !== "subagent");
     }
 
     const subSession = this.sessionStore.createSubagentSession({
@@ -949,6 +1045,14 @@ export class AgentLoopEngine {
           subagentSessionId: subSession.id,
           subagentTitle: params.title,
         }),
+      requestApproval: (info) =>
+        hooks.requestApproval({
+          ...info,
+          isSubagentEvent: true,
+          parentConversationId: parentSession.id,
+          subagentSessionId: subSession.id,
+          subagentTitle: params.title,
+        }),
     };
 
     const taskHandle = this.taskManager.registerTask({
@@ -958,7 +1062,11 @@ export class AgentLoopEngine {
       callbackSessionId: parentSession.id,
       subagentSessionId: subSession.id,
       autoCallback: !params.blocking && params.autoCallback,
-      cancelFn: () => subCtrl.abort(),
+      cancelFn: () => {
+        subCtrl.abort();
+        this.taskManager.cancelSessionTasks(subSession.id);
+        this.sessionStore.drainCallbacks(subSession.id);
+      },
     });
 
     // Notify UI immediately so the Right Side Pane shows the subagent live chat view right away
@@ -1072,9 +1180,16 @@ export class AgentLoopEngine {
       };
     }
 
-    // Blocking wait: propagate parent cancellation to subagent cleanly
-    const onParentAbort = () => subCtrl.abort();
-    parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    // Blocking wait: propagate parent cancellation to subagent cleanly (including pre-aborted signal)
+    const onParentAbort = () => {
+      subCtrl.abort();
+      this.taskManager.cancelSessionTasks(subSession.id);
+    };
+    if (parentSignal.aborted) {
+      onParentAbort();
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
     try {
       return await runPromise;
     } finally {
@@ -1118,6 +1233,8 @@ export class AgentLoopEngine {
     const currentBase = () => ({ runId: activeRunId, conversationId: session.id });
     let lastAssistantText = "";
     let consecutivePlanNudges = 0;
+    let emptyReplyRetries = 0;
+    let lastCompactionIter = -10;
     let toolRoundsThisTurn = 0;
     let planReminderSent = false;
     let activePlanContinuityMode: "new_turn" | "interjection" | undefined =
@@ -1268,7 +1385,8 @@ export class AgentLoopEngine {
       }
 
       // 2. Auto-compact middle history via LLM when crossing user-configured context budget
-      if (this.contextManager.needsCompaction(compiled, iterConfig)) {
+      //    (with a 2-iteration cooldown so pinned modules near the budget never trigger an infinite loop)
+      if (iter - lastCompactionIter >= 2 && this.contextManager.needsCompaction(compiled, iterConfig)) {
         const compactToolId = `${activeRunId}-compact-${iter}`;
         if (emitToUi) {
           hooks.emit({
@@ -1295,24 +1413,47 @@ export class AgentLoopEngine {
         }
 
         const cStart = Date.now();
-        const cRes = await this.contextManager.compactMiddleHistory(
-          session,
-          iterConfig,
-          CORE_TOOL_SCHEMAS,
-          (sys, usr) => callLlmTextOnly(iterConfig, sys, usr, ctrl.signal),
-          { keepTailMessages: 2 }
-        );
-        this.sessionStore.update(session);
+        lastCompactionIter = iter;
+        try {
+          const cRes = await this.contextManager.compactMiddleHistory(
+            session,
+            iterConfig,
+            CORE_TOOL_SCHEMAS,
+            (sys, usr) => callLlmTextOnly(iterConfig, sys, usr, ctrl.signal),
+            { keepTailMessages: 2 }
+          );
+          this.sessionStore.update(session);
 
-        if (emitToUi) {
-          hooks.emit({
-            ...currentBase(),
-            type: "tool_completed",
-            toolCallId: compactToolId,
-            status: "success",
-            output: `${cRes.beforeTokens} -> ${cRes.afterTokens} tokens (summarized ${cRes.summarizedCount} middle messages; 5 pinned core modules preserved)`,
-            durationMs: Date.now() - cStart,
-          });
+          if (emitToUi) {
+            hooks.emit({
+              ...currentBase(),
+              type: "tool_completed",
+              toolCallId: compactToolId,
+              status: "success",
+              output: cRes.compacted
+                ? `${cRes.beforeTokens} -> ${cRes.afterTokens} tokens (summarized ${cRes.summarizedCount} middle messages; 5 pinned core modules preserved)`
+                : "Compaction skipped (no compressible middle turns or empty summary)",
+              durationMs: Date.now() - cStart,
+            });
+          }
+        } catch (compactErr) {
+          if (emitToUi) {
+            hooks.emit({
+              ...currentBase(),
+              type: "tool_completed",
+              toolCallId: compactToolId,
+              status: "error",
+              output: compactErr instanceof Error ? compactErr.message : String(compactErr),
+              durationMs: Date.now() - cStart,
+            });
+          }
+          if (ctrl.signal.aborted || !this.isLatestRunForSession(session.id, runId, ctrl)) {
+            break;
+          }
+        }
+
+        if (ctrl.signal.aborted || !this.isLatestRunForSession(session.id, runId, ctrl)) {
+          break;
         }
 
         compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS, {
@@ -1404,7 +1545,7 @@ export class AgentLoopEngine {
 
       // If user clicked Stop (or a newer run superseded this one) while streaming finished,
       // exit cleanly without committing partial/unexecuted toolCalls into session history.
-      if (ctrl.signal.aborted || !this.isLatestRunForSession(session.id, runId)) {
+      if (ctrl.signal.aborted || !this.isLatestRunForSession(session.id, runId, ctrl)) {
         break;
       }
 
@@ -1416,12 +1557,15 @@ export class AgentLoopEngine {
         role: "assistant",
         content: response.text,
         thinking: response.thinking || undefined,
+        anthropicThinkingBlocks: response.anthropicThinkingBlocks,
+        geminiThoughtSignature: response.geminiThoughtSignature,
         toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
         timestamp: Date.now(),
       });
       this.sessionStore.update(session);
 
-      // 4. If no tool calls, check for pending interjections, late callbacks, or unfinished plan steps
+      // 4. If no tool calls, check for empty reply (e.g., thinking exhausted max_tokens),
+      //    pending interjections, late callbacks, or unfinished plan steps
       if (response.toolCalls.length === 0) {
         if (absorbPendingInterjections()) {
           continue;
@@ -1434,19 +1578,65 @@ export class AgentLoopEngine {
             role: "user",
             content: formatCallbacksForContext(lateCallbacks),
             timestamp: Date.now(),
+            synthetic: true,
           });
           this.sessionStore.update(session);
           continue;
         }
 
+        if (!response.text.trim()) {
+          if (emptyReplyRetries < 1) {
+            emptyReplyRetries += 1;
+            session.middleMessages.push({
+              role: "user",
+              content:
+                "[Continue] Your previous response contained no visible answer text or tool calls (for example, reasoning may have exhausted max output tokens). Output your concise response or invoke the next tool now.",
+              timestamp: Date.now(),
+              synthetic: true,
+            });
+            this.sessionStore.update(session);
+            continue;
+          }
+          if (emitToUi) {
+            const notice = isZh
+              ? "模型本次未返回正文输出（可能思考长度已占满最大输出上限，可在设置中调大「最大输出」或调低思考强度后重试）。"
+              : "Model returned an empty response (reasoning may have exhausted max output tokens; try increasing Max Output Tokens or lowering thinking effort).";
+            lastAssistantText = notice;
+            hooks.emit({
+              ...currentBase(),
+              type: "text_delta",
+              blockId: `${activeRunId}-empty-notice-${iter}`,
+              delta: notice,
+            });
+          }
+          return { finalText: lastAssistantText, activeRunId };
+        }
+        emptyReplyRetries = 0;
+
         // Plan Completion Gate: do NOT let the model silently abandon pending/in_progress plan steps
-        // unless background tasks are actively running (yielding for async callbacks) or it already
-        // confirmed it is blocked on user input after consecutive nudges.
+        // unless:
+        // - `plan` tool is unavailable to this session (e.g. a restricted subagent), OR
+        // - background tasks are actively running (yielding for async callbacks), OR
+        // - this is a fresh follow-up turn (`new_turn`) where the user sent a brief 1-turn message
+        //   (e.g. "你好" or a quick question) and the agent answered directly without launching tools, OR
+        // - it already confirmed it is blocked on user input after consecutive nudges.
+        const hasPlanTool = compiled.tools.some((t) => t.name === "plan");
         const unfinishedSteps = session.currentPlan.filter(
           (s) => s.status === "pending" || s.status === "in_progress"
         );
         const hasRunningBgTasks = this.taskManager.listRunningTasks(session.id).length > 0;
-        if (unfinishedSteps.length > 0 && !hasRunningBgTasks && consecutivePlanNudges < 2) {
+        const isDirectFollowUpReply =
+          activePlanContinuityMode === "new_turn" &&
+          toolRoundsThisTurn === 0 &&
+          !resumeNote &&
+          response.text.trim().length > 0;
+        if (
+          hasPlanTool &&
+          unfinishedSteps.length > 0 &&
+          !hasRunningBgTasks &&
+          !isDirectFollowUpReply &&
+          consecutivePlanNudges < 2
+        ) {
           consecutivePlanNudges += 1;
           const remainingLines = unfinishedSteps
             .map((s) => `- ${s.id} [${s.status}]: ${s.title}`)
@@ -1472,6 +1662,7 @@ export class AgentLoopEngine {
               "Only reply without tool calls if you are genuinely blocked waiting for user input/decision.",
             ].join("\n"),
             timestamp: Date.now(),
+            synthetic: true,
           });
           this.sessionStore.update(session);
           continue;
@@ -1481,6 +1672,7 @@ export class AgentLoopEngine {
       }
 
       consecutivePlanNudges = 0;
+      emptyReplyRetries = 0;
       toolRoundsThisTurn += 1;
 
       // 5. Execute requested core tools (running parallel-safe exec / subagent / MCP / read batches concurrently!)
@@ -1523,6 +1715,30 @@ export class AgentLoopEngine {
               : `${tc.name}${tc.args.action ? `.${String(tc.args.action)}` : ""}`,
             input: tc.args,
           });
+        }
+
+        // Reject malformed tool-call JSON cleanly back to the model instead of invoking with `{}`
+        if (tc.parseError) {
+          const errOut = `Invalid JSON arguments for tool "${tc.name}": ${tc.parseError}. Please re-call with valid JSON object arguments.`;
+          if (emitToUi) {
+            hooks.emit({
+              ...currentBase(),
+              type: "tool_completed",
+              toolCallId: uiToolId,
+              status: "error",
+              output: errOut,
+              durationMs: 0,
+            });
+          }
+          return {
+            tc,
+            execResult: {
+              ok: false,
+              category: initialCategory,
+              summary: `${tc.name} (invalid JSON)`,
+              output: errOut,
+            },
+          };
         }
 
         const tStart = Date.now();
@@ -1667,7 +1883,7 @@ export class AgentLoopEngine {
             : [await runOneTool(batch.items[0])];
 
           if (ctrl.signal.aborted) break;
-          if (!this.isLatestRunForSession(session.id, runId)) break;
+          if (!this.isLatestRunForSession(session.id, runId, ctrl)) break;
 
           for (const { tc, execResult } of results) {
             session.middleMessages.push({
@@ -1683,7 +1899,7 @@ export class AgentLoopEngine {
       } finally {
         // CRITICAL: Even if the user clicked Stop mid-batch, process is shutting down, or a tool
         // threw an exception, NEVER leave `response.toolCalls` with missing `role: "tool"` replies!
-        if (this.isLatestRunForSession(session.id, runId)) {
+        if (this.isLatestRunForSession(session.id, runId, ctrl)) {
           const stopNote = this.shuttingDown
             ? "[Interrupted by process shutdown before tool completed.]"
             : ctrl.signal.aborted

@@ -50,9 +50,9 @@ export class ElectronAgentRuntime implements AgentRuntime {
     }
   }
 
-  async cancelRun(runId: string): Promise<void> {
+  async cancelRun(runId: string, conversationId?: string): Promise<void> {
     if (!window.zeroDesktop) return;
-    await window.zeroDesktop.agent.cancelRun(runId);
+    await window.zeroDesktop.agent.cancelRun(runId, conversationId);
   }
 
   async resolveApproval(

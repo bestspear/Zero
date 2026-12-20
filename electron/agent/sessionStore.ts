@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import type {
   AgentSessionRecord,
@@ -37,9 +38,16 @@ export interface ResumableSessionInfo {
   updatedAt: number;
 }
 
+const MAX_PRIMARY_SESSIONS = 120;
+const MAX_SUBAGENT_SESSIONS = 150;
+const PERSIST_DEBOUNCE_MS = 250;
+
 export class SessionStore {
   private filePath: string;
   private sessions = new Map<string, AgentSessionRecord>();
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private writeInFlight: Promise<void> | null = null;
+  private dirty = false;
 
   constructor(storageDir: string) {
     fs.mkdirSync(storageDir, { recursive: true });
@@ -86,52 +94,179 @@ export class SessionStore {
         }
       }
     } catch {
-      // Start clean if unreadable
+      // Preserve corrupt file for user recovery rather than silently overwriting it
+      try {
+        if (fs.existsSync(this.filePath)) {
+          fs.renameSync(this.filePath, `${this.filePath}.corrupt.${Date.now()}`);
+        }
+      } catch {
+        // ignore backup failure
+      }
     }
   }
 
+  private collectPrunedList(): AgentSessionRecord[] {
+    const primary: AgentSessionRecord[] = [];
+    const subagents: AgentSessionRecord[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.role === "subagent") subagents.push(s);
+      else primary.push(s);
+    }
+    primary.sort((a, b) => b.updatedAt - a.updatedAt);
+    subagents.sort((a, b) => b.updatedAt - a.updatedAt);
+
+    const keptPrimary = primary.slice(0, MAX_PRIMARY_SESSIONS);
+    const keptSubagents = subagents.slice(0, MAX_SUBAGENT_SESSIONS);
+    const keptIds = new Set<string>([
+      ...keptPrimary.map((s) => s.id),
+      ...keptSubagents.map((s) => s.id),
+    ]);
+
+    // Evict dropped sessions from memory too so RAM matches disk cap
+    if (keptIds.size < this.sessions.size) {
+      for (const id of Array.from(this.sessions.keys())) {
+        if (!keptIds.has(id)) {
+          this.sessions.delete(id);
+        }
+      }
+    }
+
+    return [...keptPrimary, ...keptSubagents].sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
   private persist() {
-    const list = Array.from(this.sessions.values())
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, 150);
-    const tmpPath = `${this.filePath}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(list, null, 2), "utf8");
-    fs.renameSync(tmpPath, this.filePath);
+    this.dirty = true;
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      void this.flushAsync();
+    }, PERSIST_DEBOUNCE_MS);
+    this.persistTimer.unref?.();
+  }
+
+  private async flushAsync(): Promise<void> {
+    if (this.writeInFlight) {
+      await this.writeInFlight;
+      if (!this.dirty) return;
+    }
+    if (!this.dirty) return;
+    this.dirty = false;
+    const payload = JSON.stringify(this.collectPrunedList());
+    const tmpPath = `${this.filePath}.tmp.${process.pid}.${Date.now()}`;
+    const run = (async () => {
+      try {
+        await fsp.writeFile(tmpPath, payload, "utf8");
+        await fsp.rename(tmpPath, this.filePath);
+      } catch {
+        // Retry on next persist cycle; clean up orphan tmp
+        this.dirty = true;
+        try {
+          await fsp.unlink(tmpPath);
+        } catch {
+          // ignore
+        }
+      } finally {
+        this.writeInFlight = null;
+        if (this.dirty && !this.persistTimer) {
+          this.persistTimer = setTimeout(() => {
+            this.persistTimer = null;
+            void this.flushAsync();
+          }, PERSIST_DEBOUNCE_MS);
+          this.persistTimer.unref?.();
+        }
+      }
+    })();
+    this.writeInFlight = run;
+    await run;
   }
 
   /**
-   * Marks any primary session still in `status === "running"` as `interrupted`
+   * Synchronously flushes all pending session updates atomically to disk.
+   * Used on shutdown, interruption marking, deletion, and deterministic checkpoints.
+   */
+  flushSync() {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    this.dirty = false;
+    const payload = JSON.stringify(this.collectPrunedList());
+    const tmpPath = `${this.filePath}.tmp.sync.${process.pid}`;
+    try {
+      fs.writeFileSync(tmpPath, payload, "utf8");
+      fs.renameSync(tmpPath, this.filePath);
+    } catch {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /**
+   * Marks any session still in `status === "running"` as `interrupted`
    * (`stopReason = "process_shutdown"`). Strictly leaves `paused` (`user_paused`)
    * sessions untouched so user-paused tasks NEVER auto-resume on app restart.
    */
   markRunningAsInterrupted(): string[] {
     const interruptedIds: string[] = [];
+    let changed = false;
     for (const s of this.sessions.values()) {
       if (s.role === "primary" && s.status === "running") {
         s.status = "interrupted";
         s.stopReason = "process_shutdown";
         s.updatedAt = Date.now();
         interruptedIds.push(s.id);
+        changed = true;
       } else if (s.role === "subagent" && s.status === "running") {
         s.status = "interrupted";
         s.stopReason = "process_shutdown";
         s.updatedAt = Date.now();
+        changed = true;
       }
     }
-    if (interruptedIds.length > 0) {
-      this.persist();
+    if (changed) {
+      this.flushSync();
     }
     return interruptedIds;
+  }
+
+  /**
+   * Deletes a session and all of its descendant subagent sessions from memory and disk.
+   * Returns the list of deleted session IDs.
+   */
+  deleteSession(sessionId: string): string[] {
+    const toDelete = new Set<string>();
+    const queue = [sessionId];
+    while (queue.length > 0) {
+      const id = queue.shift()!;
+      if (toDelete.has(id)) continue;
+      if (this.sessions.has(id)) {
+        toDelete.add(id);
+      }
+      for (const s of this.sessions.values()) {
+        if (s.parentSessionId === id && !toDelete.has(s.id)) {
+          queue.push(s.id);
+        }
+      }
+    }
+    if (toDelete.size === 0) return [];
+    for (const id of toDelete) {
+      this.sessions.delete(id);
+    }
+    this.flushSync();
+    return Array.from(toDelete);
   }
 
   listResumableSessions(): ResumableSessionInfo[] {
     const out: ResumableSessionInfo[] = [];
     for (const s of this.sessions.values()) {
       if (s.role !== "primary") continue;
+      // Never list a live running session as resumable
+      if (s.status === "running") continue;
       const isShutdown =
-        s.status === "interrupted" ||
-        s.status === "running" ||
-        s.stopReason === "process_shutdown";
+        s.status === "interrupted" || s.stopReason === "process_shutdown";
       const isUserPaused =
         !isShutdown &&
         (s.status === "paused" ||
@@ -328,29 +463,41 @@ export class SessionStore {
       .slice(0, 40);
   }
 
-  listSessions(limit = 25): SessionSummaryItem[] {
-    return Array.from(this.sessions.values())
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, Math.min(100, limit))
-      .map((s) => {
-        const done = s.currentPlan.filter((p) => p.status === "done").length;
-        return {
-          id: s.id,
-          title: s.title,
-          role: s.role,
-          parentSessionId: s.parentSessionId,
-          status: s.status || "idle",
-          workspacePath: s.workspacePath,
-          originalUserRequest: s.originalUserRequest.slice(0, 160),
-          planProgress: s.currentPlan.length > 0 ? `${done}/${s.currentPlan.length}` : "none",
-          currentPlan: s.currentPlan,
-          messageCount: s.middleMessages.length,
-          compactionCount: s.compactionCount,
-          providerId: s.lastRunConfig?.providerId,
-          model: s.lastRunConfig?.model,
-          updatedAt: s.updatedAt,
-        };
-      });
+  listSessions(limit = 25, role?: "primary" | "subagent"): SessionSummaryItem[] {
+    const safeLimit = Math.min(250, Math.max(1, Math.floor(Number.isFinite(limit) ? limit : 25)));
+    const all = Array.from(this.sessions.values()).filter((s) => !role || s.role === role);
+    let ordered: AgentSessionRecord[];
+    if (!role && safeLimit >= 50) {
+      // Prioritize primary sessions first on bulk hydration so subagents never push them out
+      const primary = all
+        .filter((s) => s.role === "primary")
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      const subagents = all
+        .filter((s) => s.role === "subagent")
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      ordered = [...primary, ...subagents].slice(0, safeLimit);
+    } else {
+      ordered = all.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, safeLimit);
+    }
+    return ordered.map((s) => {
+      const done = s.currentPlan.filter((p) => p.status === "done").length;
+      return {
+        id: s.id,
+        title: s.title,
+        role: s.role,
+        parentSessionId: s.parentSessionId,
+        status: s.status || "idle",
+        workspacePath: s.workspacePath,
+        originalUserRequest: s.originalUserRequest.slice(0, 160),
+        planProgress: s.currentPlan.length > 0 ? `${done}/${s.currentPlan.length}` : "none",
+        currentPlan: s.currentPlan,
+        messageCount: s.middleMessages.length,
+        compactionCount: s.compactionCount,
+        providerId: s.lastRunConfig?.providerId,
+        model: s.lastRunConfig?.model,
+        updatedAt: s.updatedAt,
+      };
+    });
   }
 
   readSession(
@@ -405,6 +552,7 @@ export class SessionStore {
   }> {
     const q = query.trim().toLowerCase();
     if (!q) return [];
+    const safeLimit = Math.min(50, Math.max(1, Math.floor(Number.isFinite(limit) ? limit : 15)));
     const hits: Array<{
       sessionId: string;
       role: string;
@@ -418,7 +566,7 @@ export class SessionStore {
     );
 
     for (const s of sorted) {
-      if (hits.length >= limit) break;
+      if (hits.length >= safeLimit) break;
       const corpus = [
         s.originalUserRequest,
         s.compactedSummary,

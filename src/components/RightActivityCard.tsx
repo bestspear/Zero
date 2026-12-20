@@ -89,11 +89,11 @@ export const RightActivityCard: React.FC = () => {
   const hasLiveActivity = runningSubCount > 0 || activeCommands.length > 0;
 
   useEffect(() => {
-    if (!hasLiveActivity) return;
+    if (!hasLiveActivity || sidePaneOpen || collapsed) return;
     setNowTick(Date.now());
     const id = setInterval(() => setNowTick(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [hasLiveActivity]);
+  }, [hasLiveActivity, sidePaneOpen, collapsed]);
 
   // Step aside cleanly when the Right Side Pane is already open
   if (sidePaneOpen) return null;
@@ -306,8 +306,8 @@ export const RightActivityCard: React.FC = () => {
                 <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[var(--text-muted)]">
                   {diffs.length > 0 ? (
                     <>
-                      <span className="text-emerald-400">+{totalAdds}</span>
-                      <span className="text-rose-400">-{totalDels}</span>
+                      <span className="text-emerald-600 dark:text-emerald-400">+{totalAdds}</span>
+                      <span className="text-rose-600 dark:text-rose-400">-{totalDels}</span>
                     </>
                   ) : (
                     <span>0</span>
@@ -330,8 +330,8 @@ export const RightActivityCard: React.FC = () => {
                         {baseName(diff.filePath)}
                       </span>
                       <span className="shrink-0 font-mono text-[10px]">
-                        <span className="text-emerald-400">+{diff.additions}</span>{" "}
-                        <span className="text-rose-400">-{diff.deletions}</span>
+                        <span className="text-emerald-600 dark:text-emerald-400">+{diff.additions}</span>{" "}
+                        <span className="text-rose-600 dark:text-rose-400">-{diff.deletions}</span>
                       </span>
                     </button>
                   ))}

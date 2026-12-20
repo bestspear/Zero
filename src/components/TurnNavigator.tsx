@@ -130,15 +130,24 @@ export const TurnNavigator: React.FC<TurnNavigatorProps> = ({
     canUp: false,
     canDown: false,
   });
+  const turnsCountRef = useRef(turns.length);
+  turnsCountRef.current = turns.length;
 
   const updateEdgeHints = useCallback(() => {
     const rail = railRef.current;
     if (!rail) return;
-    setScrollEdge({
-      canUp: rail.scrollTop > 2,
-      canDown: rail.scrollTop + rail.clientHeight < rail.scrollHeight - 2,
-    });
+    const canUp = rail.scrollTop > 2;
+    const canDown = rail.scrollTop + rail.clientHeight < rail.scrollHeight - 2;
+    setScrollEdge((prev) =>
+      prev.canUp === canUp && prev.canDown === canDown ? prev : { canUp, canDown }
+    );
   }, []);
+
+  // Reset hover preview when switching conversations
+  useEffect(() => {
+    setHoveredIdx(null);
+    pointerYRef.current = null;
+  }, [conversationId]);
 
   // Scroll rail to bottom whenever opening/switching conversation or when new turns append
   useLayoutEffect(() => {
@@ -148,40 +157,39 @@ export const TurnNavigator: React.FC<TurnNavigatorProps> = ({
     updateEdgeHints();
   }, [conversationId, turns.length, updateEdgeHints]);
 
-  const computeHoverFromClientY = useCallback(
-    (clientY: number) => {
-      const container = containerRef.current;
-      if (!container || turns.length === 0) return;
+  const computeHoverFromClientY = useCallback((clientY: number) => {
+    const container = containerRef.current;
+    const count = turnsCountRef.current;
+    if (!container || count === 0) return;
 
-      let bestIdx = 0;
-      let bestDist = Infinity;
-      for (let i = 0; i < turns.length; i++) {
-        const btn = dotRefs.current[i];
-        if (!btn) continue;
-        const r = btn.getBoundingClientRect();
-        const mid = r.top + r.height / 2;
-        const dist = Math.abs(clientY - mid);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestIdx = i;
-        }
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < count; i++) {
+      const btn = dotRefs.current[i];
+      if (!btn) continue;
+      const r = btn.getBoundingClientRect();
+      const mid = r.top + r.height / 2;
+      const dist = Math.abs(clientY - mid);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
       }
+    }
 
-      setHoveredIdx(bestIdx);
-      const targetBtn = dotRefs.current[bestIdx];
-      const wrapper = railWrapperRef.current;
-      if (targetBtn && wrapper) {
-        const cRect = container.getBoundingClientRect();
-        const wRect = wrapper.getBoundingClientRect();
-        const bRect = targetBtn.getBoundingClientRect();
-        const dotMidY = bRect.top + bRect.height / 2;
-        // Clamp card center within outer chat container bounds, then convert to railWrapper local Y
-        const clampedViewportY = Math.max(cRect.top + 72, Math.min(cRect.bottom - 72, dotMidY));
-        setCardTopPx(clampedViewportY - wRect.top);
-      }
-    },
-    [turns.length]
-  );
+    setHoveredIdx((prev) => (prev === bestIdx ? prev : bestIdx));
+    const targetBtn = dotRefs.current[bestIdx];
+    const wrapper = railWrapperRef.current;
+    if (targetBtn && wrapper) {
+      const cRect = container.getBoundingClientRect();
+      const wRect = wrapper.getBoundingClientRect();
+      const bRect = targetBtn.getBoundingClientRect();
+      const dotMidY = bRect.top + bRect.height / 2;
+      // Clamp card center within outer chat container bounds, then convert to railWrapper local Y
+      const clampedViewportY = Math.max(cRect.top + 72, Math.min(cRect.bottom - 72, dotMidY));
+      const nextTop = clampedViewportY - wRect.top;
+      setCardTopPx((prev) => (Math.abs(prev - nextTop) < 0.5 ? prev : nextTop));
+    }
+  }, []);
 
   const stopAutoScroll = useCallback(() => {
     if (rafRef.current !== null) {
@@ -192,6 +200,19 @@ export const TurnNavigator: React.FC<TurnNavigatorProps> = ({
 
   const ensureAutoScrollLoop = useCallback(() => {
     if (rafRef.current !== null) return;
+    const initialRail = railRef.current;
+    const initialY = pointerYRef.current;
+    if (!initialRail || initialY === null) return;
+    const initialMax = initialRail.scrollHeight - initialRail.clientHeight;
+    if (initialMax <= 1) return;
+    const initialRect = initialRail.getBoundingClientRect();
+    const initialRelY = initialY - initialRect.top;
+    const inTopZone = initialRelY >= -16 && initialRelY <= HOT_ZONE_PX && initialRail.scrollTop > 0;
+    const inBottomZone =
+      initialRelY >= initialRect.height - HOT_ZONE_PX &&
+      initialRelY <= initialRect.height + 16 &&
+      initialRail.scrollTop < initialMax;
+    if (!inTopZone && !inBottomZone) return;
 
     const step = () => {
       const rail = railRef.current;

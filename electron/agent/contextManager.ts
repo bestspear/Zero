@@ -547,16 +547,32 @@ export class ContextManager {
     const toCompact = session.middleMessages.slice(0, cutIdx);
     const preservedTail = session.middleMessages.slice(cutIdx);
 
+    const MAX_COMPACT_INPUT_CHARS = 120_000;
     const transcriptParts: string[] = [];
+    let usedChars = 0;
     if (session.compactedSummary.trim()) {
-      transcriptParts.push(`[Previous Summary]\n${session.compactedSummary.trim()}`);
+      const prevBlock = `[Previous Summary]\n${session.compactedSummary.trim().slice(0, 12_000)}`;
+      transcriptParts.push(prevBlock);
+      usedChars += prevBlock.length;
     }
-    transcriptParts.push(
-      "[Middle Turns To Compact]\n" +
-        toCompact
-          .map((m, i) => `#${i + 1} ${serializeMiddleMessage(m).slice(0, 4000)}`)
-          .join("\n\n")
-    );
+    const serializedTurns: string[] = [];
+    // Walk backwards from most recent turn in `toCompact` so if history is huge,
+    // we keep the freshest turns within MAX_COMPACT_INPUT_CHARS.
+    const budgetForTurns = Math.max(8_000, MAX_COMPACT_INPUT_CHARS - usedChars);
+    let turnsChars = 0;
+    for (let i = toCompact.length - 1; i >= 0; i--) {
+      const entry = `#${i + 1} ${serializeMiddleMessage(toCompact[i]).slice(0, 4000)}`;
+      if (turnsChars + entry.length > budgetForTurns && serializedTurns.length > 0) {
+        serializedTurns.push(
+          `[... ${i + 1} earlier turns omitted from compactor input due to length cap ...]`
+        );
+        break;
+      }
+      serializedTurns.push(entry);
+      turnsChars += entry.length + 2;
+    }
+    serializedTurns.reverse();
+    transcriptParts.push("[Middle Turns To Compact]\n" + serializedTurns.join("\n\n"));
 
     const compactSystem = [
       "You are a precise working-memory compactor.",
@@ -567,8 +583,18 @@ export class ContextManager {
     ].join("\n");
 
     const summary = (await summarizeWithLlm(compactSystem, transcriptParts.join("\n\n"))).trim();
+    if (!summary) {
+      // Never discard working history when the summarizer returns empty output
+      return {
+        compacted: false,
+        beforeTokens: before.breakdown.totalTokens,
+        afterTokens: before.breakdown.totalTokens,
+        summarizedCount: 0,
+        summary: session.compactedSummary,
+      };
+    }
 
-    session.compactedSummary = summary || session.compactedSummary;
+    session.compactedSummary = summary;
     session.middleMessages = sanitizeMiddleMessages(preservedTail).messages;
     session.compactionCount += 1;
 

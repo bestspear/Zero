@@ -21,6 +21,8 @@ export interface TrackedTaskSnapshot {
   error?: string;
 }
 
+const MAX_FINISHED_TASKS_RETAINED = 100;
+
 interface InternalTask {
   id: string;
   kind: TrackedTaskKind;
@@ -31,7 +33,8 @@ interface InternalTask {
   startedAt: number;
   finishedAt?: number;
   checkpointCount: number;
-  checkpointTimer?: ReturnType<typeof setInterval>;
+  checkpointIntervalMs: number;
+  checkpointTimer?: ReturnType<typeof setTimeout>;
   getLiveState?: () => Record<string, unknown>;
   result?: Record<string, unknown>;
   error?: string;
@@ -96,6 +99,83 @@ export class TaskManager {
     };
   }
 
+  private clearCheckpointTimer(task: InternalTask) {
+    if (task.checkpointTimer) {
+      clearTimeout(task.checkpointTimer);
+      task.checkpointTimer = undefined;
+    }
+  }
+
+  /**
+   * Schedules a resettable one-shot watchdog timer so:
+   * - While a blocking `wait()` is attached, no duplicate async checkpoint fires.
+   * - As soon as `wait()` detaches (e.g. timed out or aborted), a fresh full
+   *   checkpoint window starts instead of firing immediately or getting swallowed.
+   */
+  private scheduleCheckpoint(task: InternalTask) {
+    this.clearCheckpointTimer(task);
+    if (
+      task.status !== "running" ||
+      task.checkpointIntervalMs <= 0 ||
+      task.activeWaiters > 0 ||
+      !task.autoCallback
+    ) {
+      return;
+    }
+
+    task.checkpointTimer = setTimeout(() => {
+      task.checkpointTimer = undefined;
+      if (task.status !== "running") return;
+      if (task.activeWaiters > 0 || !task.autoCallback) return;
+
+      task.checkpointCount += 1;
+      const snap = this.toSnapshot(task);
+      const mins = Math.max(1, Math.round(snap.durationMs / 60000));
+      const kindLabel =
+        task.kind === "subagent" ? "子 Agent" : task.kind === "mcp" ? "MCP 任务" : "命令";
+
+      try {
+        this.onUnconsumedCallback({
+          id: `cb-chk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          taskId: task.id,
+          kind: task.kind,
+          targetSessionId: task.callbackSessionId,
+          sourceSessionId: task.subagentSessionId,
+          label: task.label,
+          status: "checkpoint",
+          summary: `${kindLabel}「${task.label}」已运行约 ${mins} 分钟（第 ${task.checkpointCount} 次巡检）尚未结束，请检查是否继续挂载等待或终止。`,
+          payload: {
+            taskId: task.id,
+            kind: task.kind,
+            status: "running",
+            checkpointCount: task.checkpointCount,
+            durationMs: snap.durationMs,
+            liveState: snap.liveState,
+            hint:
+              'Call `wait({ taskIds: [taskId] })` to re-attach and wait for completion / next 20-min checkpoint, or `exec({ action: "kill", taskId })` if stuck.',
+          },
+          createdAt: Date.now(),
+        });
+      } catch {
+        // ignore callback handler error
+      }
+
+      // Schedule next recurring checkpoint window while task remains running
+      this.scheduleCheckpoint(task);
+    }, task.checkpointIntervalMs);
+    task.checkpointTimer.unref?.();
+  }
+
+  private pruneFinishedTasks() {
+    const finished = Array.from(this.tasks.values())
+      .filter((t) => t.status !== "running")
+      .sort((a, b) => (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt));
+    if (finished.length <= MAX_FINISHED_TASKS_RETAINED) return;
+    for (const stale of finished.slice(MAX_FINISHED_TASKS_RETAINED)) {
+      this.tasks.delete(stale.id);
+    }
+  }
+
   registerTask(params: {
     id: string;
     kind: TrackedTaskKind;
@@ -120,6 +200,13 @@ export class TaskManager {
       resolveDone = resolve;
     });
 
+    const checkpointMs =
+      params.checkpointIntervalMs !== undefined
+        ? params.checkpointIntervalMs
+        : params.kind === "command" || params.kind === "mcp"
+          ? DEFAULT_CHECKPOINT_INTERVAL_MS
+          : 0;
+
     const task: InternalTask = {
       id: params.id,
       kind: params.kind,
@@ -129,6 +216,7 @@ export class TaskManager {
       status: "running",
       startedAt: Date.now(),
       checkpointCount: 0,
+      checkpointIntervalMs: Math.max(0, checkpointMs),
       getLiveState: params.getLiveState,
       autoCallback: params.autoCallback !== false,
       callbackConsumed: false,
@@ -138,56 +226,8 @@ export class TaskManager {
       resolveDone,
     };
 
-    const checkpointMs =
-      params.checkpointIntervalMs !== undefined
-        ? params.checkpointIntervalMs
-        : params.kind === "command" || params.kind === "mcp"
-          ? DEFAULT_CHECKPOINT_INTERVAL_MS
-          : 0;
-
-    if (checkpointMs > 0) {
-      task.checkpointTimer = setInterval(() => {
-        if (task.status !== "running") {
-          if (task.checkpointTimer) clearInterval(task.checkpointTimer);
-          return;
-        }
-        task.checkpointCount += 1;
-        // If a blocking `wait()` is actively attached, `wait()` itself returns on timeout.
-        // Only fire async checkpoint callback when no waiter is currently blocking on it.
-        if (task.activeWaiters > 0 || !task.autoCallback) return;
-
-        const snap = this.toSnapshot(task);
-        const mins = Math.max(1, Math.round(snap.durationMs / 60000));
-        const kindLabel =
-          task.kind === "subagent" ? "子 Agent" : task.kind === "mcp" ? "MCP 任务" : "命令";
-
-        this.onUnconsumedCallback({
-          id: `cb-chk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-          taskId: task.id,
-          kind: task.kind,
-          targetSessionId: task.callbackSessionId,
-          sourceSessionId: task.subagentSessionId,
-          label: task.label,
-          status: "checkpoint",
-          summary: `${kindLabel}「${task.label}」已运行约 ${mins} 分钟（第 ${task.checkpointCount} 次巡检）尚未结束，请检查是否继续挂载等待或终止。`,
-          payload: {
-            taskId: task.id,
-            kind: task.kind,
-            status: "running",
-            checkpointCount: task.checkpointCount,
-            durationMs: snap.durationMs,
-            liveState: snap.liveState,
-            hint:
-              "Call `wait({ taskIds: [taskId] })` to re-attach and wait for completion / next 20-min checkpoint, or `exec({ action: \"kill\", taskId })` if stuck.",
-          },
-          createdAt: Date.now(),
-        });
-      }, checkpointMs);
-      // Do not prevent process exit if Electron shuts down
-      task.checkpointTimer.unref?.();
-    }
-
     this.tasks.set(task.id, task);
+    this.scheduleCheckpoint(task);
     this.notifyChanged();
 
     const complete = (
@@ -196,10 +236,7 @@ export class TaskManager {
       error?: string
     ) => {
       if (task.status !== "running") return;
-      if (task.checkpointTimer) {
-        clearInterval(task.checkpointTimer);
-        task.checkpointTimer = undefined;
-      }
+      this.clearCheckpointTimer(task);
       task.status = status;
       task.finishedAt = Date.now();
       task.result = result;
@@ -212,6 +249,7 @@ export class TaskManager {
         task.callbackConsumed = true;
       }
       task.resolveDone(snap);
+      this.pruneFinishedTasks();
       this.notifyChanged();
 
       // Deliver callback to callbackSessionId ONLY if no blocking waiter consumed it
@@ -225,26 +263,30 @@ export class TaskManager {
             ? `${kindLabel}「${task.label}」已完成 (${snap.durationMs}ms)`
             : `${kindLabel}「${task.label}」${status}: ${error || ""}`;
 
-        this.onUnconsumedCallback({
-          id: `cb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-          taskId: task.id,
-          kind: task.kind,
-          targetSessionId: task.callbackSessionId,
-          sourceSessionId: task.subagentSessionId,
-          label: task.label,
-          status,
-          summary,
-          payload: {
+        try {
+          this.onUnconsumedCallback({
+            id: `cb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
             taskId: task.id,
             kind: task.kind,
-            subagentSessionId: task.subagentSessionId,
+            targetSessionId: task.callbackSessionId,
+            sourceSessionId: task.subagentSessionId,
+            label: task.label,
             status,
-            durationMs: snap.durationMs,
-            result: task.result,
-            error: task.error,
-          },
-          createdAt: Date.now(),
-        });
+            summary,
+            payload: {
+              taskId: task.id,
+              kind: task.kind,
+              subagentSessionId: task.subagentSessionId,
+              status,
+              durationMs: snap.durationMs,
+              result: task.result,
+              error: task.error,
+            },
+            createdAt: Date.now(),
+          });
+        } catch {
+          // ignore callback handler error
+        }
       });
     };
 
@@ -284,12 +326,13 @@ export class TaskManager {
   cancelTask(taskId: string): boolean {
     const t = this.tasks.get(taskId);
     if (!t || t.status !== "running") return false;
-    if (t.checkpointTimer) {
-      clearInterval(t.checkpointTimer);
-      t.checkpointTimer = undefined;
-    }
+    this.clearCheckpointTimer(t);
     t.callbackConsumed = true;
-    t.cancelFn();
+    try {
+      t.cancelFn();
+    } catch {
+      // ignore cancelFn error so task state still settles
+    }
     // If cancelFn didn't synchronously call complete(), mark cancelled so waiter & UI settle immediately
     if (t.status === "running") {
       t.status = "cancelled";
@@ -297,6 +340,7 @@ export class TaskManager {
       t.error = "Cancelled by user";
       t.resolveDone(this.toSnapshot(t));
     }
+    this.pruneFinishedTasks();
     this.notifyChanged();
     return true;
   }
@@ -330,10 +374,7 @@ export class TaskManager {
 
   disposeAll() {
     for (const t of this.tasks.values()) {
-      if (t.checkpointTimer) {
-        clearInterval(t.checkpointTimer);
-        t.checkpointTimer = undefined;
-      }
+      this.clearCheckpointTimer(t);
       if (t.status === "running") {
         t.callbackConsumed = true;
         try {
@@ -341,8 +382,15 @@ export class TaskManager {
         } catch {
           // ignore
         }
+        if (t.status === "running") {
+          t.status = "cancelled";
+          t.finishedAt = Date.now();
+          t.error = "Disposed";
+          t.resolveDone(this.toSnapshot(t));
+        }
       }
     }
+    this.tasks.clear();
   }
 
   /**
@@ -372,25 +420,42 @@ export class TaskManager {
       Math.max(100, params.timeoutMs ?? DEFAULT_CHECKPOINT_INTERVAL_MS)
     );
 
-    const requestedIds =
-      params.taskIds.length > 0
-        ? params.taskIds
-        : Array.from(this.tasks.values())
-            .filter(
-              (t) => t.callbackSessionId === params.callbackSessionId && t.status === "running"
-            )
-            .map((t) => t.id);
+    const requestedIds = Array.from(
+      new Set(
+        params.taskIds.length > 0
+          ? params.taskIds
+          : Array.from(this.tasks.values())
+              .filter(
+                (t) => t.callbackSessionId === params.callbackSessionId && t.status === "running"
+              )
+              .map((t) => t.id)
+      )
+    );
 
     const missing: string[] = [];
     const matched: InternalTask[] = [];
     for (const id of requestedIds) {
       const task = this.tasks.get(id);
-      if (!task) missing.push(id);
-      else matched.push(task);
+      // Enforce session ownership so one session cannot wait/consume another session's tasks
+      if (!task || task.callbackSessionId !== params.callbackSessionId) {
+        missing.push(id);
+      } else {
+        matched.push(task);
+      }
     }
 
     if (matched.length === 0) {
       return { timedOut: false, aborted: false, completed: [], stillRunning: [], missing };
+    }
+
+    if (params.signal?.aborted) {
+      return {
+        timedOut: false,
+        aborted: true,
+        completed: [],
+        stillRunning: matched.filter((t) => t.status === "running").map((t) => this.toSnapshot(t)),
+        missing,
+      };
     }
 
     const consumeCompleted = () => {
@@ -417,6 +482,7 @@ export class TaskManager {
     // Register active waiter synchronously BEFORE awaiting so `complete()` suppresses duplicate async callbacks
     for (const t of matched) {
       t.activeWaiters += 1;
+      this.clearCheckpointTimer(t);
     }
 
     let timedOut = false;
@@ -447,6 +513,7 @@ export class TaskManager {
           timedOut = true;
           done();
         }, timeoutMs);
+        timer.unref?.();
 
         if (params.signal?.aborted) {
           aborted = true;
@@ -459,8 +526,13 @@ export class TaskManager {
     } finally {
       for (const t of matched) {
         t.activeWaiters = Math.max(0, t.activeWaiters - 1);
+        if (t.activeWaiters === 0 && t.status === "running") {
+          this.scheduleCheckpoint(t);
+        }
       }
-      consumeCompleted();
+      if (!aborted) {
+        consumeCompleted();
+      }
     }
 
     return {

@@ -86,6 +86,8 @@ export function sanitizeMiddleMessages(
         role: "assistant",
         content: typeof m.content === "string" ? m.content : "",
         thinking: m.thinking,
+        ...(m.anthropicThinkingBlocks ? { anthropicThinkingBlocks: m.anthropicThinkingBlocks } : {}),
+        ...(m.geminiThoughtSignature ? { geminiThoughtSignature: m.geminiThoughtSignature } : {}),
         timestamp: m.timestamp,
       });
       i += 1;
@@ -109,6 +111,8 @@ export function sanitizeMiddleMessages(
       role: "assistant",
       content: typeof m.content === "string" ? m.content : "",
       thinking: m.thinking,
+      ...(m.anthropicThinkingBlocks ? { anthropicThinkingBlocks: m.anthropicThinkingBlocks } : {}),
+      ...(m.geminiThoughtSignature ? { geminiThoughtSignature: m.geminiThoughtSignature } : {}),
       toolCalls: uniqueToolCalls,
       timestamp: m.timestamp,
     });
@@ -195,10 +199,21 @@ export function sanitizeMiddleMessages(
         const combinedThinking = [prev.thinking?.trim(), normalizedAssistant.thinking?.trim()]
           .filter(Boolean)
           .join("\n\n");
+        const combinedThinkingBlocks =
+          prev.anthropicThinkingBlocks || normalizedAssistant.anthropicThinkingBlocks
+            ? [
+                ...(prev.anthropicThinkingBlocks || []),
+                ...(normalizedAssistant.anthropicThinkingBlocks || []),
+              ]
+            : undefined;
+        const combinedGeminiSig =
+          normalizedAssistant.geminiThoughtSignature || prev.geminiThoughtSignature;
         merged[merged.length - 1] = {
           role: "assistant",
           content: combinedText || (hasTools ? "" : "(continued)"),
           thinking: combinedThinking || undefined,
+          ...(combinedThinkingBlocks ? { anthropicThinkingBlocks: combinedThinkingBlocks } : {}),
+          ...(combinedGeminiSig ? { geminiThoughtSignature: combinedGeminiSig } : {}),
           toolCalls: normalizedAssistant.toolCalls,
           timestamp: normalizedAssistant.timestamp,
         };
@@ -226,6 +241,7 @@ export function sanitizeMiddleMessages(
         merged[merged.length - 1] = {
           role: "user",
           content: `${prev.content}\n\n${m.content}`,
+          ...(prev.synthetic && m.synthetic ? { synthetic: true } : {}),
           timestamp: m.timestamp,
         };
       } else {

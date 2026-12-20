@@ -37,11 +37,23 @@ export async function fetchProviderModels(params: {
     };
   };
 
+  const appendManualModels = (models: ConfiguredModel[]): ConfiguredModel[] => {
+    const seen = new Set(models.map((m) => m.id));
+    for (const prev of params.existingModels || []) {
+      if (prev.id && !seen.has(prev.id)) {
+        seen.add(prev.id);
+        models.push(prev);
+      }
+    }
+    return models;
+  };
+
   try {
     if (params.protocol === "ollama") {
-      const base = cleanUrl(params.baseUrl || "http://127.0.0.1:11434");
-      const root = base.replace(/\/v1$/i, "");
-      const res = await fetch(`${root}/api/tags`, { signal: controller.signal });
+      const base = cleanUrl(params.baseUrl || "http://127.0.0.1:11434")
+        .replace(/\/chat\/completions$/i, "")
+        .replace(/\/v1$/i, "");
+      const res = await fetch(`${base}/api/tags`, { signal: controller.signal });
       if (!res.ok) {
         throw new Error(`Ollama API ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
       }
@@ -49,14 +61,19 @@ export async function fetchProviderModels(params: {
         models?: Array<{ name: string; model?: string }>;
       };
       const raw = json.models || [];
-      const models = raw.map((m, idx) =>
-        mergeModel(m.name || m.model || "", m.name, undefined, idx < 5)
+      const models = appendManualModels(
+        raw
+          .map((m, idx) => mergeModel(m.name || m.model || "", m.name, undefined, idx < 5))
+          .filter((m) => Boolean(m.id))
       );
       return { ok: true, models, latencyMs: Date.now() - start };
     }
 
     if (params.protocol === "anthropic") {
-      const base = cleanUrl(params.baseUrl || "https://api.anthropic.com");
+      const base = cleanUrl(params.baseUrl || "https://api.anthropic.com").replace(
+        /\/messages$/i,
+        ""
+      );
       const url = base.endsWith("/v1/models")
         ? base
         : base.endsWith("/v1")
@@ -77,8 +94,8 @@ export async function fetchProviderModels(params: {
         data?: Array<{ id: string; display_name?: string }>;
       };
       const raw = json.data || [];
-      const models = raw.map((m, idx) =>
-        mergeModel(m.id, m.display_name || m.id, 200000, idx < 4)
+      const models = appendManualModels(
+        raw.map((m, idx) => mergeModel(m.id, m.display_name || m.id, 200000, idx < 4))
       );
       return { ok: true, models, latencyMs: Date.now() - start };
     }
@@ -110,15 +127,20 @@ export async function fetchProviderModels(params: {
           !m.supportedGenerationMethods ||
           m.supportedGenerationMethods.includes("generateContent")
       );
-      const models = raw.map((m, idx) => {
-        const cleanId = m.name.replace(/^models\//, "");
-        return mergeModel(cleanId, m.displayName || cleanId, m.inputTokenLimit, idx < 4);
-      });
+      const models = appendManualModels(
+        raw.map((m, idx) => {
+          const cleanId = m.name.replace(/^models\//, "");
+          return mergeModel(cleanId, m.displayName || cleanId, m.inputTokenLimit, idx < 4);
+        })
+      );
       return { ok: true, models, latencyMs: Date.now() - start };
     }
 
     // OpenAI & OpenAI-compatible gateways (OpenAI, DeepSeek, OpenRouter, SiliconFlow, DashScope, vLLM, NewAPI, etc.)
-    const base = cleanUrl(params.baseUrl || "https://api.openai.com/v1");
+    const base = cleanUrl(params.baseUrl || "https://api.openai.com/v1").replace(
+      /\/chat\/completions$/i,
+      ""
+    );
     const url = base.endsWith("/models")
       ? base
       : /\/v\d+$/i.test(base)

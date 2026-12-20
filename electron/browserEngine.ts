@@ -420,6 +420,8 @@ export class BrowserEngine {
   private viewVisible = false;
   private lastBounds: BrowserBounds = { x: 0, y: 0, width: 0, height: 0 };
   private stateListeners = new Set<(state: BrowserEngineSnapshot) => void>();
+  private debuggerPromises = new Map<string, Promise<void>>();
+  private disposed = false;
 
   constructor(mainWindow: BrowserWindow) {
     this.mainWindow = mainWindow;
@@ -433,6 +435,16 @@ export class BrowserEngine {
       .replace(/\s+Electron\/[\d.]+/g, "")
       .replace(/\s+(?:zero-agent|Zero)\/[\d.]+/gi, "");
     this.sharedSession.setUserAgent(cleanUA);
+
+    // Detach any native WebContentsView if renderer reloads or crashes so it never floats orphaned over UI
+    this.mainWindow.webContents.on("did-start-navigation", (_e, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) {
+        this.detachView();
+      }
+    });
+    this.mainWindow.webContents.on("render-process-gone", () => {
+      this.detachView();
+    });
   }
 
   onStateChange(listener: (state: BrowserEngineSnapshot) => void): () => void {
@@ -441,9 +453,14 @@ export class BrowserEngine {
   }
 
   private emitState() {
+    if (this.disposed) return;
     const snapshot = this.getSnapshot();
     for (const listener of this.stateListeners) {
-      listener(snapshot);
+      try {
+        listener(snapshot);
+      } catch {
+        // ignore listener errors
+      }
     }
   }
 
@@ -499,6 +516,9 @@ export class BrowserEngine {
   }
 
   createTab(mode: BrowserTabMode = "webview", initialUrl?: string): InternalTab {
+    if (this.disposed) {
+      throw new Error("BrowserEngine has been disposed");
+    }
     const id = makeTabId(mode);
     let view: WebContentsView | undefined;
     let headlessWindow: BrowserWindow | undefined;
@@ -549,9 +569,9 @@ export class BrowserEngine {
       createdAt: Date.now(),
     };
 
-    // Route window.open / target="_blank" into a new tab of the same mode on the shared session
+    // Route safe http(s) window.open / target="_blank" into a new tab (capped to prevent popup storms)
     wc.setWindowOpenHandler(({ url }) => {
-      if (url && url !== "about:blank") {
+      if (url && /^https?:\/\//i.test(url) && !this.disposed && this.tabs.size < 12) {
         const opened = this.createTab(mode, url);
         if (mode === "webview") {
           this.switchTab(opened.id);
@@ -559,6 +579,15 @@ export class BrowserEngine {
       }
       return { action: "deny" };
     });
+
+    // Reclaim dead tabs automatically if a page calls window.close() or renderer crashes
+    const handleTabGone = () => {
+      if (this.tabs.has(id)) {
+        this.closeTab(id);
+      }
+    };
+    wc.once("destroyed", handleTabGone);
+    wc.on("render-process-gone", handleTabGone);
 
     const syncMeta = () => {
       if (wc.isDestroyed()) return;
@@ -644,6 +673,7 @@ export class BrowserEngine {
     }
 
     this.tabs.delete(tabId);
+    this.debuggerPromises.delete(tabId);
 
     if (this.activeTabId === tabId) {
       const nextWebview = Array.from(this.tabs.values()).find((t) => t.mode === "webview");
@@ -674,6 +704,7 @@ export class BrowserEngine {
   }
 
   attachView(bounds: BrowserBounds) {
+    if (this.disposed || this.mainWindow.isDestroyed()) return;
     this.viewVisible = true;
     this.lastBounds = {
       x: Math.round(bounds.x),
@@ -692,6 +723,7 @@ export class BrowserEngine {
   }
 
   setBounds(bounds: BrowserBounds) {
+    if (this.disposed || this.mainWindow.isDestroyed()) return;
     this.lastBounds = {
       x: Math.round(bounds.x),
       y: Math.round(bounds.y),
@@ -748,7 +780,10 @@ export class BrowserEngine {
   }
 
   toggleDevTools(tabId?: string) {
-    const tab = this.resolveTab(tabId);
+    if (this.disposed) return;
+    const targetId = tabId ?? this.activeTabId;
+    if (!targetId) return;
+    const tab = this.tabs.get(targetId);
     if (!tab || tab.webContents.isDestroyed()) return;
     if (tab.webContents.isDevToolsOpened()) {
       tab.webContents.closeDevTools();
@@ -788,72 +823,108 @@ export class BrowserEngine {
   }
 
   private async ensureDebugger(tab: InternalTab): Promise<void> {
-    if (tab.webContents.isDestroyed()) {
+    if (this.disposed || tab.webContents.isDestroyed()) {
       throw new Error("Target browser tab has been closed");
     }
     if (tab.debuggerAttached && tab.webContents.debugger.isAttached()) {
       return;
     }
 
-    const dbg = tab.webContents.debugger;
-    if (!dbg.isAttached()) {
-      dbg.attach("1.3");
-    }
-    tab.debuggerAttached = true;
+    const inFlight = this.debuggerPromises.get(tab.id);
+    if (inFlight) return inFlight;
 
-    dbg.removeAllListeners("detach");
-    dbg.removeAllListeners("message");
+    const promise = (async () => {
+      if (tab.webContents.isDestroyed()) {
+        throw new Error("Target browser tab has been closed");
+      }
+      const dbg = tab.webContents.debugger;
+      if (!dbg.isAttached()) {
+        dbg.attach("1.3");
+      }
+      tab.debuggerAttached = true;
 
-    dbg.on("detach", () => {
-      tab.debuggerAttached = false;
-    });
+      dbg.removeAllListeners("detach");
+      dbg.removeAllListeners("message");
 
-    dbg.on("message", (_event, method, params) => {
-      if (method === "Network.requestWillBeSent") {
-        tab.networkLogs.push({
-          requestId: String(params.requestId || ""),
-          url: String(params.request?.url || ""),
-          method: String(params.request?.method || "GET"),
-          resourceType: params.type ? String(params.type) : undefined,
-          timestamp: Date.now(),
-        });
-        if (tab.networkLogs.length > 200) {
-          tab.networkLogs.splice(0, tab.networkLogs.length - 200);
+      dbg.on("detach", () => {
+        tab.debuggerAttached = false;
+      });
+
+      dbg.on("message", (_event, method, params) => {
+        if (method === "Network.requestWillBeSent") {
+          tab.networkLogs.push({
+            requestId: String(params.requestId || ""),
+            url: String(params.request?.url || ""),
+            method: String(params.request?.method || "GET"),
+            resourceType: params.type ? String(params.type) : undefined,
+            timestamp: Date.now(),
+          });
+          if (tab.networkLogs.length > 200) {
+            tab.networkLogs.splice(0, tab.networkLogs.length - 200);
+          }
+        } else if (method === "Network.responseReceived") {
+          const reqId = String(params.requestId || "");
+          const item = [...tab.networkLogs].reverse().find((n) => n.requestId === reqId);
+          if (item) {
+            item.status = Number(params.response?.status ?? 0);
+          }
+        } else if (method === "Network.loadingFailed") {
+          const reqId = String(params.requestId || "");
+          const item = [...tab.networkLogs].reverse().find((n) => n.requestId === reqId);
+          if (item) {
+            item.failed = true;
+            item.errorText = String(params.errorText || "failed");
+          }
         }
-      } else if (method === "Network.responseReceived") {
-        const reqId = String(params.requestId || "");
-        const item = [...tab.networkLogs].reverse().find((n) => n.requestId === reqId);
-        if (item) {
-          item.status = Number(params.response?.status ?? 0);
-        }
-      } else if (method === "Network.loadingFailed") {
-        const reqId = String(params.requestId || "");
-        const item = [...tab.networkLogs].reverse().find((n) => n.requestId === reqId);
-        if (item) {
-          item.failed = true;
-          item.errorText = String(params.errorText || "failed");
-        }
+      });
+
+      const withTimeout = <T,>(p: Promise<T>, ms: number): Promise<T | null> =>
+        Promise.race([
+          p.catch(() => null),
+          new Promise<null>((resolve) => {
+            const t = setTimeout(() => resolve(null), ms);
+            t.unref?.();
+          }),
+        ]);
+
+      await withTimeout(dbg.sendCommand("Page.enable"), 2000);
+      await withTimeout(dbg.sendCommand("Runtime.enable"), 2000);
+      await withTimeout(dbg.sendCommand("Network.enable"), 2000);
+    })().finally(() => {
+      if (this.debuggerPromises.get(tab.id) === promise) {
+        this.debuggerPromises.delete(tab.id);
       }
     });
 
-    const withTimeout = <T,>(p: Promise<T>, ms: number): Promise<T | null> =>
-      Promise.race([
-        p.catch(() => null),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), ms)),
-      ]);
-
-    await withTimeout(dbg.sendCommand("Page.enable"), 2000);
-    await withTimeout(dbg.sendCommand("Runtime.enable"), 2000);
-    await withTimeout(dbg.sendCommand("Network.enable"), 2000);
+    this.debuggerPromises.set(tab.id, promise);
+    return promise;
   }
 
   private async sendCDP<T = Record<string, unknown>>(
     tab: InternalTab,
     method: string,
-    params?: Record<string, unknown>
+    params?: Record<string, unknown>,
+    timeoutMs = 30_000
   ): Promise<T> {
     await this.ensureDebugger(tab);
-    return (await tab.webContents.debugger.sendCommand(method, params || {})) as T;
+    if (tab.webContents.isDestroyed()) {
+      throw new Error("Target browser tab has been closed");
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return (await Promise.race([
+        tab.webContents.debugger.sendCommand(method, params || {}),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`)),
+            timeoutMs
+          );
+          timer.unref?.();
+        }),
+      ])) as T;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private async evalInPage<T = unknown>(
@@ -888,7 +959,11 @@ export class BrowserEngine {
     timeoutMs = 20000
   ): Promise<{ tabId: string; mode: BrowserTabMode; url: string; title: string }> {
     const tab = this.resolveTab(tabId, mode);
+    if (tab.webContents.isDestroyed()) {
+      throw new Error("Target browser tab has been closed");
+    }
     const normalized = normalizeUrl(url);
+    const clampedTimeout = Math.min(60_000, Math.max(1_000, timeoutMs));
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -898,13 +973,25 @@ export class BrowserEngine {
           cleanup();
           resolve(); // Return current partial state on slow pages rather than crashing
         }
-      }, timeoutMs);
+      }, clampedTimeout);
+      timer.unref?.();
 
       const finish = () => {
         if (settled) return;
         settled = true;
         cleanup();
         resolve();
+      };
+
+      const onInPage = (_e: unknown, _url: string, isMainFrame: boolean) => {
+        if (isMainFrame) finish();
+      };
+
+      const onDestroyed = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error("Target browser tab was closed during navigation"));
       };
 
       const onFail = (_e: unknown, code: number, desc: string, _url: string, isMainFrame: boolean) => {
@@ -919,15 +1006,27 @@ export class BrowserEngine {
         clearTimeout(timer);
         if (!tab.webContents.isDestroyed()) {
           tab.webContents.removeListener("did-finish-load", finish);
+          tab.webContents.removeListener("did-navigate-in-page", onInPage);
           tab.webContents.removeListener("did-fail-load", onFail);
+          tab.webContents.removeListener("destroyed", onDestroyed);
         }
       };
 
       tab.webContents.once("did-finish-load", finish);
+      tab.webContents.on("did-navigate-in-page", onInPage);
       tab.webContents.on("did-fail-load", onFail);
+      tab.webContents.once("destroyed", onDestroyed);
 
       tab.webContents.loadURL(normalized).catch((err) => {
-        if (String(err).includes("ERR_ABORTED")) return;
+        if (String(err).includes("ERR_ABORTED")) {
+          // Allow client-side redirect to settle briefly, then resolve instead of hanging 20s
+          setTimeout(() => {
+            if (!settled && !tab.webContents.isDestroyed() && !tab.webContents.isLoading()) {
+              finish();
+            }
+          }, 300).unref?.();
+          return;
+        }
         if (!settled) {
           settled = true;
           cleanup();
@@ -936,11 +1035,17 @@ export class BrowserEngine {
       });
     });
 
+    if (tab.webContents.isDestroyed()) {
+      throw new Error("Target browser tab was closed during navigation");
+    }
+
     // Attach CDP debugger once the renderer process is live so network/DOM tools are ready
     await this.ensureDebugger(tab).catch(() => {});
 
-    tab.url = tab.webContents.getURL() || normalized;
-    tab.title = tab.webContents.getTitle() || tab.url;
+    if (!tab.webContents.isDestroyed()) {
+      tab.url = tab.webContents.getURL() || normalized;
+      tab.title = tab.webContents.getTitle() || tab.url;
+    }
     this.emitState();
 
     return {
@@ -981,8 +1086,17 @@ export class BrowserEngine {
     }
 
     const dataUrl = `data:image/${format};base64,${buf.toString("base64")}`;
-    tab.lastScreenshot = dataUrl;
-    this.emitState();
+    // Only cache thumbnail previews for headless tabs (visible WebView renders live natively);
+    // avoids broadcasting multi-MB PNGs over IPC on every unrelated tab state change.
+    if (tab.mode === "headless") {
+      try {
+        const previewImg = await tab.webContents.capturePage();
+        tab.lastScreenshot = `data:image/jpeg;base64,${previewImg.toJPEG(70).toString("base64")}`;
+      } catch {
+        tab.lastScreenshot = dataUrl.length <= 400_000 ? dataUrl : tab.lastScreenshot;
+      }
+      this.emitState();
+    }
     return {
       dataUrl,
       format,
@@ -1255,13 +1369,29 @@ export class BrowserEngine {
           }
 
           if (args.clear) {
+            // Works on native inputs, React/Vue controlled inputs, AND contenteditable editors
             await this.evalInPage(
               tab,
               `(() => {
                 const el = document.activeElement;
-                if (el && ('value' in el)) {
-                  el.value = '';
+                if (!el) return;
+                if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+                  el.select();
+                  const proto = el instanceof HTMLTextAreaElement
+                    ? HTMLTextAreaElement.prototype
+                    : HTMLInputElement.prototype;
+                  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                  if (setter) setter.call(el, '');
+                  else el.value = '';
                   el.dispatchEvent(new Event('input', { bubbles: true }));
+                  el.dispatchEvent(new Event('change', { bubbles: true }));
+                } else if (el.isContentEditable) {
+                  const sel = window.getSelection();
+                  const range = document.createRange();
+                  range.selectNodeContents(el);
+                  sel?.removeAllRanges();
+                  sel?.addRange(range);
+                  document.execCommand('delete', false);
                 }
               })()`,
               false
@@ -1349,23 +1479,40 @@ export class BrowserEngine {
             await new Promise((r) => setTimeout(r, capped));
             return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { waitedMs: capped }, durationMs: Date.now() - start };
           }
-          const timeoutMs = typeof args.timeoutMs === "number" ? args.timeoutMs : 10000;
-          const selector = typeof args.selector === "string" ? args.selector : null;
-          const text = typeof args.text === "string" ? args.text : null;
+          const selector = typeof args.selector === "string" && args.selector.trim() ? args.selector : null;
+          const text = typeof args.text === "string" && args.text.length > 0 ? args.text : null;
+          if (!selector && !text) {
+            throw new Error("browser_wait requires at least one of `ms`, `selector`, or `text`");
+          }
+          const timeoutMs =
+            typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs)
+              ? Math.min(60_000, Math.max(200, args.timeoutMs))
+              : 10000;
           const deadline = Date.now() + timeoutMs;
 
           while (Date.now() < deadline) {
-            const matched = await this.evalInPage<boolean>(
-              tab,
-              `(() => {
-                if (${selector ? "true" : "false"} && !document.querySelector(${JSON.stringify(selector)})) return false;
-                if (${text ? "true" : "false"} && !(document.body?.innerText || '').includes(${JSON.stringify(text)})) return false;
-                return true;
-              })()`,
-              false
-            );
-            if (matched) {
-              return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { matched: true }, durationMs: Date.now() - start };
+            if (this.disposed || tab.webContents.isDestroyed()) {
+              throw new Error("Target browser tab was closed while waiting");
+            }
+            try {
+              const matched = await this.evalInPage<boolean>(
+                tab,
+                `(() => {
+                  if (${selector ? "true" : "false"} && !document.querySelector(${JSON.stringify(selector)})) return false;
+                  if (${text ? "true" : "false"} && !(document.body?.innerText || '').includes(${JSON.stringify(text)})) return false;
+                  return true;
+                })()`,
+                false
+              );
+              if (matched) {
+                return { ok: true, tool: name, tabId: tab.id, mode: tab.mode, data: { matched: true }, durationMs: Date.now() - start };
+              }
+            } catch (evalErr) {
+              const msg = evalErr instanceof Error ? evalErr.message : String(evalErr);
+              // Retry transient context destruction during cross-page navigation
+              if (!/context was destroyed|Cannot find context/i.test(msg)) {
+                throw evalErr;
+              }
             }
             await new Promise((r) => setTimeout(r, 150));
           }
@@ -1435,7 +1582,13 @@ export class BrowserEngine {
           if (typeof args.url === "string" && args.url) {
             const cookies = await this.sharedSession.cookies.get({ url: args.url });
             for (const c of cookies) {
-              await this.sharedSession.cookies.remove(args.url, c.name);
+              const host = (c.domain || "").replace(/^\./, "");
+              const removeUrl = host
+                ? `${c.secure ? "https" : "http"}://${host}${c.path || "/"}`
+                : args.url;
+              await this.sharedSession.cookies.remove(removeUrl, c.name).catch(() =>
+                this.sharedSession.cookies.remove(args.url as string, c.name)
+              );
             }
           } else {
             await this.sharedSession.clearStorageData({ storages: ["cookies"] });
@@ -1515,6 +1668,9 @@ export class BrowserEngine {
   }
 
   dispose() {
+    this.disposed = true;
+    this.stateListeners.clear();
+    this.debuggerPromises.clear();
     this.unmountCurrentView();
     for (const id of Array.from(this.tabs.keys())) {
       this.closeTab(id);

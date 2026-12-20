@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { CoreToolSchema } from "./types";
 
 export type McpTransport = "http" | "sse" | "stdio";
@@ -109,32 +110,88 @@ function summarizeServerBriefly(
     : `MCP 服务 (${server.transport.toUpperCase()})`;
 }
 
-function makeNativeToolName(serverId: string, toolName: string): string {
-  const sPart = serverId.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "srv";
-  const tPart = toolName.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "tool";
-  const full = `mcp__${sPart}__${tPart}`;
-  if (full.length <= 64) return full;
-  // Deterministic 4-char suffix to avoid collisions on >64 char names
-  let hash = 0;
-  for (let i = 0; i < full.length; i++) {
-    hash = (hash * 31 + full.charCodeAt(i)) >>> 0;
+function shortHash4(input: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
   }
-  const suffix = hash.toString(36).slice(0, 4).padStart(4, "0");
-  return `${full.slice(0, 59)}_${suffix}`;
+  return hash.toString(36).slice(0, 4).padStart(4, "0");
+}
+
+function makeNativeToolName(
+  serverId: string,
+  toolName: string,
+  usedNames?: Set<string>
+): string {
+  const rawSPart = serverId.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
+  const rawTPart = toolName.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
+  const sPart = rawSPart || `srv_${shortHash4(serverId)}`;
+  const tPart = rawTPart || `tool_${shortHash4(toolName)}`;
+  const rawKey = `${serverId}::${toolName}`;
+  const lostChars = rawSPart !== serverId || rawTPart !== toolName;
+
+  let base = `mcp__${sPart}__${tPart}`;
+  if (lostChars && base.length <= 59) {
+    base = `${base}_${shortHash4(rawKey)}`;
+  }
+  let candidate =
+    base.length <= 64 ? base : `${base.slice(0, 59)}_${shortHash4(rawKey)}`;
+
+  if (usedNames) {
+    let salt = 2;
+    while (usedNames.has(candidate)) {
+      const suffix = `${shortHash4(`${rawKey}#${salt}`)}`;
+      candidate = `${base.slice(0, 59)}_${suffix}`;
+      salt += 1;
+    }
+    usedNames.add(candidate);
+  }
+  return candidate;
+}
+
+function sanitizeSchemaNode(node: unknown, depth = 0): unknown {
+  if (depth > 16 || !node || typeof node !== "object") return node;
+  if (Array.isArray(node)) {
+    return node.map((item) => sanitizeSchemaNode(item, depth + 1));
+  }
+  const src = node as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const STRIP_KEYS = new Set([
+    "$schema",
+    "$id",
+    "$defs",
+    "definitions",
+    "additionalProperties",
+    "default",
+    "title",
+    "examples",
+    "const",
+  ]);
+  for (const [k, v] of Object.entries(src)) {
+    if (STRIP_KEYS.has(k)) continue;
+    if (k === "properties" && v && typeof v === "object" && !Array.isArray(v)) {
+      const props: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
+        props[pk] = sanitizeSchemaNode(pv, depth + 1);
+      }
+      out[k] = props;
+    } else {
+      out[k] = sanitizeSchemaNode(v, depth + 1);
+    }
+  }
+  return out;
 }
 
 function sanitizeMcpInputSchema(raw?: Record<string, unknown>): Record<string, unknown> {
   if (!raw || typeof raw !== "object") {
     return { type: "object", properties: {} };
   }
-  const copy: Record<string, unknown> = { ...raw };
+  const copy = sanitizeSchemaNode(raw, 0) as Record<string, unknown>;
   if (!copy.type) copy.type = "object";
   if (copy.type === "object" && (!copy.properties || typeof copy.properties !== "object")) {
     copy.properties = {};
   }
-  // Remove JSON Schema meta keys rejected by some strict LLM providers (e.g. Gemini)
-  delete copy.$schema;
-  delete copy.additionalProperties;
   return copy;
 }
 
@@ -181,7 +238,7 @@ async function readSseJsonRpc(
   const decoder = new TextDecoder();
   let buffer = "";
   let dataLines: string[] = [];
-  let lastValid: JsonRpcResponse | null = null;
+  let lastValidResponse: JsonRpcResponse | null = null;
 
   const flushEvent = (): JsonRpcResponse | null => {
     if (dataLines.length === 0) return null;
@@ -190,9 +247,10 @@ async function readSseJsonRpc(
     if (!raw || raw === "[DONE]") return null;
     try {
       const parsed = JSON.parse(raw) as JsonRpcResponse;
-      if (parsed && typeof parsed === "object") {
-        lastValid = parsed;
-        if (parsed.id === targetId || (parsed.id !== undefined && String(parsed.id) === String(targetId))) {
+      // Ignore JSON-RPC notifications (no id) so progress/log notifications never spoof a response
+      if (parsed && typeof parsed === "object" && parsed.id !== undefined && parsed.id !== null) {
+        lastValidResponse = parsed;
+        if (parsed.id === targetId || String(parsed.id) === String(targetId)) {
           return parsed;
         }
       }
@@ -220,11 +278,29 @@ async function readSseJsonRpc(
         }
       }
     }
+    // Flush remaining UTF-8 bytes and trailing SSE line without final newline
+    buffer += decoder.decode();
+    if (buffer) {
+      for (const rawLine of buffer.split("\n")) {
+        const line = rawLine.replace(/\r$/, "");
+        if (line === "") {
+          const hit = flushEvent();
+          if (hit) return hit;
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+    }
     const finalHit = flushEvent();
     if (finalHit) return finalHit;
-    if (lastValid) return lastValid;
+    if (lastValidResponse) return lastValidResponse;
     throw new Error("MCP SSE stream closed without returning a JSON-RPC response");
   } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore
+    }
     try {
       reader.releaseLock();
     } catch {
@@ -243,10 +319,14 @@ async function connectStreamableHttp(
     throw new Error(`MCP server "${server.name}" is missing url`);
   }
   const endpoint = server.url.trim();
+  const connCtrl = new AbortController();
   let sessionId: string | null = null;
   let nextId = 1;
 
   const callRpc: LiveConnection["callRpc"] = async (method, params, options) => {
+    if (connCtrl.signal.aborted) {
+      throw new Error("MCP HTTP connection closed");
+    }
     const id = options?.notification ? undefined : nextId++;
     const payload: Record<string, unknown> = {
       jsonrpc: "2.0",
@@ -267,8 +347,14 @@ async function connectStreamableHttp(
     const controller = new AbortController();
     const timeoutMs = options?.timeoutMs ?? 20 * 60 * 1000;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
     const onAbort = () => controller.abort();
+    if (options?.signal?.aborted) {
+      clearTimeout(timer);
+      throw new Error("MCP call aborted");
+    }
     options?.signal?.addEventListener("abort", onAbort, { once: true });
+    connCtrl.signal.addEventListener("abort", onAbort, { once: true });
 
     try {
       const res = await fetch(endpoint, {
@@ -312,15 +398,18 @@ async function connectStreamableHttp(
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") {
         throw new Error(
-          options?.signal?.aborted
-            ? "MCP call aborted"
-            : `MCP call timed out after ${Math.round(timeoutMs / 1000)}s`
+          connCtrl.signal.aborted
+            ? "MCP HTTP connection closed"
+            : options?.signal?.aborted
+              ? "MCP call aborted"
+              : `MCP call timed out after ${Math.round(timeoutMs / 1000)}s`
         );
       }
       throw err;
     } finally {
       clearTimeout(timer);
       options?.signal?.removeEventListener("abort", onAbort);
+      connCtrl.signal.removeEventListener("abort", onAbort);
     }
   };
 
@@ -362,6 +451,7 @@ async function connectStreamableHttp(
     lastConnectedAt: Date.now(),
     callRpc,
     close: () => {
+      connCtrl.abort();
       if (sessionId) {
         fetch(endpoint, {
           method: "DELETE",
@@ -375,7 +465,10 @@ async function connectStreamableHttp(
 /**
  * Connects to a legacy HTTP+SSE MCP server (`GET <url>` opens SSE & emits `endpoint`, then `POST` JSON-RPC).
  */
-async function connectLegacySse(server: McpServerRecord): Promise<LiveConnection> {
+async function connectLegacySse(
+  server: McpServerRecord,
+  onClosed?: () => void
+): Promise<LiveConnection> {
   if (!server.url?.trim()) {
     throw new Error(`MCP server "${server.name}" is missing url`);
   }
@@ -386,17 +479,32 @@ async function connectLegacySse(server: McpServerRecord): Promise<LiveConnection
     { resolve: (val: unknown) => void; reject: (err: Error) => void }
   >();
   let nextId = 1;
+  let closed = false;
 
-  const res = await fetch(baseUrl, {
-    method: "GET",
-    headers: {
-      Accept: "text/event-stream",
-      ...(server.headers || {}),
-    },
-    signal: streamCtrl.signal,
-  });
+  const connectTimer = setTimeout(() => streamCtrl.abort(), 15_000);
+  connectTimer.unref?.();
+  let res: Response;
+  try {
+    res = await fetch(baseUrl, {
+      method: "GET",
+      headers: {
+        Accept: "text/event-stream",
+        ...(server.headers || {}),
+      },
+      signal: streamCtrl.signal,
+    });
+  } catch (err) {
+    clearTimeout(connectTimer);
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new Error("Timed out connecting to MCP SSE endpoint");
+    }
+    throw err;
+  } finally {
+    clearTimeout(connectTimer);
+  }
 
   if (!res.ok || !res.body) {
+    streamCtrl.abort();
     throw new Error(`MCP SSE connect failed (${res.status})`);
   }
 
@@ -410,6 +518,17 @@ async function connectLegacySse(server: McpServerRecord): Promise<LiveConnection
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
+
+  const cleanupStream = (reason = "MCP SSE closed") => {
+    if (closed) return;
+    closed = true;
+    streamCtrl.abort();
+    void reader.cancel().catch(() => {});
+    for (const [, w] of pending) {
+      w.reject(new Error(reason));
+    }
+    pending.clear();
+  };
 
   // Pump SSE stream in background
   void (async () => {
@@ -476,27 +595,56 @@ async function connectLegacySse(server: McpServerRecord): Promise<LiveConnection
           }
         }
       }
+      if (!postEndpoint) {
+        rejectEndpoint(new Error("MCP SSE stream closed before sending endpoint event"));
+      }
     } catch (err) {
       if (!postEndpoint) {
         rejectEndpoint(err instanceof Error ? err : new Error(String(err)));
       }
     } finally {
+      closed = true;
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
       for (const [, w] of pending) {
         w.reject(new Error("MCP SSE connection closed"));
       }
       pending.clear();
+      onClosed?.();
     }
   })();
 
-  // Wait up to 15s for endpoint event
-  const ep = await Promise.race([
-    endpointPromise,
-    new Promise<string>((_, reject) =>
-      setTimeout(() => reject(new Error("Timed out waiting for MCP SSE endpoint event")), 15_000)
-    ),
-  ]);
+  let ep: string;
+  let epTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    ep = await Promise.race([
+      endpointPromise,
+      new Promise<string>((_, reject) => {
+        epTimer = setTimeout(
+          () => reject(new Error("Timed out waiting for MCP SSE endpoint event")),
+          15_000
+        );
+        epTimer.unref?.();
+      }),
+    ]);
+  } catch (err) {
+    cleanupStream("MCP SSE handshake failed");
+    throw err;
+  } finally {
+    if (epTimer) clearTimeout(epTimer);
+  }
 
   const callRpc: LiveConnection["callRpc"] = async (method, params, options) => {
+    if (closed) {
+      throw new Error("MCP SSE connection closed");
+    }
+    if (options?.signal?.aborted) {
+      throw new Error("MCP call aborted");
+    }
+
     const id = options?.notification ? undefined : nextId++;
     const payload: Record<string, unknown> = { jsonrpc: "2.0", method };
     if (id !== undefined) payload.id = id;
@@ -505,6 +653,7 @@ async function connectLegacySse(server: McpServerRecord): Promise<LiveConnection
     const timeoutMs = options?.timeoutMs ?? 20 * 60 * 1000;
     let waiterPromise: Promise<unknown> | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let onWaitAbort: (() => void) | undefined;
 
     if (id !== undefined) {
       waiterPromise = new Promise<unknown>((resolve, reject) => {
@@ -513,94 +662,156 @@ async function connectLegacySse(server: McpServerRecord): Promise<LiveConnection
           pending.delete(String(id));
           reject(new Error(`MCP SSE call timed out after ${Math.round(timeoutMs / 1000)}s`));
         }, timeoutMs);
-        options?.signal?.addEventListener(
-          "abort",
-          () => {
-            pending.delete(String(id));
-            if (timer) clearTimeout(timer);
-            reject(new Error("MCP call aborted"));
-          },
-          { once: true }
-        );
+        timer.unref?.();
+        onWaitAbort = () => {
+          pending.delete(String(id));
+          if (timer) clearTimeout(timer);
+          reject(new Error("MCP call aborted"));
+        };
+        options?.signal?.addEventListener("abort", onWaitAbort, { once: true });
       });
+      // Prevent unhandled rejection if SSE drops while POST fetch is still in flight
+      waiterPromise.catch(() => {});
     }
 
-    const postRes = await fetch(ep, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(server.headers || {}),
-      },
-      body: JSON.stringify(payload),
-      signal: options?.signal,
-    });
+    const postCtrl = new AbortController();
+    const postTimer = setTimeout(() => postCtrl.abort(), Math.min(timeoutMs, 30_000));
+    postTimer.unref?.();
+    const onPostAbort = () => postCtrl.abort();
+    options?.signal?.addEventListener("abort", onPostAbort, { once: true });
+    streamCtrl.signal.addEventListener("abort", onPostAbort, { once: true });
 
-    if (!postRes.ok) {
+    try {
+      const postRes = await fetch(ep, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(server.headers || {}),
+        },
+        body: JSON.stringify(payload),
+        signal: postCtrl.signal,
+      });
+
+      if (!postRes.ok) {
+        const errText = await postRes.text().catch(() => "");
+        throw new Error(`MCP SSE POST failed (${postRes.status}): ${errText.slice(0, 300)}`);
+      }
+    } catch (err) {
       if (id !== undefined) pending.delete(String(id));
       if (timer) clearTimeout(timer);
-      const errText = await postRes.text().catch(() => "");
-      throw new Error(`MCP SSE POST failed (${postRes.status}): ${errText.slice(0, 300)}`);
+      if (onWaitAbort) options?.signal?.removeEventListener("abort", onWaitAbort);
+      if (err instanceof Error && err.name === "AbortError") {
+        throw new Error(
+          options?.signal?.aborted ? "MCP call aborted" : "MCP SSE POST timed out or closed"
+        );
+      }
+      throw err;
+    } finally {
+      clearTimeout(postTimer);
+      options?.signal?.removeEventListener("abort", onPostAbort);
+      streamCtrl.signal.removeEventListener("abort", onPostAbort);
     }
 
     if (!waiterPromise) return undefined;
     try {
       return await waiterPromise;
     } finally {
+      if (id !== undefined) pending.delete(String(id));
       if (timer) clearTimeout(timer);
+      if (onWaitAbort) options?.signal?.removeEventListener("abort", onWaitAbort);
     }
   };
 
-  const initRes = await callRpc(
-    "initialize",
-    {
-      protocolVersion: "2024-11-05",
-      capabilities: {},
-      clientInfo: { name: "Zero", version: "0.1.0" },
-    },
-    { timeoutMs: 20_000 }
-  );
-  await callRpc("notifications/initialized", {}, { timeoutMs: 10_000, notification: true }).catch(
-    () => {}
-  );
+  try {
+    const initRes = await callRpc(
+      "initialize",
+      {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "Zero", version: "0.1.0" },
+      },
+      { timeoutMs: 20_000 }
+    );
+    await callRpc("notifications/initialized", {}, { timeoutMs: 10_000, notification: true }).catch(
+      () => {}
+    );
 
-  const toolsResult = (await callRpc("tools/list", {}, { timeoutMs: 20_000 })) as {
-    tools?: Array<{
-      name: string;
-      description?: string;
-      inputSchema?: Record<string, unknown>;
-    }>;
-  };
+    const toolsResult = (await callRpc("tools/list", {}, { timeoutMs: 20_000 })) as {
+      tools?: Array<{
+        name: string;
+        description?: string;
+        inputSchema?: Record<string, unknown>;
+      }>;
+    };
 
-  return {
-    serverId: server.id,
-    transport: "sse",
-    serverDescription: extractInitDescription(initRes),
-    tools: (toolsResult?.tools || []).map((t) => ({
-      name: t.name,
-      description: t.description || "",
-      inputSchema: t.inputSchema || { type: "object", properties: {} },
-    })),
-    lastConnectedAt: Date.now(),
-    callRpc,
-    close: () => {
-      streamCtrl.abort();
-      for (const [, w] of pending) {
-        w.reject(new Error("MCP SSE closed"));
+    return {
+      serverId: server.id,
+      transport: "sse",
+      serverDescription: extractInitDescription(initRes),
+      tools: (toolsResult?.tools || []).map((t) => ({
+        name: t.name,
+        description: t.description || "",
+        inputSchema: t.inputSchema || { type: "object", properties: {} },
+      })),
+      lastConnectedAt: Date.now(),
+      callRpc,
+      close: () => {
+        cleanupStream("MCP SSE closed");
+      },
+    };
+  } catch (err) {
+    cleanupStream("MCP SSE initialize failed");
+    throw err;
+  }
+}
+
+function killStdioChild(child: ChildProcess) {
+  const pid = child.pid;
+  if (pid && process.platform !== "win32") {
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
       }
-      pending.clear();
-    },
-  };
+    }
+    const hardKill = setTimeout(() => {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }, 1500);
+    hardKill.unref?.();
+    child.once("exit", () => clearTimeout(hardKill));
+  } else {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+  }
 }
 
 /**
  * Connects to a local Stdio MCP server (newline-delimited JSON-RPC 2.0 over stdin/stdout).
  */
-async function connectStdio(server: McpServerRecord): Promise<LiveConnection> {
+async function connectStdio(
+  server: McpServerRecord,
+  onClosed?: () => void
+): Promise<LiveConnection> {
   if (!server.command?.trim()) {
     throw new Error(`MCP stdio server "${server.name}" is missing command`);
   }
   const child: ChildProcess = spawn(server.command.trim(), server.args || [], {
     env: buildEnrichedEnv(server.env),
+    detached: process.platform !== "win32",
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -608,9 +819,12 @@ async function connectStdio(server: McpServerRecord): Promise<LiveConnection> {
     string,
     { resolve: (val: unknown) => void; reject: (err: Error) => void }
   >();
+  const stdoutDecoder = new StringDecoder("utf8");
+  const stderrDecoder = new StringDecoder("utf8");
   let stderrLog = "";
   let buffer = "";
   let closed = false;
+  let notifiedClosed = false;
   let nextId = 1;
 
   const failAll = (msg: string) => {
@@ -619,10 +833,18 @@ async function connectStdio(server: McpServerRecord): Promise<LiveConnection> {
       w.reject(new Error(msg));
     }
     pending.clear();
+    if (!notifiedClosed) {
+      notifiedClosed = true;
+      onClosed?.();
+    }
   };
 
+  child.stdin?.on("error", (err) => {
+    failAll(`MCP stdio stdin error: ${err.message}`);
+  });
+
   child.stderr?.on("data", (chunk: Buffer) => {
-    stderrLog = (stderrLog + chunk.toString("utf8")).slice(-2000);
+    stderrLog = (stderrLog + stderrDecoder.write(chunk)).slice(-2000);
   });
 
   child.on("error", (err) => {
@@ -630,11 +852,12 @@ async function connectStdio(server: McpServerRecord): Promise<LiveConnection> {
   });
 
   child.on("close", (code) => {
+    stderrLog = (stderrLog + stderrDecoder.end()).slice(-2000);
     failAll(`MCP stdio process exited (${code ?? -1})${stderrLog ? `: ${stderrLog.slice(-400)}` : ""}`);
   });
 
   child.stdout?.on("data", (chunk: Buffer) => {
-    buffer += chunk.toString("utf8");
+    buffer += stdoutDecoder.write(chunk);
     let nlIdx: number;
     while ((nlIdx = buffer.indexOf("\n")) !== -1) {
       const line = buffer.slice(0, nlIdx).trim();
@@ -664,8 +887,11 @@ async function connectStdio(server: McpServerRecord): Promise<LiveConnection> {
   });
 
   const callRpc: LiveConnection["callRpc"] = async (method, params, options) => {
-    if (closed || !child.stdin) {
+    if (closed || !child.stdin || child.stdin.destroyed) {
       throw new Error(`MCP stdio server "${server.name}" is not running`);
+    }
+    if (options?.signal?.aborted) {
+      throw new Error("MCP call aborted");
     }
     const id = options?.notification ? undefined : nextId++;
     const payload: Record<string, unknown> = { jsonrpc: "2.0", method };
@@ -675,38 +901,58 @@ async function connectStdio(server: McpServerRecord): Promise<LiveConnection> {
     const line = `${JSON.stringify(payload)}\n`;
 
     if (id === undefined) {
-      child.stdin.write(line);
+      child.stdin.write(line, () => {
+        // ignore best-effort notification write errors
+      });
       return undefined;
     }
 
     const timeoutMs = options?.timeoutMs ?? 20 * 60 * 1000;
     return await new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        options?.signal?.removeEventListener("abort", onAbort);
         pending.delete(String(id));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(new Error(`MCP stdio call timed out after ${Math.round(timeoutMs / 1000)}s`));
       }, timeoutMs);
+      timer.unref?.();
 
       const onAbort = () => {
-        pending.delete(String(id));
-        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(new Error("MCP call aborted"));
       };
       options?.signal?.addEventListener("abort", onAbort, { once: true });
 
       pending.set(String(id), {
         resolve: (val) => {
-          clearTimeout(timer);
-          options?.signal?.removeEventListener("abort", onAbort);
+          if (settled) return;
+          settled = true;
+          cleanup();
           resolve(val);
         },
         reject: (err) => {
-          clearTimeout(timer);
-          options?.signal?.removeEventListener("abort", onAbort);
+          if (settled) return;
+          settled = true;
+          cleanup();
           reject(err);
         },
       });
 
-      child.stdin?.write(line);
+      child.stdin?.write(line, (err) => {
+        if (err && !settled) {
+          settled = true;
+          cleanup();
+          reject(new Error(`MCP stdio write failed: ${err.message}`));
+        }
+      });
     });
   };
 
@@ -742,20 +988,13 @@ async function connectStdio(server: McpServerRecord): Promise<LiveConnection> {
       lastConnectedAt: Date.now(),
       callRpc,
       close: () => {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
+        killStdioChild(child);
         failAll("MCP stdio disconnected");
       },
     };
   } catch (err) {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
+    killStdioChild(child);
+    failAll("MCP stdio initialize failed");
     throw err;
   }
 }
@@ -771,8 +1010,12 @@ export class McpManager {
   private servers = new Map<string, McpServerRecord>();
   private connections = new Map<string, LiveConnection>();
   private nativeToolMap = new Map<string, NativeMcpToolRef>();
+  private nativeToolSchemas = new Map<string, CoreToolSchema>();
   private errors = new Map<string, string>();
   private connecting = new Set<string>();
+  private inFlightConnects = new Map<string, Promise<McpServerStatus>>();
+  private serverEpochs = new Map<string, number>();
+  private disposed = false;
   private listeners = new Set<() => void>();
 
   constructor(storageDir: string) {
@@ -781,12 +1024,19 @@ export class McpManager {
     this.load();
   }
 
+  private bumpEpoch(serverId: string): number {
+    const next = (this.serverEpochs.get(serverId) ?? 0) + 1;
+    this.serverEpochs.set(serverId, next);
+    return next;
+  }
+
   onChange(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
 
   private notify() {
+    if (this.disposed) return;
     for (const l of this.listeners) {
       try {
         l();
@@ -808,13 +1058,29 @@ export class McpManager {
         }
       }
     } catch {
-      // ignore corrupt file
+      try {
+        if (fs.existsSync(this.filePath)) {
+          fs.renameSync(this.filePath, `${this.filePath}.corrupt.${Date.now()}`);
+        }
+      } catch {
+        // ignore
+      }
     }
   }
 
   private persist() {
     const arr = Array.from(this.servers.values());
-    fs.writeFileSync(this.filePath, JSON.stringify(arr, null, 2), "utf8");
+    const tmpPath = `${this.filePath}.tmp.${process.pid}`;
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(arr, null, 2), "utf8");
+      fs.renameSync(tmpPath, this.filePath);
+    } catch {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
   }
 
   listServers(): McpServerStatus[] {
@@ -864,7 +1130,8 @@ export class McpManager {
       enabled: input.enabled !== false,
     };
 
-    // Close old live connection if server config changed
+    // Close old live connection & invalidate any in-flight connect if server config changed
+    this.bumpEpoch(id);
     const existingConn = this.connections.get(id);
     if (existingConn) {
       existingConn.close();
@@ -872,6 +1139,7 @@ export class McpManager {
     }
     this.errors.delete(id);
     this.servers.set(id, record);
+    this.rebuildNativeToolMap();
     this.persist();
     this.notify();
     return record;
@@ -962,6 +1230,7 @@ export class McpManager {
   removeServer(idOrName: string): boolean {
     const s = this.findServer(idOrName);
     if (!s) return false;
+    this.bumpEpoch(s.id);
     const conn = this.connections.get(s.id);
     if (conn) {
       conn.close();
@@ -978,6 +1247,7 @@ export class McpManager {
   disconnectServer(idOrName: string): boolean {
     const s = this.findServer(idOrName);
     if (!s) return false;
+    this.bumpEpoch(s.id);
     const conn = this.connections.get(s.id);
     if (conn) {
       conn.close();
@@ -989,11 +1259,21 @@ export class McpManager {
   }
 
   async connectServer(idOrName: string): Promise<McpServerStatus> {
+    if (this.disposed) {
+      throw new Error("McpManager has been disposed");
+    }
     const s = this.findServer(idOrName);
     if (!s) {
       throw new Error(`MCP server "${idOrName}" not found`);
     }
 
+    // Deduplicate concurrent connection attempts to the same server
+    const existingFlight = this.inFlightConnects.get(s.id);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const epoch = this.bumpEpoch(s.id);
     const old = this.connections.get(s.id);
     if (old) {
       old.close();
@@ -1004,43 +1284,78 @@ export class McpManager {
     this.errors.delete(s.id);
     this.notify();
 
-    try {
-      let conn: LiveConnection;
-      if (s.transport === "stdio") {
-        conn = await connectStdio(s);
-      } else if (s.transport === "sse") {
-        conn = await connectLegacySse(s);
-      } else {
-        try {
-          conn = await connectStreamableHttp(s);
-        } catch (httpErr) {
-          // If server rejects POST with 405 or expects legacy SSE, automatically fall back to SSE
-          const msg = httpErr instanceof Error ? httpErr.message : String(httpErr);
-          if (/405|404|Method Not Allowed|text\/event-stream/i.test(msg)) {
-            conn = await connectLegacySse(s);
-          } else {
-            throw httpErr;
+    const handleRuntimeClose = () => {
+      if (this.serverEpochs.get(s.id) !== epoch) return;
+      if (this.connections.has(s.id)) {
+        this.connections.delete(s.id);
+        this.rebuildNativeToolMap();
+        this.notify();
+      }
+    };
+
+    let flight!: Promise<McpServerStatus>;
+    flight = (async (): Promise<McpServerStatus> => {
+      try {
+        let conn: LiveConnection;
+        if (s.transport === "stdio") {
+          conn = await connectStdio(s, handleRuntimeClose);
+        } else if (s.transport === "sse") {
+          conn = await connectLegacySse(s, handleRuntimeClose);
+        } else {
+          try {
+            conn = await connectStreamableHttp(s);
+          } catch (httpErr) {
+            // If server rejects POST with 405 or expects legacy SSE, automatically fall back to SSE
+            const msg = httpErr instanceof Error ? httpErr.message : String(httpErr);
+            if (/405|404|Method Not Allowed|text\/event-stream/i.test(msg)) {
+              conn = await connectLegacySse(s, handleRuntimeClose);
+            } else {
+              throw httpErr;
+            }
           }
         }
-      }
-      this.connections.set(s.id, conn);
-      this.errors.delete(s.id);
-      // Auto-populate brief 1-line description on first connect if user did not supply one
-      if (!s.description?.trim()) {
-        s.description = summarizeServerBriefly(s, conn.serverDescription, conn.tools);
-        this.servers.set(s.id, s);
-        this.persist();
-      }
-      this.rebuildNativeToolMap();
-    } catch (err) {
-      this.errors.set(s.id, err instanceof Error ? err.message : String(err));
-      throw err;
-    } finally {
-      this.connecting.delete(s.id);
-      this.notify();
-    }
 
-    return this.listServers().find((x) => x.id === s.id)!;
+        // Guard against dispose / disconnect / remove / re-upsert racing with handshake
+        if (this.disposed || this.serverEpochs.get(s.id) !== epoch || !this.servers.has(s.id)) {
+          try {
+            conn.close();
+          } catch {
+            // ignore
+          }
+          throw new Error(`MCP server "${s.name}" connection superseded or cancelled`);
+        }
+
+        this.connections.set(s.id, conn);
+        this.errors.delete(s.id);
+        // Auto-populate brief 1-line description on first connect if user did not supply one
+        if (!s.description?.trim()) {
+          s.description = summarizeServerBriefly(s, conn.serverDescription, conn.tools);
+          this.servers.set(s.id, s);
+          this.persist();
+        }
+        this.rebuildNativeToolMap();
+      } catch (err) {
+        if (!this.disposed && this.serverEpochs.get(s.id) === epoch && this.servers.has(s.id)) {
+          this.errors.set(s.id, err instanceof Error ? err.message : String(err));
+        }
+        throw err;
+      } finally {
+        if (this.inFlightConnects.get(s.id) === flight) {
+          this.inFlightConnects.delete(s.id);
+        }
+        if (this.serverEpochs.get(s.id) === epoch) {
+          this.connecting.delete(s.id);
+        }
+        this.notify();
+      }
+
+      const st = this.listServers().find((x) => x.id === s.id);
+      if (!st) throw new Error(`MCP server "${s.name}" was removed`);
+      return st;
+    })();
+
+    this.inFlightConnects.set(s.id, flight);
+    return flight;
   }
 
   async ensureConnected(idOrName: string): Promise<LiveConnection> {
@@ -1108,9 +1423,12 @@ export class McpManager {
         }
       );
     } catch (err) {
-      // Auto-reconnect once on stale session / broken transport (unless aborted or timed out)
+      // Auto-reconnect once on stale session / crashed stdio / broken transport (unless aborted or timed out)
       const msg = err instanceof Error ? err.message : String(err);
-      if (!/aborted|timed out/i.test(msg) && /session|closed|ECONNRESET|404/i.test(msg)) {
+      if (
+        !/aborted|timed out/i.test(msg) &&
+        /not running|exited|EPIPE|session|closed|ECONNRESET|404/i.test(msg)
+      ) {
         const s = this.findServer(params.server);
         if (s) {
           await this.connectServer(s.id);
@@ -1136,17 +1454,28 @@ export class McpManager {
 
   private rebuildNativeToolMap() {
     this.nativeToolMap.clear();
+    this.nativeToolSchemas.clear();
+    const usedNames = new Set<string>();
     for (const s of this.servers.values()) {
       if (!s.enabled) continue;
       const conn = this.connections.get(s.id);
       if (!conn) continue;
       for (const tool of conn.tools) {
-        const nativeName = makeNativeToolName(s.id, tool.name);
+        const nativeName = makeNativeToolName(s.id, tool.name, usedNames);
+        const cleanDesc = (tool.description || tool.name)
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 140);
         this.nativeToolMap.set(nativeName, {
           nativeName,
           serverId: s.id,
           serverName: s.name,
           toolName: tool.name,
+        });
+        this.nativeToolSchemas.set(nativeName, {
+          name: nativeName,
+          description: `[MCP:${s.name}] ${cleanDesc}`,
+          parameters: sanitizeMcpInputSchema(tool.inputSchema),
         });
       }
     }
@@ -1199,23 +1528,16 @@ export class McpManager {
         : null;
 
     const schemas: CoreToolSchema[] = [];
-    for (const s of this.servers.values()) {
-      if (!s.enabled) continue;
-      if (filterSet && !filterSet.has(s.id.toLowerCase()) && !filterSet.has(s.name.toLowerCase())) {
+    for (const [nativeName, ref] of this.nativeToolMap.entries()) {
+      if (
+        filterSet &&
+        !filterSet.has(ref.serverId.toLowerCase()) &&
+        !filterSet.has(ref.serverName.toLowerCase())
+      ) {
         continue;
       }
-      const conn = this.connections.get(s.id);
-      if (!conn) continue;
-
-      for (const tool of conn.tools) {
-        const nativeName = makeNativeToolName(s.id, tool.name);
-        const cleanDesc = (tool.description || tool.name).replace(/\s+/g, " ").trim().slice(0, 140);
-        schemas.push({
-          name: nativeName,
-          description: `[MCP:${s.name}] ${cleanDesc}`,
-          parameters: sanitizeMcpInputSchema(tool.inputSchema),
-        });
-      }
+      const schema = this.nativeToolSchemas.get(nativeName);
+      if (schema) schemas.push(schema);
     }
     return schemas;
   }
@@ -1228,6 +1550,7 @@ export class McpManager {
    * Connects all enabled persisted MCP servers in parallel (best-effort on startup).
    */
   async connectAllEnabled(): Promise<void> {
+    if (this.disposed) return;
     const enabled = Array.from(this.servers.values()).filter((s) => s.enabled);
     await Promise.allSettled(
       enabled.map((s) => this.connectServer(s.id).catch(() => {}))
@@ -1235,6 +1558,10 @@ export class McpManager {
   }
 
   disposeAll() {
+    this.disposed = true;
+    for (const id of this.servers.keys()) {
+      this.bumpEpoch(id);
+    }
     for (const conn of this.connections.values()) {
       try {
         conn.close();
@@ -1244,5 +1571,9 @@ export class McpManager {
     }
     this.connections.clear();
     this.nativeToolMap.clear();
+    this.nativeToolSchemas.clear();
+    this.connecting.clear();
+    this.inFlightConnects.clear();
+    this.listeners.clear();
   }
 }

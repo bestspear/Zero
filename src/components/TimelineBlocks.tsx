@@ -180,13 +180,20 @@ function formatElapsed(ms: number): string {
     : `${totalSec}s`;
 }
 
-const ToolCallView: React.FC<{ block: ToolCallBlock }> = ({ block }) => {
+const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean }> = ({
+  block,
+  isRunning = false,
+}) => {
   const t = useI18n();
+  const locale = useAppStore((s) => s.locale);
+  const isZh = locale === "zh-CN";
   const [expanded, setExpanded] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const setSidePaneTab = useAppStore((s) => s.setSidePaneTab);
+  const openChangeInSidePane = useAppStore((s) => s.openChangeInSidePane);
   const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
   const Icon = TOOL_ICONS[block.category] || Terminal;
+
+  const isActivelyRunning = block.status === "running" && isRunning;
 
   const linkedSubagentId = (() => {
     if (block.name === "subagent_callback" && typeof block.input?.sourceSessionId === "string") {
@@ -200,14 +207,14 @@ const ToolCallView: React.FC<{ block: ToolCallBlock }> = ({ block }) => {
   })();
 
   useEffect(() => {
-    if (block.status !== "running") return;
+    if (!isActivelyRunning) return;
     setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [block.status]);
+  }, [isActivelyRunning]);
 
   const liveElapsedMs =
-    block.status === "running" && block.startedAt ? Math.max(0, now - block.startedAt) : null;
+    isActivelyRunning && block.startedAt ? Math.max(0, now - block.startedAt) : null;
 
   return (
     <div className="my-1.5 min-w-0 max-w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 transition hover:border-[var(--border-strong)]">
@@ -246,14 +253,14 @@ const ToolCallView: React.FC<{ block: ToolCallBlock }> = ({ block }) => {
               }}
               className="inline-flex items-center gap-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
             >
-              <span>查看对话</span>
+              <span>{isZh ? "查看对话" : "View chat"}</span>
               <ArrowUpRight className="h-3 w-3" />
             </span>
           )}
           {block.diff && (
             <span className="font-mono text-[11px]">
-              <span className="text-emerald-400">+{block.diff.additions}</span>{" "}
-              <span className="text-rose-400">-{block.diff.deletions}</span>
+              <span className="text-emerald-600 dark:text-emerald-400">+{block.diff.additions}</span>{" "}
+              <span className="text-rose-600 dark:text-rose-400">-{block.diff.deletions}</span>
             </span>
           )}
           {liveElapsedMs !== null ? (
@@ -269,14 +276,17 @@ const ToolCallView: React.FC<{ block: ToolCallBlock }> = ({ block }) => {
               </span>
             )
           )}
-          {block.status === "running" && (
+          {isActivelyRunning && (
             <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
           )}
+          {block.status === "running" && !isActivelyRunning && (
+            <PauseCircle className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />
+          )}
           {block.status === "success" && (
-            <Check className="h-3.5 w-3.5 text-emerald-400" />
+            <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
           )}
           {block.status === "error" && (
-            <X className="h-3.5 w-3.5 text-rose-400" />
+            <X className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
           )}
           {expanded ? (
             <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
@@ -315,7 +325,7 @@ const ToolCallView: React.FC<{ block: ToolCallBlock }> = ({ block }) => {
               </span>
               <button
                 type="button"
-                onClick={() => setSidePaneTab("changes")}
+                onClick={() => openChangeInSidePane(block.diff!.filePath)}
                 className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--accent-text)] hover:underline"
               >
                 {t.timeline.inspectDiff}
@@ -466,7 +476,7 @@ export const AssistantBlockRenderer: React.FC<{
     case "steps":
       return <StepsView block={block} isRunning={isRunning} />;
     case "tool_call":
-      return <ToolCallView block={block} />;
+      return <ToolCallView block={block} isRunning={isRunning} />;
     case "approval":
       return <ApprovalView block={block} conversationId={conversationId} />;
     case "artifact_ref":

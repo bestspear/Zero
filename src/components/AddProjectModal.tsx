@@ -23,6 +23,18 @@ export const AddProjectModal: React.FC = () => {
     }
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, setOpen]);
+
   if (!open) return null;
 
   const handleChooseFolder = async () => {
@@ -40,12 +52,15 @@ export const AddProjectModal: React.FC = () => {
     }
   };
 
+  const canSubmit = useDefault || Boolean(folderPath.trim());
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canSubmit) return;
     await addProject({
       name: name.trim() || undefined,
       path: useDefault ? undefined : folderPath.trim(),
-      useDefault: useDefault || !folderPath.trim(),
+      useDefault,
     });
     setOpen(false);
   };
@@ -145,7 +160,8 @@ export const AddProjectModal: React.FC = () => {
           </button>
           <button
             type="submit"
-            className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-fg)] transition hover:opacity-90"
+            disabled={!canSubmit}
+            className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
           >
             {t.addProject.submit}
           </button>

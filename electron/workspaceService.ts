@@ -1,7 +1,7 @@
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 const IGNORED_NAMES = new Set([
   ".git",
@@ -54,7 +54,8 @@ async function resolveWithin(
   relPath?: string | null,
   allowOutsideRoot = false
 ): Promise<{ rootCanon: string; targetCanon: string }> {
-  const rootCanon = await fsp.realpath(root);
+  const expandedRoot = expandHomePath(root.trim());
+  const rootCanon = await fsp.realpath(expandedRoot);
   const trimmed = relPath ? expandHomePath(relPath.trim()) : "";
   let candidate: string;
   if (!trimmed || trimmed === "." || trimmed === "./") {
@@ -73,6 +74,11 @@ async function resolveWithin(
     }
   }
   return { rootCanon, targetCanon };
+}
+
+function isInsideRoot(rootCanon: string, target: string): boolean {
+  const normalizedRoot = rootCanon.endsWith(path.sep) ? rootCanon : rootCanon + path.sep;
+  return target === rootCanon || target.startsWith(normalizedRoot);
 }
 
 function toRelPosix(root: string, full: string): string {
@@ -121,7 +127,7 @@ export async function listWorkspaceDir(
 
     entries.push({
       name: dirent.name,
-      path: allowOutsideRoot && !full.startsWith(rootCanon) ? full : toRelPosix(rootCanon, full),
+      path: allowOutsideRoot && !isInsideRoot(rootCanon, full) ? full : toRelPosix(rootCanon, full),
       isDir,
       size,
       extension: ext,
@@ -147,18 +153,33 @@ export async function readWorkspaceFile(
     throw new Error(`Not a file: ${relPath}`);
   }
 
-  const buf = await fsp.readFile(targetCanon);
-  const sampleLen = Math.min(buf.length, 8192);
+  const readLen = Math.min(stat.size, MAX_READ_BYTES);
+  const buf = Buffer.allocUnsafe(readLen);
+  let bytesRead = 0;
+  if (readLen > 0) {
+    const fh = await fsp.open(targetCanon, "r");
+    try {
+      while (bytesRead < readLen) {
+        const res = await fh.read(buf, bytesRead, readLen - bytesRead, bytesRead);
+        if (res.bytesRead === 0) break;
+        bytesRead += res.bytesRead;
+      }
+    } finally {
+      await fh.close();
+    }
+  }
+  const slice = buf.subarray(0, bytesRead);
+  const sampleLen = Math.min(slice.length, 8192);
   let isBinary = false;
   for (let i = 0; i < sampleLen; i++) {
-    if (buf[i] === 0) {
+    if (slice[i] === 0) {
       isBinary = true;
       break;
     }
   }
 
   const normalizedRel =
-    allowOutsideRoot && !targetCanon.startsWith(rootCanon)
+    allowOutsideRoot && !isInsideRoot(rootCanon, targetCanon)
       ? targetCanon
       : toRelPosix(rootCanon, targetCanon);
   if (isBinary) {
@@ -172,8 +193,10 @@ export async function readWorkspaceFile(
     };
   }
 
-  const truncated = buf.length > MAX_READ_BYTES;
-  const content = (truncated ? buf.subarray(0, MAX_READ_BYTES) : buf).toString("utf8");
+  const truncated = stat.size > MAX_READ_BYTES;
+  // Use StringDecoder without final flush when truncated so a split trailing UTF-8 sequence doesn't emit U+FFFD
+  const decoder = new StringDecoder("utf8");
+  const content = truncated ? decoder.write(slice) : decoder.write(slice) + decoder.end();
   const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
 
   return {
@@ -197,13 +220,15 @@ export async function searchWorkspaceFiles(
   const results: FileEntry[] = [];
   let scanned = 0;
 
-  const walk = (dir: string, depth: number) => {
+  const visitedDirs = new Set<string>([rootCanon]);
+
+  const walk = async (dir: string, depth: number): Promise<void> => {
     if (depth > MAX_SEARCH_DEPTH || scanned >= MAX_SEARCH_SCANNED || results.length >= maxResults) {
       return;
     }
-    let dirents: fs.Dirent[];
+    let dirents: import("node:fs").Dirent[];
     try {
-      dirents = fs.readdirSync(dir, { withFileTypes: true });
+      dirents = await fsp.readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -215,16 +240,46 @@ export async function searchWorkspaceFiles(
       scanned += 1;
 
       const full = path.join(dir, dirent.name);
+      if (dirent.isSymbolicLink()) {
+        // Safely resolve symlinks and skip broken or workspace-escaping links
+        try {
+          const target = await fsp.realpath(full);
+          if (!isInsideRoot(rootCanon, target)) continue;
+          const st = await fsp.stat(target);
+          if (st.isDirectory()) {
+            if (!visitedDirs.has(target)) {
+              visitedDirs.add(target);
+              subdirs.push(full);
+            }
+            continue;
+          }
+          if (!st.isFile()) continue;
+          const rel = toRelPosix(rootCanon, full);
+          if (!q || rel.toLowerCase().includes(q)) {
+            results.push({
+              name: dirent.name,
+              path: rel,
+              isDir: false,
+              size: st.size,
+              extension: path.extname(dirent.name).replace(/^\./, "").toLowerCase() || null,
+            });
+          }
+        } catch {
+          continue;
+        }
+        continue;
+      }
+
       if (dirent.isDirectory()) {
         subdirs.push(full);
-      } else {
+      } else if (dirent.isFile()) {
         const rel = toRelPosix(rootCanon, full);
         if (!q || rel.toLowerCase().includes(q)) {
           let size = 0;
           try {
-            size = fs.statSync(full).size;
+            size = (await fsp.stat(full)).size;
           } catch {
-            // ignore
+            continue;
           }
           results.push({
             name: dirent.name,
@@ -238,11 +293,11 @@ export async function searchWorkspaceFiles(
     }
 
     for (const sub of subdirs) {
-      walk(sub, depth + 1);
+      await walk(sub, depth + 1);
     }
   };
 
-  walk(rootCanon, 0);
+  await walk(rootCanon, 0);
   results.sort((a, b) => a.path.length - b.path.length || a.path.localeCompare(b.path));
   return results;
 }

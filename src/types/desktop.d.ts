@@ -71,6 +71,8 @@ export interface ZeroDesktopAPI {
     } | null>;
     listSessions: (limit?: number) => Promise<SessionSummaryRecord[]>;
     listSubagentSessions: (parentConversationId?: string) => Promise<SubagentSessionRecord[]>;
+    deleteSession: (conversationId: string) => Promise<{ deletedIds: string[] }>;
+    listActiveRuns: () => Promise<Array<{ conversationId: string; runId: string }>>;
     listMcpServers: () => Promise<McpServerStatus[]>;
     upsertMcpServer: (server: {
       id?: string;
@@ -151,13 +153,16 @@ export interface ZeroDesktopAPI {
       url: string,
       tabId?: string,
       mode?: BrowserTabMode
-    ) => Promise<{ tabId: string; mode: BrowserTabMode; url: string; title: string }>;
+    ) => Promise<{ tabId: string; mode: BrowserTabMode; url: string; title: string } | null>;
     goBack: (tabId?: string) => Promise<BrowserToolResult>;
     goForward: (tabId?: string) => Promise<BrowserToolResult>;
     reload: (tabId?: string) => Promise<BrowserToolResult>;
     toggleDevTools: (tabId?: string) => Promise<void>;
     executeTool: (name: string, args?: Record<string, unknown>) => Promise<BrowserToolResult>;
-    clearSession: (options: { cookies?: boolean; cache?: boolean }) => Promise<BrowserSessionInfo>;
+    clearSession: (options: {
+      cookies?: boolean;
+      cache?: boolean;
+    }) => Promise<BrowserSessionInfo | null>;
     onStateChange: (listener: (state: BrowserEngineSnapshot) => void) => () => void;
   };
   shell: {

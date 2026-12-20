@@ -93,14 +93,20 @@ export interface ToolCallItem {
   id: string;
   name: string;
   args: Record<string, unknown>;
+  /** Set when LLM emitted invalid/non-object JSON arguments so the loop returns a structured tool error instead of running with `{}`. */
+  parseError?: string;
 }
 
 export type MiddleMessage =
-  | { role: "user"; content: string; timestamp: number }
+  | { role: "user"; content: string; timestamp: number; synthetic?: boolean }
   | {
       role: "assistant";
       content: string;
       thinking?: string;
+      /** Raw Anthropic thinking / redacted_thinking content blocks (with cryptographic signatures) for multi-turn replay. */
+      anthropicThinkingBlocks?: Array<Record<string, unknown>>;
+      /** Optional Gemini thought signature for multi-turn tool-calling continuity. */
+      geminiThoughtSignature?: string;
       toolCalls?: ToolCallItem[];
       timestamp: number;
     }
@@ -204,6 +210,8 @@ export interface LlmResponse {
   thinking: string;
   text: string;
   toolCalls: ToolCallItem[];
+  anthropicThinkingBlocks?: Array<Record<string, unknown>>;
+  geminiThoughtSignature?: string;
   usage?: {
     promptTokens?: number;
     completionTokens?: number;

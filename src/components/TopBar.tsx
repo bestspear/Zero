@@ -1,10 +1,11 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Folder,
   Loader2,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
+  PauseCircle,
   Plus,
   Square,
 } from "lucide-react";
@@ -29,6 +30,10 @@ export const TopBar: React.FC = () => {
   const activeConv = conversations.find((c) => c.id === activeConversationId);
   const [editingTitle, setEditingTitle] = useState(false);
   const [draft, setDraft] = useState("");
+
+  useEffect(() => {
+    setEditingTitle(false);
+  }, [activeConversationId]);
 
   const beginEdit = () => {
     if (!activeConv) return;
@@ -81,6 +86,7 @@ export const TopBar: React.FC = () => {
             onChange={(e) => setDraft(e.target.value)}
             onBlur={commitEdit}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Enter") commitEdit();
               if (e.key === "Escape") setEditingTitle(false);
             }}
@@ -112,9 +118,20 @@ export const TopBar: React.FC = () => {
         activeConv?.status === "running" ||
         activeConv?.status === "waiting_approval") && (
         <div className="no-drag hidden max-w-[340px] shrink-0 items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] py-0.5 pr-1 pl-2.5 text-[11.5px] text-[var(--text-secondary)] sm:flex">
-          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--text-muted)]" />
+          {activeConv?.status === "waiting_approval" ? (
+            <PauseCircle className="h-3 w-3 shrink-0 text-amber-500 dark:text-amber-400" />
+          ) : (
+            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--text-muted)]" />
+          )}
           <span className="truncate">
-            {activeConv?.liveFocus || (locale === "zh-CN" ? "任务执行中..." : "Running...")}
+            {activeConv?.liveFocus ||
+              (activeConv?.status === "waiting_approval"
+                ? locale === "zh-CN"
+                  ? "等待审批..."
+                  : "Waiting for approval..."
+                : locale === "zh-CN"
+                  ? "任务执行中..."
+                  : "Running...")}
           </span>
           <button
             type="button"

@@ -52,13 +52,21 @@ export class SkillStore {
         }
       }
     } catch {
-      // Ignore corrupt file and start clean
+      try {
+        if (fs.existsSync(this.filePath)) {
+          fs.copyFileSync(this.filePath, `${this.filePath}.corrupt.${Date.now()}`);
+        }
+      } catch {
+        // ignore backup failure
+      }
     }
   }
 
   private persist() {
     const arr = Array.from(this.skills.values()).sort((a, b) => b.updatedAt - a.updatedAt);
-    fs.writeFileSync(this.filePath, JSON.stringify(arr, null, 2), "utf8");
+    const tmpPath = `${this.filePath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(arr, null, 2), "utf8");
+    fs.renameSync(tmpPath, this.filePath);
   }
 
   count(): number {
@@ -109,13 +117,16 @@ export class SkillStore {
     if (!summary) throw new Error("Skill Layer 2 summary is required");
     if (!content) throw new Error("Skill Layer 3 content is required");
 
-    const rawId =
-      input.id?.trim() ||
-      `${domain}-${Date.now().toString(36).slice(-4)}`;
-    const id = rawId
+    const explicitId = input.id?.trim();
+    let id = (explicitId || `${domain}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
       .toLowerCase()
       .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, "-")
-      .replace(/^-+|-+$/g, "") || `skill-${Date.now().toString(36)}`;
+      .replace(/^-+|-+$/g, "") || `skill-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    if (!explicitId) {
+      while (this.skills.has(id)) {
+        id = `${domain}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      }
+    }
 
     const now = Date.now();
     const existing = this.skills.get(id);
@@ -133,7 +144,7 @@ export class SkillStore {
   }
 
   deleteSkill(id: string): boolean {
-    const ok = this.skills.delete(id);
+    const ok = this.skills.delete(id.trim());
     if (ok) this.persist();
     return ok;
   }

@@ -1,5 +1,7 @@
 import React, { useMemo, useState } from "react";
 import {
+  ChevronDown,
+  ChevronRight,
   Folder,
   FolderOpen,
   Languages,
@@ -167,6 +169,7 @@ export const Sidebar: React.FC = () => {
             onChange={(e) => setEditDraft(e.target.value)}
             onBlur={commitRename}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Enter") commitRename();
               if (e.key === "Escape") setEditingId(null);
             }}
@@ -231,16 +234,33 @@ export const Sidebar: React.FC = () => {
         <div
           onClick={() => {
             void selectProject(project.id);
-            toggleProjectCollapse(project.id);
+            if (project.collapsed) {
+              toggleProjectCollapse(project.id);
+            }
           }}
           title={project.path}
-          className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-[13px] transition-colors ${
+          className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded-lg px-1.5 py-1.5 text-[13px] transition-colors ${
             isActiveProj
               ? "text-[var(--text-primary)]"
               : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           }`}
         >
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleProjectCollapse(project.id);
+              }}
+              aria-label={isOpen ? "Collapse project" : "Expand project"}
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+            >
+              {isOpen ? (
+                <ChevronDown className="h-3 w-3" />
+              ) : (
+                <ChevronRight className="h-3 w-3" />
+              )}
+            </button>
             {isOpen ? (
               <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             ) : (

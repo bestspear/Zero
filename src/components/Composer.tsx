@@ -69,8 +69,9 @@ export const Composer: React.FC = () => {
   const activeConversationId = useAppStore((s) => s.activeConversationId);
 
   const activeConv = conversations.find((c) => c.id === activeConversationId);
+  const isActivelyRunning = activeConv?.status === "running";
   const isBusy =
-    activeConv?.status === "running" || activeConv?.status === "waiting_approval";
+    isActivelyRunning || activeConv?.status === "waiting_approval";
   const queuedItems = activeConversationId
     ? queuedMessagesByConversation[activeConversationId] ?? []
     : [];
@@ -104,6 +105,8 @@ export const Composer: React.FC = () => {
   const isZh = locale === "zh-CN";
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const isComposingRef = useRef(false);
+  const lastCompositionEndAtRef = useRef(0);
   const [focused, setFocused] = useState(false);
   const [openMenu, setOpenMenu] = useState<"mode" | "permission" | "thinking" | "model" | null>(
     null
@@ -227,7 +230,7 @@ export const Composer: React.FC = () => {
       kind: entry.isDir ? "folder" : "file",
     });
     const replaced = composerDraft.replace(/(?:^|\s)@[^\s@]*$/, (m) =>
-      m.startsWith(" ") ? " " : ""
+      m.length > 0 && /\s/.test(m[0]) ? m[0] : ""
     );
     setComposerDraft(replaced);
     setMentionQuery(null);
@@ -240,10 +243,12 @@ export const Composer: React.FC = () => {
         workspace.path,
         isZh ? "选择上下文文件" : "Attach Files to Context"
       );
+      const normRoot = workspace.path.replace(/\/+$/, "");
       for (const fullPath of files) {
-        const rel = fullPath.startsWith(workspace.path)
-          ? fullPath.slice(workspace.path.length).replace(/^\/+/, "")
-          : fullPath;
+        const rel =
+          normRoot && fullPath.startsWith(`${normRoot}/`)
+            ? fullPath.slice(normRoot.length + 1)
+            : fullPath;
         const name = rel.split("/").pop() || rel;
         addAttachment({
           id: `att-${rel}`,
@@ -259,7 +264,14 @@ export const Composer: React.FC = () => {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (
+      isComposingRef.current ||
+      e.nativeEvent.isComposing ||
+      e.keyCode === 229 ||
+      (e.key === "Enter" && Date.now() - lastCompositionEndAtRef.current < 80)
+    ) {
+      return;
+    }
 
     if (filteredSlash.length > 0) {
       if (e.key === "ArrowDown") {
@@ -272,34 +284,42 @@ export const Composer: React.FC = () => {
         setSlashIndex((i) => (i - 1 + filteredSlash.length) % filteredSlash.length);
         return;
       }
-      if (e.key === "Enter" || e.key === "Tab") {
+      if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
         e.preventDefault();
         applySlash(filteredSlash[slashIndex]?.cmd || filteredSlash[0].cmd);
         return;
       }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setComposerDraft("");
+        return;
+      }
     }
 
-    if (mentionQuery !== null && mentionResults.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setMentionIndex((i) => (i + 1) % mentionResults.length);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setMentionIndex(
-          (i) => (i - 1 + mentionResults.length) % mentionResults.length
-        );
-        return;
-      }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault();
-        applyMention(mentionResults[mentionIndex] || mentionResults[0]);
-        return;
-      }
+    if (mentionQuery !== null) {
       if (e.key === "Escape") {
+        e.preventDefault();
         setMentionQuery(null);
         return;
+      }
+      if (mentionResults.length > 0) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          setMentionIndex((i) => (i + 1) % mentionResults.length);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          setMentionIndex(
+            (i) => (i - 1 + mentionResults.length) % mentionResults.length
+          );
+          return;
+        }
+        if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+          e.preventDefault();
+          applyMention(mentionResults[mentionIndex] || mentionResults[0]);
+          return;
+        }
       }
     }
 
@@ -407,7 +427,7 @@ export const Composer: React.FC = () => {
 
       {/* Pinned Current Goal / Plan Dock (always visible above Composer whenever goals exist) */}
       {activePlan.length > 0 && (
-        <PinnedGoalDock steps={activePlan} isZh={isZh} isRunning={isBusy} className="mb-2" />
+        <PinnedGoalDock steps={activePlan} isZh={isZh} isRunning={isActivelyRunning} className="mb-2" />
       )}
 
       {/* Resumable Snapshot Bar (shown when paused by user or interrupted; resumes silently without sending a chat message) */}
@@ -510,7 +530,9 @@ export const Composer: React.FC = () => {
           {sessionTasks.length > 1 && (
             <button
               type="button"
-              onClick={() => void cancelActiveRun()}
+              onClick={() => {
+                for (const tk of sessionTasks) void cancelTask(tk.id);
+              }}
               className="shrink-0 rounded-md px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
             >
               {isZh ? "全部停止" : "Stop all"}
@@ -529,8 +551,8 @@ export const Composer: React.FC = () => {
                   key={item.id}
                   className="flex min-w-0 items-center gap-2 text-[12px]"
                 >
-                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-300">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500 dark:bg-amber-400" />
                     <span>{isZh ? "插队待注入" : "Steering next"}</span>
                   </span>
                   <span className="min-w-0 flex-1 truncate text-[var(--text-primary)]">
@@ -680,6 +702,13 @@ export const Composer: React.FC = () => {
           }}
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
+          onCompositionStart={() => {
+            isComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            isComposingRef.current = false;
+            lastCompositionEndAtRef.current = Date.now();
+          }}
           onKeyDown={handleKeyDown}
           placeholder={
             isBusy
@@ -691,8 +720,8 @@ export const Composer: React.FC = () => {
           className="w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
         />
 
-        <div className="flex items-center justify-between gap-2 px-2.5 pt-0.5 pb-2.5">
-          <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pt-0.5 pb-2.5">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
             <button
               type="button"
               onClick={handleAttachClick}
@@ -1004,7 +1033,7 @@ export const Composer: React.FC = () => {
               {openMenu === "model" && (
                 <div
                   style={{ boxShadow: "var(--shadow-popover)" }}
-                  className="absolute bottom-full left-0 z-30 mb-1.5 w-72 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
+                  className="absolute right-0 bottom-full z-30 mb-1.5 w-72 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] sm:right-auto sm:left-0"
                 >
                   <div className="max-h-72 overflow-y-auto p-1">
                     {enabledProviderGroups.length === 0 ? (
@@ -1081,7 +1110,7 @@ export const Composer: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             {isBusy ? (
               <>
                 {composerDraft.trim() && (
@@ -1096,7 +1125,7 @@ export const Composer: React.FC = () => {
                       }
                       className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-active)]"
                     >
-                      <Zap className="h-3 w-3 text-amber-400" />
+                      <Zap className="h-3 w-3 text-amber-500 dark:text-amber-400" />
                       <span>{isZh ? "插队" : "Steer"}</span>
                     </button>
                     <button

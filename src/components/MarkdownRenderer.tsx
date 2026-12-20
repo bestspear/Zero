@@ -21,7 +21,7 @@ function CodeBlock({
   const [copied, setCopied] = useState(false);
   const match = /language-([\w-]+)/.exec(className || "");
   const lang = match?.[1] || "text";
-  const raw = String(children).replace(/\n$/, "");
+  const raw = String(children ?? "").replace(/\n$/, "");
 
   const handleCopy = async () => {
     try {
@@ -76,41 +76,51 @@ function extractAlertType(children: React.ReactNode): {
 
 const ALERT_STYLES = {
   NOTE: {
-    border: "border-l-blue-400",
+    border: "border-l-blue-500 dark:border-l-blue-400",
     bg: "bg-blue-500/[0.07]",
     icon: Info,
     label: "Note",
-    color: "text-blue-400",
+    color: "text-blue-600 dark:text-blue-400",
   },
   TIP: {
-    border: "border-l-emerald-400",
+    border: "border-l-emerald-500 dark:border-l-emerald-400",
     bg: "bg-emerald-500/[0.07]",
     icon: Lightbulb,
     label: "Tip",
-    color: "text-emerald-400",
+    color: "text-emerald-600 dark:text-emerald-400",
   },
   IMPORTANT: {
-    border: "border-l-indigo-400",
+    border: "border-l-indigo-500 dark:border-l-indigo-400",
     bg: "bg-indigo-500/[0.08]",
     icon: Info,
     label: "Important",
-    color: "text-indigo-400",
+    color: "text-indigo-600 dark:text-indigo-400",
   },
   WARNING: {
-    border: "border-l-amber-400",
+    border: "border-l-amber-500 dark:border-l-amber-400",
     bg: "bg-amber-500/[0.08]",
     icon: AlertTriangle,
     label: "Warning",
-    color: "text-amber-400",
+    color: "text-amber-600 dark:text-amber-400",
   },
   CAUTION: {
-    border: "border-l-rose-400",
+    border: "border-l-rose-500 dark:border-l-rose-400",
     bg: "bg-rose-500/[0.08]",
     icon: ShieldAlert,
     label: "Caution",
-    color: "text-rose-400",
+    color: "text-rose-600 dark:text-rose-400",
   },
 } as const;
+
+function safeUrlTransform(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return "";
+  // Block dangerous script/data schemes while explicitly preserving `file://`, `https://`, `http://`, `mailto:`, `#`, and relative paths
+  if (/^(javascript|vbscript|data):/i.test(trimmed)) return "";
+  if (/^(https?:|file:|mailto:|#|\/|\.)/i.test(trimmed)) return trimmed;
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
+  return "";
+}
 
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
   content,
@@ -124,21 +134,32 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     e: React.MouseEvent<HTMLAnchorElement>,
     href?: string
   ) => {
+    e.preventDefault();
     if (!href) return;
-    if (href.startsWith("file://")) {
-      e.preventDefault();
-      let cleaned = decodeURIComponent(href.replace(/^file:\/\//, "")).split("#")[0];
-      if (cleaned.startsWith(workspacePath)) {
-        cleaned = cleaned.slice(workspacePath.length).replace(/^\/+/, "");
+    if (href.startsWith("#")) return;
+    if (href.startsWith("http://") || href.startsWith("https://")) {
+      await openExternalUrl(href);
+      return;
+    }
+    if (href.startsWith("mailto:")) {
+      await openExternalUrl(href);
+      return;
+    }
+    if (href.startsWith("file://") || !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href)) {
+      const rawPath = href.replace(/^file:\/\//, "").split("#")[0];
+      let cleaned = rawPath;
+      try {
+        cleaned = decodeURIComponent(rawPath);
+      } catch {
+        // Keep rawPath if percent-encoding is malformed
+      }
+      const normRoot = workspacePath.replace(/\/+$/, "");
+      if (normRoot && (cleaned === normRoot || cleaned.startsWith(`${normRoot}/`))) {
+        cleaned = cleaned.slice(normRoot.length).replace(/^\/+/, "");
       }
       if (cleaned) {
         await openFileInPane(cleaned);
       }
-      return;
-    }
-    if (href.startsWith("http://") || href.startsWith("https://")) {
-      e.preventDefault();
-      await openExternalUrl(href);
     }
   };
 
@@ -146,6 +167,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     <div className={`zero-markdown min-w-0 max-w-full break-words [overflow-wrap:anywhere] ${className}`}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
+        urlTransform={safeUrlTransform}
         components={{
           pre({ children }) {
             return <>{children}</>;
@@ -158,7 +180,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
             );
           },
           code({ className: codeClass, children, ...props }) {
-            const isBlock = Boolean(codeClass) || String(children).includes("\n");
+            const isBlock = Boolean(codeClass) || String(children ?? "").includes("\n");
             if (isBlock) {
               return <CodeBlock className={codeClass}>{children}</CodeBlock>;
             }
@@ -175,6 +197,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
             }
             const cfg = ALERT_STYLES[type];
             const Icon = cfg.icon;
+            let strippedFirst = false;
             return (
               <div
                 className={`my-3 rounded-r-lg border-l-2 ${cfg.border} ${cfg.bg} px-3.5 py-2.5 text-[13px]`}
@@ -186,19 +209,28 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                 <div className="text-[var(--text-secondary)] [&>p]:my-0.5">
                   {React.Children.map(children, (child) => {
                     if (
+                      !strippedFirst &&
                       React.isValidElement<{ children?: React.ReactNode }>(child) &&
+                      child.type === "p" &&
                       child.props.children
                     ) {
                       const inner = child.props.children;
                       if (typeof inner === "string") {
-                        return <p>{inner.replace(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/, "")}</p>;
+                        strippedFirst = true;
+                        const cleaned = inner.replace(
+                          /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/,
+                          ""
+                        );
+                        return cleaned ? <p>{cleaned}</p> : null;
                       }
                       if (Array.isArray(inner) && typeof inner[0] === "string") {
-                        const rest = [
-                          inner[0].replace(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/, ""),
-                          ...inner.slice(1),
-                        ];
-                        return <p>{rest}</p>;
+                        strippedFirst = true;
+                        const first = inner[0].replace(
+                          /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/,
+                          ""
+                        );
+                        const rest = first ? [first, ...inner.slice(1)] : inner.slice(1);
+                        return rest.length > 0 ? <p>{rest}</p> : null;
                       }
                     }
                     return child;
