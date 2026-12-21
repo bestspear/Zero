@@ -1,39 +1,14 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell } from "electron";
+import { BROWSER_STATE_CHANNEL } from "../shared/desktopEvents";
+import { app, BrowserWindow, Menu, nativeImage, shell } from "electron";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { AgentBridge, type AgentRunRequest } from "./agentBridge";
-import type {
-  AgentConfig,
-  BillingSettings,
-  ConfiguredModel,
-  LlmProvider,
-  ModelPricingRule,
-  ProviderConfig,
-  UsageTimeRange,
-} from "./agent/types";
-import {
-  BrowserEngine,
-  type BrowserBounds,
-  type BrowserTabMode,
-} from "./browserEngine";
-import { attachContextMenu, setContextMenuLocale } from "./contextMenu";
-import {
-  checkWorkspaceFiles,
-  previewWorkspaceFile,
-  resolvePreviewFilePath,
-  savePastedImageToDir,
-} from "./filePreviewService";
-import {
-  findWorkspaceFilesByName,
-  getDefaultWorkspace,
-  listWorkspaceDir,
-  resolveProjectFolder,
-  readWorkspaceFile,
-  searchWorkspaceFiles,
-} from "./workspaceService";
+import { AgentBridge } from "./agentBridge";
+import { BrowserEngine } from "./browserEngine";
+import { attachContextMenu } from "./contextMenu";
+import { registerIpcHandlers } from "./ipc";
 
 let mainWindow: BrowserWindow | null = null;
 let browserEngine: BrowserEngine | null = null;
@@ -253,7 +228,7 @@ function createMainWindow() {
 
   browserEngine.onStateChange((snapshot) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("browser://state", snapshot);
+      mainWindow.webContents.send(BROWSER_STATE_CHANNEL, snapshot);
     }
   });
 
@@ -313,355 +288,6 @@ function createMainWindow() {
   });
 }
 
-function registerIpcHandlers() {
-  ipcMain.on("app:setLocale", (_e, locale: unknown) => {
-    if (locale === "zh-CN" || locale === "en-US") {
-      setContextMenuLocale(locale);
-    }
-  });
-
-  // Workspace
-  ipcMain.handle("workspace:getDefault", () => getDefaultWorkspace());
-  ipcMain.handle("workspace:resolveFolder", (_e, folder: string) => resolveProjectFolder(folder));
-  ipcMain.handle("workspace:confirmRemoval", async (_e, message: string, detail: string, zh: boolean) => {
-    const owner = mainWindow;
-    if (!owner || owner.isDestroyed()) return false;
-    const result = await dialog.showMessageBox(owner, {
-      type: "warning",
-      buttons: zh ? ["取消", "确认删除"] : ["Cancel", "Delete"],
-      defaultId: 0,
-      cancelId: 0,
-      message,
-      detail,
-    });
-    return owner === mainWindow && !owner.isDestroyed() && result.response === 1;
-  });
-  ipcMain.handle("workspace:pickFolder", async (_e, defaultPath?: string, title?: string) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return null;
-    const result = await dialog.showOpenDialog(mainWindow, {
-      title: title || "选择文件夹",
-      defaultPath,
-      properties: ["openDirectory", "createDirectory"],
-    });
-    if (result.canceled || result.filePaths.length === 0) return null;
-    const selected = result.filePaths[0];
-    return {
-      path: selected,
-      name: path.basename(selected) || selected,
-    };
-  });
-  ipcMain.handle("workspace:pickFiles", async (_e, defaultPath?: string, title?: string) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return [];
-    const owner = mainWindow;
-    const result = await dialog.showOpenDialog(owner, {
-      title: title || "选择文件",
-      defaultPath,
-      properties: ["openFile", "multiSelections"],
-    });
-    if (result.canceled) return [];
-    await Promise.all(result.filePaths.map(async (file) => {
-      const canonical = await fs.promises.realpath(file).catch(() => null);
-      if (canonical && owner === mainWindow && !owner.isDestroyed()) selectedPreviewFiles.add(canonical);
-    }));
-    return result.filePaths;
-  });
-  ipcMain.handle("workspace:listDir", (_e, root: string, relPath?: string | null) =>
-    listWorkspaceDir(root, relPath)
-  );
-  ipcMain.handle("workspace:readFile", (_e, root: string, relPath: string) =>
-    readWorkspaceFile(root, relPath, Boolean(agentBridge?.getConfig()?.fullAccess))
-  );
-  const pastedImagesDir = path.join(app.getPath("userData"), "zero-agent-data", "pasted-images");
-  const previewAccess = () => ({
-    allowOutsideRoot: Boolean(agentBridge?.getConfig()?.fullAccess),
-    allowedExtraDirs: [pastedImagesDir],
-    selectedFiles: selectedPreviewFiles,
-  });
-  ipcMain.handle("workspace:checkFiles", (_e, root: string, paths: string[]) =>
-    checkWorkspaceFiles(root, paths, previewAccess())
-  );
-  ipcMain.handle("workspace:findByName", (_e, root: string, name: string) =>
-    findWorkspaceFilesByName(root, name)
-  );
-  ipcMain.handle(
-    "workspace:previewFile",
-    (_e, root: string, targetPath: string, options?: { line?: number; endLine?: number }) =>
-      previewWorkspaceFile(root, targetPath, {
-        ...previewAccess(),
-        line: options?.line,
-        endLine: options?.endLine,
-      })
-  );
-  ipcMain.handle(
-    "workspace:savePastedImage",
-    (_e, payload: { dataBase64: string; mimeType?: string; suggestedName?: string }) =>
-      savePastedImageToDir(path.join(app.getPath("userData"), "zero-agent-data"), payload)
-  );
-  ipcMain.handle(
-    "workspace:searchFiles",
-    (_e, root: string, query: string, limit?: number) =>
-      searchWorkspaceFiles(root, query, limit)
-  );
-
-  // Agent Bridge & Context/Skill Management
-  ipcMain.handle("agent:getRuntimeInfo", () => agentBridge?.getRuntimeInfo() ?? null);
-  ipcMain.handle("agent:getConfig", () => agentBridge?.getConfig() ?? null);
-  ipcMain.handle("agent:updateConfig", (_e, patch: Partial<AgentConfig>) =>
-    agentBridge?.updateConfig(patch) ?? null
-  );
-  ipcMain.handle("agent:upsertProvider", (_e, provider: ProviderConfig) =>
-    agentBridge?.upsertProvider(provider) ?? null
-  );
-  ipcMain.handle("agent:deleteProvider", (_e, providerId: string) =>
-    agentBridge?.deleteProvider(providerId) ?? null
-  );
-  ipcMain.handle(
-    "agent:setActiveModel",
-    (_e, providerId: string, modelId: string) =>
-      agentBridge?.setActiveModel(providerId, modelId) ?? null
-  );
-  ipcMain.handle(
-    "agent:setSessionModel",
-    (_e, conversationId: string, providerId: string, modelId: string) =>
-      agentBridge?.setSessionModel(conversationId, providerId, modelId) ?? false
-  );
-  ipcMain.handle(
-    "agent:fetchProviderModels",
-    (
-      _e,
-      params: {
-        providerId?: string;
-        protocol: LlmProvider;
-        baseUrl: string;
-        apiKey: string;
-        existingModels?: ConfiguredModel[];
-      }
-    ) => agentBridge?.fetchModelsForProvider(params) ?? null
-  );
-  ipcMain.handle("agent:listCoreTools", () => agentBridge?.listCoreTools() ?? []);
-  ipcMain.handle("agent:getSkills", () => agentBridge?.getSkillsSnapshot() ?? null);
-  ipcMain.handle("agent:deleteSkill", (_e, id: string) =>
-    agentBridge?.deleteSkill(id) ?? false
-  );
-  ipcMain.handle("agent:getContextSnapshot", (_e, conversationId: string) =>
-    agentBridge?.getContextSnapshot(conversationId) ?? null
-  );
-  ipcMain.handle("agent:compactSession", (_e, conversationId: string) =>
-    agentBridge?.compactSession(conversationId) ?? null
-  );
-  ipcMain.handle("agent:listSessions", (_e, limit?: number) =>
-    agentBridge?.listSessions(limit) ?? []
-  );
-  ipcMain.handle("agent:listSubagentSessions", (_e, parentConversationId?: string) =>
-    agentBridge?.listSubagentSessions(parentConversationId) ?? []
-  );
-  ipcMain.handle("agent:renameSession", (_e, id: string, title: string) =>
-    agentBridge?.renameSession(id, title)
-  );
-  ipcMain.handle("agent:deleteSession", (_e, conversationId: string) =>
-    agentBridge?.deleteSession(conversationId) ?? { deletedIds: [] }
-  );
-  ipcMain.handle("agent:attachRenderer", () =>
-    agentBridge?.attachRenderer() ?? { activeRuns: [], events: [] }
-  );
-  ipcMain.handle("agent:listActiveRuns", () => agentBridge?.listActiveRuns() ?? []);
-  // MCP Server Management
-  ipcMain.handle("agent:listMcpServers", () => agentBridge?.listMcpServers() ?? []);
-  ipcMain.handle(
-    "agent:upsertMcpServer",
-    (_e, server: Record<string, unknown>) =>
-      agentBridge?.upsertMcpServer(server as Parameters<NonNullable<typeof agentBridge>["upsertMcpServer"]>[0]) ?? []
-  );
-  ipcMain.handle("agent:importMcpJson", (_e, rawJson: string) =>
-    agentBridge
-      ? agentBridge.importMcpJson(rawJson)
-      : { servers: [], imported: [], errors: [{ id: "bridge", error: "AgentBridge unavailable" }] }
-  );
-  ipcMain.handle("agent:connectMcpServer", (_e, idOrName: string) => {
-    if (!agentBridge) throw new Error("AgentBridge unavailable");
-    return agentBridge.connectMcpServer(idOrName);
-  });
-  ipcMain.handle("agent:disconnectMcpServer", (_e, idOrName: string) =>
-    agentBridge?.disconnectMcpServer(idOrName) ?? []
-  );
-  ipcMain.handle("agent:removeMcpServer", (_e, idOrName: string) =>
-    agentBridge?.removeMcpServer(idOrName) ?? []
-  );
-  ipcMain.handle("agent:startRun", (_e, request: AgentRunRequest) =>
-    agentBridge?.startRun(request)
-  );
-  ipcMain.handle(
-    "agent:interjectSession",
-    (
-      _e,
-      conversationId: string,
-      payload: {
-        id: string;
-        prompt: string;
-        mode?: "planning" | "auto" | "fast";
-        attachments?: Array<{ id?: string; name: string; path: string; kind: string; mimeType?: string }>;
-      }
-    ) => agentBridge?.interjectSession(conversationId, payload) ?? { ok: false, mode: "run_now" }
-  );
-  ipcMain.handle(
-    "agent:cancelInterjection",
-    (_e, conversationId: string, interjectionId: string) =>
-      agentBridge?.cancelInterjection(conversationId, interjectionId) ?? {
-        ok: false,
-        removed: false,
-      }
-  );
-  ipcMain.handle("agent:cancelRun", (_e, runId: string, conversationId?: string) =>
-    agentBridge?.cancelRun(runId, conversationId)
-  );
-  ipcMain.handle("agent:cancelSession", (_e, conversationId: string, runId?: string) =>
-    agentBridge?.cancelSession(conversationId, runId)
-  );
-  ipcMain.handle("agent:listTasks", (_e, conversationId?: string) =>
-    agentBridge?.listRunningTasks(conversationId) ?? []
-  );
-  ipcMain.handle("agent:cancelTask", (_e, taskId: string) =>
-    agentBridge?.cancelTask(taskId) ?? false
-  );
-  ipcMain.handle("agent:listResumableSessions", () =>
-    agentBridge?.listResumableSessions() ?? []
-  );
-  // Billing, Traffic & Usage Statistics
-  ipcMain.handle("agent:getUsageSnapshot", (_e, range?: UsageTimeRange) =>
-    agentBridge?.getUsageSnapshot(range) ?? null
-  );
-  ipcMain.handle("agent:updateBillingSettings", (_e, patch: Partial<BillingSettings>) =>
-    agentBridge?.updateBillingSettings(patch) ?? null
-  );
-  ipcMain.handle("agent:upsertModelPricing", (_e, rule: ModelPricingRule) =>
-    agentBridge?.upsertModelPricing(rule) ?? null
-  );
-  ipcMain.handle("agent:deleteModelPricing", (_e, modelPattern: string) =>
-    agentBridge?.deleteModelPricing(modelPattern) ?? null
-  );
-  ipcMain.handle("agent:clearUsage", (_e, conversationId?: string) =>
-    agentBridge?.clearUsage(conversationId) ?? null
-  );
-  ipcMain.handle("agent:exportUsage", (_e, format: "json" | "csv", range?: UsageTimeRange) =>
-    agentBridge?.exportUsage(format, range) ?? ""
-  );
-  ipcMain.handle("agent:triggerAutoResume", () =>
-    agentBridge?.triggerAutoResume() ?? { autoResumedIds: [], resumable: [] }
-  );
-  ipcMain.handle(
-    "agent:resumeSession",
-    (
-      _e,
-      conversationId: string,
-      overrides?: {
-        mode?: string;
-        providerId?: string;
-        model?: string;
-        locale?: "zh-CN" | "en-US";
-      }
-    ) => agentBridge?.resumeSession(conversationId, "user_resume", overrides) ?? { started: false }
-  );
-  ipcMain.handle(
-    "agent:resolveApproval",
-    (
-      _e,
-      payload: {
-        runId: string;
-        conversationId: string;
-        approvalId: string;
-        decision: "approved" | "rejected";
-      }
-    ) =>
-      agentBridge?.resolveApproval(
-        payload.runId,
-        payload.conversationId,
-        payload.approvalId,
-        payload.decision
-      )
-  );
-
-  // Shared-Session Browser Engine (Visible WebView + Built-in Headless + CDP Tools)
-  ipcMain.handle("browser:getState", () => browserEngine?.getSnapshot() ?? null);
-  ipcMain.handle("browser:getSessionInfo", () => browserEngine?.getSessionInfo() ?? null);
-  ipcMain.handle("browser:listTools", () => browserEngine?.getToolDefinitions() ?? []);
-  ipcMain.handle("browser:attachView", (_e, bounds: BrowserBounds) => {
-    browserEngine?.attachView(bounds);
-  });
-  ipcMain.handle("browser:setBounds", (_e, bounds: BrowserBounds) => {
-    browserEngine?.setBounds(bounds);
-  });
-  ipcMain.handle("browser:detachView", () => {
-    browserEngine?.detachView();
-  });
-  ipcMain.handle("browser:createTab", (_e, mode: BrowserTabMode, url?: string) => {
-    const tab = browserEngine?.createTab(mode, url);
-    return tab ? { id: tab.id, mode: tab.mode, url: tab.url, title: tab.title } : null;
-  });
-  ipcMain.handle("browser:closeTab", (_e, tabId: string) =>
-    browserEngine?.closeTab(tabId) ?? false
-  );
-  ipcMain.handle("browser:switchTab", (_e, tabId: string) =>
-    browserEngine?.switchTab(tabId) ?? false
-  );
-  ipcMain.handle(
-    "browser:navigate",
-    (_e, url: string, tabId?: string, mode?: BrowserTabMode) =>
-      browserEngine ? browserEngine.navigateTab(url, tabId, mode) : null
-  );
-  ipcMain.handle("browser:goBack", (_e, tabId?: string) =>
-    browserEngine
-      ? browserEngine.executeTool("browser_back", tabId ? { tabId } : {})
-      : { ok: false, tool: "browser_back", error: "BrowserEngine unavailable", durationMs: 0 }
-  );
-  ipcMain.handle("browser:goForward", (_e, tabId?: string) =>
-    browserEngine
-      ? browserEngine.executeTool("browser_forward", tabId ? { tabId } : {})
-      : { ok: false, tool: "browser_forward", error: "BrowserEngine unavailable", durationMs: 0 }
-  );
-  ipcMain.handle("browser:reload", (_e, tabId?: string) =>
-    browserEngine
-      ? browserEngine.executeTool("browser_reload", tabId ? { tabId } : {})
-      : { ok: false, tool: "browser_reload", error: "BrowserEngine unavailable", durationMs: 0 }
-  );
-  ipcMain.handle("browser:toggleDevTools", (_e, tabId?: string) => {
-    browserEngine?.toggleDevTools(tabId);
-  });
-  ipcMain.handle(
-    "browser:executeTool",
-    (_e, name: string, args: Record<string, unknown>) =>
-      browserEngine
-        ? browserEngine.executeTool(name, args)
-        : { ok: false, tool: name, error: "BrowserEngine unavailable", durationMs: 0 }
-  );
-  ipcMain.handle(
-    "browser:clearSession",
-    (_e, options: { cookies?: boolean; cache?: boolean }) =>
-      browserEngine ? browserEngine.clearSharedSessionData(options) : null
-  );
-
-  // External links & local file reveal/open
-  ipcMain.handle("shell:openExternal", (_e, url: string) => {
-    if (/^(https?:|mailto:)/i.test(url)) {
-      return shell.openExternal(url);
-    }
-    return Promise.resolve();
-  });
-  const resolveShellTarget = (root: string, targetPath: string) => {
-    const { allowOutsideRoot, allowedExtraDirs, selectedFiles } = previewAccess();
-    return resolvePreviewFilePath(root, targetPath, allowOutsideRoot, allowedExtraDirs, selectedFiles);
-  };
-  ipcMain.handle("shell:openPath", async (_e, root: string, targetPath: string) => {
-    const { targetCanon } = await resolveShellTarget(root, targetPath);
-    const errMsg = await shell.openPath(targetCanon);
-    return { ok: !errMsg, error: errMsg || undefined };
-  });
-  ipcMain.handle("shell:showItemInFolder", async (_e, root: string, targetPath: string) => {
-    const { targetCanon } = await resolveShellTarget(root, targetPath);
-    shell.showItemInFolder(targetCanon);
-    return { ok: true };
-  });
-}
-
 process.on("uncaughtException", (err) => {
   console.error("[Zero Main] Uncaught exception:", err);
 });
@@ -685,7 +311,12 @@ app.whenReady().then(() => {
     });
   }
   setupApplicationMenu();
-  registerIpcHandlers();
+  registerIpcHandlers({
+    get mainWindow() { return mainWindow; },
+    get agentBridge() { return agentBridge; },
+    get browserEngine() { return browserEngine; },
+    selectedPreviewFiles,
+  });
   createMainWindow();
 
   app.on("activate", () => {

@@ -28,12 +28,23 @@ import type {
 } from "./agent/types";
 import type { BrowserEngine } from "./browserEngine";
 
-export const AGENT_EVENT_CHANNEL = "agent://event";
-export const SKILLS_CHANGED_CHANNEL = "agent://skills-changed";
-export const MCP_CHANGED_CHANNEL = "agent://mcp-changed";
-export const TASKS_CHANGED_CHANNEL = "agent://tasks-changed";
-export const RESUMABLE_CHANGED_CHANNEL = "agent://resumable-changed";
-export const USAGE_CHANGED_CHANNEL = "agent://usage-changed";
+import {
+  AGENT_EVENT_CHANNEL,
+  SKILLS_CHANGED_CHANNEL,
+  MCP_CHANGED_CHANNEL,
+  TASKS_CHANGED_CHANNEL,
+  RESUMABLE_CHANGED_CHANNEL,
+  USAGE_CHANGED_CHANNEL,
+} from "../shared/desktopEvents";
+
+export {
+  AGENT_EVENT_CHANNEL,
+  SKILLS_CHANGED_CHANNEL,
+  MCP_CHANGED_CHANNEL,
+  TASKS_CHANGED_CHANNEL,
+  RESUMABLE_CHANGED_CHANNEL,
+  USAGE_CHANGED_CHANNEL,
+};
 
 export type AgentRunRequest = AgentLoopRunInput;
 

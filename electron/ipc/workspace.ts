@@ -1,0 +1,127 @@
+import { app, dialog, ipcMain, shell } from "electron";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  checkWorkspaceFiles,
+  previewWorkspaceFile,
+  resolvePreviewFilePath,
+  savePastedImageToDir,
+} from "../filePreviewService";
+import {
+  findWorkspaceFilesByName,
+  getDefaultWorkspace,
+  listWorkspaceDir,
+  resolveProjectFolder,
+  readWorkspaceFile,
+  searchWorkspaceFiles,
+} from "../workspaceService";
+import type { IpcServices } from "./services";
+
+// Preview and OS open/reveal must resolve paths using the same grants.
+export function registerWorkspaceIpc(
+  services: Pick<IpcServices, "mainWindow" | "agentBridge" | "selectedPreviewFiles">
+) {
+  ipcMain.handle("workspace:getDefault", () => getDefaultWorkspace());
+  ipcMain.handle("workspace:resolveFolder", (_e, folder: string) => resolveProjectFolder(folder));
+  ipcMain.handle("workspace:confirmRemoval", async (_e, message: string, detail: string, zh: boolean) => {
+    const owner = services.mainWindow;
+    if (!owner || owner.isDestroyed()) return false;
+    const result = await dialog.showMessageBox(owner, {
+      type: "warning",
+      buttons: zh ? ["取消", "确认删除"] : ["Cancel", "Delete"],
+      defaultId: 0,
+      cancelId: 0,
+      message,
+      detail,
+    });
+    return owner === services.mainWindow && !owner.isDestroyed() && result.response === 1;
+  });
+  ipcMain.handle("workspace:pickFolder", async (_e, defaultPath?: string, title?: string) => {
+    if (!services.mainWindow || services.mainWindow.isDestroyed()) return null;
+    const result = await dialog.showOpenDialog(services.mainWindow, {
+      title: title || "选择文件夹",
+      defaultPath,
+      properties: ["openDirectory", "createDirectory"],
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    const selected = result.filePaths[0];
+    return {
+      path: selected,
+      name: path.basename(selected) || selected,
+    };
+  });
+  ipcMain.handle("workspace:pickFiles", async (_e, defaultPath?: string, title?: string) => {
+    if (!services.mainWindow || services.mainWindow.isDestroyed()) return [];
+    const owner = services.mainWindow;
+    const result = await dialog.showOpenDialog(owner, {
+      title: title || "选择文件",
+      defaultPath,
+      properties: ["openFile", "multiSelections"],
+    });
+    if (result.canceled) return [];
+    await Promise.all(result.filePaths.map(async (file) => {
+      const canonical = await fs.promises.realpath(file).catch(() => null);
+      if (canonical && owner === services.mainWindow && !owner.isDestroyed()) services.selectedPreviewFiles.add(canonical);
+    }));
+    return result.filePaths;
+  });
+  ipcMain.handle("workspace:listDir", (_e, root: string, relPath?: string | null) =>
+    listWorkspaceDir(root, relPath)
+  );
+  ipcMain.handle("workspace:readFile", (_e, root: string, relPath: string) =>
+    readWorkspaceFile(root, relPath, Boolean(services.agentBridge?.getConfig()?.fullAccess))
+  );
+  const pastedImagesDir = path.join(app.getPath("userData"), "zero-agent-data", "pasted-images");
+  const previewAccess = () => ({
+    allowOutsideRoot: Boolean(services.agentBridge?.getConfig()?.fullAccess),
+    allowedExtraDirs: [pastedImagesDir],
+    selectedFiles: services.selectedPreviewFiles,
+  });
+  ipcMain.handle("workspace:checkFiles", (_e, root: string, paths: string[]) =>
+    checkWorkspaceFiles(root, paths, previewAccess())
+  );
+  ipcMain.handle("workspace:findByName", (_e, root: string, name: string) =>
+    findWorkspaceFilesByName(root, name)
+  );
+  ipcMain.handle(
+    "workspace:previewFile",
+    (_e, root: string, targetPath: string, options?: { line?: number; endLine?: number }) =>
+      previewWorkspaceFile(root, targetPath, {
+        ...previewAccess(),
+        line: options?.line,
+        endLine: options?.endLine,
+      })
+  );
+  ipcMain.handle(
+    "workspace:savePastedImage",
+    (_e, payload: { dataBase64: string; mimeType?: string; suggestedName?: string }) =>
+      savePastedImageToDir(path.join(app.getPath("userData"), "zero-agent-data"), payload)
+  );
+  ipcMain.handle(
+    "workspace:searchFiles",
+    (_e, root: string, query: string, limit?: number) =>
+      searchWorkspaceFiles(root, query, limit)
+  );
+
+  // External links & local file reveal/open
+  ipcMain.handle("shell:openExternal", (_e, url: string) => {
+    if (/^(https?:|mailto:)/i.test(url)) {
+      return shell.openExternal(url);
+    }
+    return Promise.resolve();
+  });
+  const resolveShellTarget = (root: string, targetPath: string) => {
+    const { allowOutsideRoot, allowedExtraDirs, selectedFiles } = previewAccess();
+    return resolvePreviewFilePath(root, targetPath, allowOutsideRoot, allowedExtraDirs, selectedFiles);
+  };
+  ipcMain.handle("shell:openPath", async (_e, root: string, targetPath: string) => {
+    const { targetCanon } = await resolveShellTarget(root, targetPath);
+    const errMsg = await shell.openPath(targetCanon);
+    return { ok: !errMsg, error: errMsg || undefined };
+  });
+  ipcMain.handle("shell:showItemInFolder", async (_e, root: string, targetPath: string) => {
+    const { targetCanon } = await resolveShellTarget(root, targetPath);
+    shell.showItemInFolder(targetCanon);
+    return { ok: true };
+  });
+}
