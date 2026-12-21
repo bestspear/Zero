@@ -1,3 +1,9 @@
+import { validProviderBaseUrl } from "../../shared/providerUrl";
+import type { ModelRetryState } from "../../shared/contracts/agent";
+import {
+  ModelRetryGate, transportIssue, RETRYABLE_HTTP_STATUSES,
+  parseRetryAfterMs, exhaustedQuota, rejectedCredentials,
+} from "./modelRetry";
 import { sanitizeMiddleMessages } from "./messageSanitizer";
 import type {
   CoreToolSchema,
@@ -8,20 +14,20 @@ import type {
   ToolCallItem,
 } from "./types";
 
-export interface LlmRetryInfo {
-  attempt: number;
-  maxRetries: number;
+export interface LlmRetryInfo extends ModelRetryState {
   delayMs: number;
   reason: string;
   hadPartialOutput: boolean;
 }
 
 export interface StreamCallbacks {
+  retryGate?: ModelRetryGate;
   onThinkingDelta?: (delta: string) => void;
   onTextDelta?: (delta: string) => void;
   onRetry?: (info: LlmRetryInfo) => void;
   /** After backoff, include any new session context without resetting the retry budget. */
   beforeRetry?: (info: LlmRetryInfo) => Promise<{
+    config?: ResolvedLlmConfig;
     messages: MiddleMessage[];
     systemPrompt: string;
     tools: CoreToolSchema[];
@@ -33,11 +39,11 @@ export interface LlmRequestOptions {
   requestTimeoutMs?: number;
   /** Max idle gap between SSE progress events / timeout for a JSON response. Defaults to 120s. */
   streamInactivityTimeoutMs?: number;
-  /** Max automatic retries on timeout, 408/429/5xx, or transient transport errors. Defaults to 3. */
+  /** Max automatic retries on timeout, 408/429/5xx, or transient transport errors. Defaults to 3, or 8 for interactive connection failures. */
   maxRetries?: number;
   /** Base exponential backoff delay in ms. Defaults to 1500ms. */
   retryBaseDelayMs?: number;
-  /** Cap for exponential backoff and Retry-After delays in ms. Defaults to 30000ms. */
+  /** Custom cap for backoff and Retry-After. By default honor server delays up to 5 minutes. */
   retryMaxDelayMs?: number;
 }
 
@@ -249,7 +255,8 @@ function safeJsonParseWithError(raw: unknown): {
   args: Record<string, unknown>;
   parseError?: string;
 } {
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+  if (Array.isArray(raw)) return { args: {}, parseError: "Tool arguments must be a JSON object, got array." };
+  if (raw && typeof raw === "object") {
     return { args: raw as Record<string, unknown> };
   }
   const str = typeof raw === "string" ? raw : raw == null ? "" : String(raw);
@@ -275,12 +282,10 @@ function safeJsonParseWithError(raw: unknown): {
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 const STREAM_INACTIVITY_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_RETRIES = 3;
+const NETWORK_RETRIES = 8;
+const MAX_SERVER_WAIT_MS = 300_000;
 const DEFAULT_RETRY_BASE_DELAY_MS = 1_500;
 const DEFAULT_RETRY_MAX_DELAY_MS = 30_000;
-
-const RETRYABLE_HTTP_STATUSES = new Set([
-  408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529,
-]);
 
 export class LlmTimeoutError extends Error {
   readonly phase: "request" | "stream";
@@ -328,23 +333,6 @@ function makeAbortError(): Error {
 
 function isAbortError(err: unknown): boolean {
   return Boolean(err && typeof err === "object" && (err as { name?: string }).name === "AbortError");
-}
-
-function parseRetryAfterMs(headers: Headers | undefined, maxDelayMs: number): number | undefined {
-  if (!headers) return undefined;
-  const raw = headers.get("retry-after") || headers.get("x-ratelimit-reset-after");
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  const asNum = Number(trimmed);
-  if (Number.isFinite(asNum) && asNum >= 0) {
-    return Math.min(maxDelayMs, Math.round(asNum * 1000));
-  }
-  const asDate = Date.parse(trimmed);
-  if (Number.isFinite(asDate)) {
-    return Math.min(maxDelayMs, Math.max(0, asDate - Date.now()));
-  }
-  return undefined;
 }
 
 interface TimedFetchHandle {
@@ -428,20 +416,59 @@ function awaitWithSignal<T>(
   });
 }
 
-async function sleepWithSignal(delayMs: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) throw makeAbortError();
-  if (delayMs <= 0) return;
-  await new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(makeAbortError());
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, delayMs);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
+function retryKind(err: unknown, reason: string): ModelRetryState["kind"] {
+  if (err instanceof LlmTimeoutError) return "timeout";
+  if (err instanceof LlmHttpError) {
+    if (err.status === 429) return "rate_limit";
+    return err.status === 408 || err.status === 504 ? "timeout" : "busy";
+  }
+  if (err instanceof LlmStreamError && /rate.?limit|\b429\b/i.test(err.message)) return "rate_limit";
+  if (reason.startsWith("network") || reason === "upstream disconnect") return "network";
+  return "interrupted";
+}
+
+// Keep diagnostics from arbitrary provider bodies out of user-facing connection
+// errors. Leave unrelated API and tool errors intact for their normal handlers.
+export function describeModelFailure(err: unknown, zh: boolean, key = ""): string | undefined {
+  const status = err instanceof LlmHttpError ? err.status : undefined;
+  const body = err instanceof LlmHttpError ? err.rawBody : err instanceof LlmStreamError ? err.message : "";
+  if (status === 402 || exhaustedQuota.test(body)) {
+    return zh ? "模型额度不足，请检查余额或切换模型。" : "Provider quota exhausted. Check your balance or switch models.";
+  }
+  if (status === 401 || status === 403 || rejectedCredentials.test(body)) {
+    const message = zh ? "模型拒绝访问，请检查供应商的 API Key 和模型权限。" : "Access denied. Check your provider API key and model permissions.";
+    try {
+      const parsed = JSON.parse(body);
+      const detail = parsed?.error?.message ?? parsed?.message;
+      if (typeof detail === "string" && detail.trim()) {
+        const safe = (key.trim() ? detail.replaceAll(key.trim(), "[redacted]") : detail)
+          .replace(/(?:Bearer\s+|sk-)[\w.-]+/gi, "[redacted]").slice(0, 200);
+        return message + " " + safe;
+      }
+    } catch { /* Do not echo raw HTTP or HTML responses. */ }
+    return message;
+  }
+  if (status === 429 || /rate.?limit|\b429\b/i.test(body)) {
+    return zh ? "模型请求受到限流，请稍后继续或切换模型。" : "Rate limit reached. Try again later or switch models.";
+  }
+  if (err instanceof LlmTimeoutError || status === 408 || status === 504) {
+    return zh ? "等待模型回复超时，请检查网络或切换模型后继续。" : "Model response timed out. Check your connection or switch models.";
+  }
+  if (status && RETRYABLE_HTTP_STATUSES.has(status)) {
+    return zh ? "模型服务暂时不可用，请稍后继续或切换供应商。" : "Model service unavailable. Try again later or switch providers.";
+  }
+  if (err instanceof LlmHttpError || err instanceof LlmStreamError) return;
+  if (err instanceof LlmTransportError) {
+    return zh ? "模型回复中断或格式不完整，请重试或检查接口协议。" : "Incomplete model response. Retry or check the provider protocol.";
+  }
+  switch (transportIssue(err)) {
+    case "certificate":
+      return zh ? "安全连接失败，请检查供应商地址、证书和系统时间。" : "TLS connection failed. Check the provider URL, certificate and system time.";
+    case "address":
+      return zh ? "模型地址无效，请检查供应商的 API Base URL 和端口。" : "Invalid provider address. Check the API Base URL and port.";
+    case "network":
+      return zh ? "无法连接模型，请检查网络、供应商地址及本地服务是否已启动。" : "Cannot reach the model. Check the network, provider URL and local server.";
+  }
 }
 
 function classifyRetryableError(
@@ -463,12 +490,12 @@ function classifyRetryableError(
     };
   }
   if (err instanceof LlmHttpError) {
-    if (err.status === 429 && /insufficient.?quota|billing.?hard.?limit/i.test(err.rawBody)) {
-      return { retryable: false, reason: "quota exhausted" };
+    if (exhaustedQuota.test(err.rawBody) || rejectedCredentials.test(err.rawBody)) {
+      return { retryable: false, reason: "quota or credentials" };
     }
     if (RETRYABLE_HTTP_STATUSES.has(err.status)) {
       return {
-        retryable: true,
+        retryable: canReplay,
         reason: err.status === 429 ? "HTTP 429 rate limit" : `HTTP ${err.status}`,
         retryAfterMs: err.retryAfterMs,
       };
@@ -476,9 +503,9 @@ function classifyRetryableError(
     return { retryable: false, reason: `HTTP ${err.status}` };
   }
   if (err instanceof LlmStreamError) {
-    if (canReplay &&
-        !/(insufficient.?quota|unauthorized|invalid.?api.?key|authentication|forbidden|billing|payment|\b40[123]\b)/i.test(err.message) &&
-        /(timeout|timed out|rate.?limit|overloaded|temporarily unavailable|server_error|internal_error|bad gateway|service unavailable|connection reset|ECONNRESET|\b(408|429|500|502|503|504|52[0-49])\b)/i.test(err.message)) {
+    if (canReplay && !exhaustedQuota.test(err.message) && !rejectedCredentials.test(err.message) &&
+        !/(authentication|billing|payment|\b40[123]\b)/i.test(err.message) &&
+        /(timeout|timed out|rate.?limit|overloaded|temporarily unavailable|server_error|internal_error|bad gateway|service unavailable|connection reset|ECONNRESET|\b(408|425|429|500|502|503|504|52[0-49])\b)/i.test(err.message)) {
       return { retryable: true, reason: "transient stream error" };
     }
     return { retryable: false, reason: "stream error" };
@@ -488,18 +515,10 @@ function classifyRetryableError(
     return { retryable: true, reason: "truncated JSON response" };
   }
 
-  const errObj = err as { message?: string; code?: string; cause?: { code?: string; message?: string } };
-  const combined = `${errObj?.message || String(err)} ${errObj?.code || ""} ${errObj?.cause?.code || ""} ${errObj?.cause?.message || ""}`;
-  if (
-    /(fetch failed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET|ERR_STREAM_PREMATURE_CLOSE|Premature close|BodyStreamBuffer|socket hang up|network error|other side closed|connection closed|broken pipe|\bterminated\b)/i.test(
-      combined
-    )
-  ) {
-    const code = errObj?.cause?.code || errObj?.code;
-    return {
-      retryable: canReplay,
-      reason: code ? `network ${code}` : "network error",
-    };
+  if (transportIssue(err) === "network") {
+    const wrapped = err as { code?: string; cause?: { code?: string } };
+    const code = wrapped?.cause?.code || wrapped?.code;
+    return { retryable: canReplay, reason: code ? `network ${code}` : "network error" };
   }
   return { retryable: false, reason: "non-retryable" };
 }
@@ -516,10 +535,12 @@ async function readSseData<T extends object>(
   abortRequest: () => void
 ): Promise<{ sawDone: boolean; bytesReceived: number }> {
   const reader = body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   let buffer = "";
   let bytesReceived = 0;
   let terminal = false;
+  let errorEvent = false;
+  let pendingData = "";
   let deadline = Date.now() + streamTimeoutMs;
   try {
     while (true) {
@@ -543,14 +564,39 @@ async function readSseData<T extends object>(
       signal.throwIfAborted();
       const { done, value } = chunk;
       if (value) bytesReceived += value.byteLength;
-      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
+      try {
+        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      } catch {
+        if (terminal) return { sawDone: true, bytesReceived };
+        throw new LlmTransportError("Invalid UTF-8 in model response", "corrupt SSE frame");
+      }
+      // CR, LF and CRLF are legal line endings. Leave a trailing CR in
+      // the buffer until the next packet in case the LF arrives separately.
+      const lines = buffer.split(done ? /\r\n|\r|\n/ : /\r\n|\r(?!\n|$)|\n/);
       buffer = done ? "" : lines.pop() ?? "";
+      if (done) lines.push(""); // Validate a final event with no separator.
       for (const raw of lines) {
         const line = raw.trim();
+        if (!line) {
+          if (pendingData) throw new LlmTransportError("Malformed LLM stream frame", "truncated SSE frame");
+          if (errorEvent && !terminal) throw new LlmTransportError("Empty SSE error event", "truncated SSE frame");
+          errorEvent = false;
+          continue;
+        }
+        if (line.startsWith("event:")) {
+          errorEvent = line.slice(6).trim() === "error";
+          continue;
+        }
         if (!line.startsWith("data:")) continue;
-        const data = line.slice(5).trim();
+        // SSE joins successive data fields with LF. Keep accepting complete
+        // JSON lines from gateways that omit the empty event separator.
+        const field = line.slice(5).trim();
+        const data = pendingData ? pendingData + "\n" + field : field;
         if (!data) continue;
+        if (errorEvent && terminal) return { sawDone: true, bytesReceived };
+        if (!terminal && !data.startsWith("{") && (errorEvent || /^(?:error\b|(?:HTTP\s+)?[45]\d\d\b)/i.test(data))) {
+          throwProviderError("Model stream error", data);
+        }
         if (data === "[DONE]") return { sawDone: true, bytesReceived };
         // Ignore non-JSON pings. A broken JSON frame can hide part of
         // a tool invocation, so retry before exposing the response.
@@ -558,10 +604,13 @@ async function readSseData<T extends object>(
         let payload: T;
         try {
           payload = JSON.parse(data) as T;
+          pendingData = "";
         } catch {
           if (terminal) continue;
-          throw new LlmTransportError("Malformed LLM stream frame", "truncated SSE frame");
+          pendingData = data;
+          continue;
         }
+        if (!terminal) checkProviderEnvelope(payload, errorEvent);
         const event = onData(payload, terminal);
         signal.throwIfAborted();
         if (event === "stop") return { sawDone: true, bytesReceived };
@@ -580,6 +629,88 @@ async function readSseData<T extends object>(
   } finally {
     void reader.cancel().catch(() => {});
     reader.releaseLock();
+  }
+}
+
+// Own the reader so a timeout or Stop releases even a transport that ignores
+// abort. A replacement character inside JSON could silently change tool input.
+async function readResponseBody(handle: TimedFetchHandle, signal: AbortSignal, timeoutMs: number): Promise<string> {
+  const { response, abortRequest } = handle;
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: response.ok });
+  let raw = "";
+  let deadline = Date.now() + timeoutMs;
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        abortRequest();
+        throw new LlmTimeoutError("Model response stalled without progress", "stream");
+      }
+      const { done, value } = await awaitWithSignal(reader.read(), signal, remaining, abortRequest);
+      let chunk: string;
+      try {
+        chunk = decoder.decode(value, { stream: !done });
+      } catch {
+        throw new LlmTransportError("Invalid UTF-8 in model response", "corrupt JSON response");
+      }
+      raw += chunk;
+      if (done) return raw;
+      // Error bodies keep their original absolute deadline.
+      if (response.ok && /\S/.test(chunk)) deadline = Date.now() + timeoutMs;
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+// A relay may put an upstream failure in a successful HTTP response or
+// attach it to a named SSE event. Neither is an empty assistant turn.
+function checkProviderEnvelope(payload: object, namedError = false) {
+  const fields = payload as Record<string, unknown>;
+  const code = Number(fields.status ?? fields.code);
+  const failed = code >= 400 && code <= 599;
+  if (fields.error) throwProviderError(failed ? `Model error (${code})` : "Model error", fields.error);
+  if (namedError || fields.type === "error" || failed ||
+      (typeof fields.code === "string" && /error|invalid|unauthorized|forbidden/i.test(fields.code) && fields.message)) {
+    throwProviderError("Model error", fields);
+  }
+}
+
+function parseResponse(raw: string): Record<string, unknown> {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    if (raw.trimStart().startsWith("<")) {
+      throw new LlmStreamError("Model endpoint returned HTML instead of JSON. Check the API base URL.");
+    }
+    throw new LlmTransportError("Malformed model response", "truncated JSON response");
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new LlmTransportError("Missing model response", "invalid JSON envelope");
+  }
+  checkProviderEnvelope(data);
+  return data as Record<string, unknown>;
+}
+
+function checkFinish(reason: unknown, hasTools: boolean) {
+  if (!reason) return;
+  const code = String(reason).toLowerCase();
+  if (code === "error" || code === "failed" || code === "server_error") {
+    throw new LlmTransportError("Provider reported a failed response", "upstream stream error");
+  }
+  if (!hasTools) return;
+  // A parseable prefix of the tool batch is not proof the provider
+  // completed it. Never run it after a length cap or safety stop.
+  if (code === "length" || code === "max_tokens") {
+    throw new LlmStreamError("Model output token limit reached before tools finished. No tools in this response were run.");
+  }
+  if (!["stop", "tool_calls", "function_call", "tool_use", "end_turn"].includes(code)) {
+    throw new LlmStreamError("Tool response was interrupted by the model (" + code.slice(0, 60) + ").");
   }
 }
 
@@ -698,6 +829,7 @@ function sanitizeGeminiSchema(schema: unknown, depth = 0): unknown {
 }
 
 function normalizeBaseUrl(provider: ResolvedLlmConfig["provider"], baseUrl: string): string {
+  if (!validProviderBaseUrl(baseUrl)) throw new TypeError("Invalid URL for model provider");
   const trimmed = baseUrl.trim().replace(/\/+$/, "").replace(/(\/(?:v\d+(?:beta)?|openai))\/models$/i, "$1");
   if (provider === "ollama") {
     if (!trimmed) return "http://127.0.0.1:11434/v1";
@@ -943,7 +1075,6 @@ async function callOpenAiCompatible(
 ): Promise<LlmResponse> {
   const reqTimeoutMs = opts?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const streamTimeoutMs = opts?.streamInactivityTimeoutMs ?? STREAM_INACTIVITY_TIMEOUT_MS;
-  const retryMaxDelayMs = opts?.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS;
   const base = normalizeBaseUrl(config.provider, config.baseUrl);
   const url = base.endsWith("/chat/completions")
     ? base
@@ -1058,13 +1189,8 @@ async function callOpenAiCompatible(
       break;
     }
     lastStatus = attempt.status;
-    lastRetryAfterMs = parseRetryAfterMs(attempt.headers, retryMaxDelayMs);
-    lastErrText = await awaitWithSignal(
-      attempt.text(),
-      signal,
-      Math.min(reqTimeoutMs, 15_000),
-      handle.abortRequest
-    ).catch(() => "");
+    lastRetryAfterMs = parseRetryAfterMs(attempt.headers);
+    lastErrText = await readResponseBody(handle, signal, Math.min(reqTimeoutMs, 15_000)).catch(() => "");
     handle.cleanup();
     // Older compatible endpoints can reject this optional field. Retry
     // the same model and thinking tier once, without changing its history.
@@ -1140,13 +1266,8 @@ async function callOpenAiCompatible(
         break;
       }
       lastStatus = strippedAttempt.status;
-      lastRetryAfterMs = parseRetryAfterMs(strippedAttempt.headers, retryMaxDelayMs);
-      lastErrText = await awaitWithSignal(
-        strippedAttempt.text(),
-        signal,
-        Math.min(reqTimeoutMs, 15_000),
-        strippedHandle.abortRequest
-      ).catch(() => lastErrText);
+      lastRetryAfterMs = parseRetryAfterMs(strippedAttempt.headers);
+      lastErrText = await readResponseBody(strippedHandle, signal, Math.min(reqTimeoutMs, 15_000)).catch(() => lastErrText);
       strippedHandle.cleanup();
     }
     throw new LlmHttpError("LLM API error", lastStatus, lastErrText, lastRetryAfterMs);
@@ -1171,18 +1292,14 @@ async function callOpenAiCompatible(
   );
 
   try {
-  const contentType = res.headers.get("content-type") || "";
+  const contentType = res.headers.get("content-type")?.toLowerCase() || "";
   if (!contentType.includes("text/event-stream") || !res.body) {
-    const rawJsonText = await awaitWithSignal(
-      res.text(),
-      signal,
-      streamTimeoutMs,
-      activeHandle.abortRequest
-    );
+    const rawJsonText = await readResponseBody(activeHandle, signal, streamTimeoutMs);
     const responseBytes = Buffer.byteLength(rawJsonText, "utf8");
-    const json = JSON.parse(rawJsonText) as {
-      error?: { message?: string; code?: string | number } | string;
+    const json = parseResponse(rawJsonText) as {
       choices?: Array<{
+        error?: unknown;
+        finish_reason?: string;
         message?: {
           content?: string;
           reasoning_content?: string;
@@ -1201,8 +1318,15 @@ async function callOpenAiCompatible(
         prompt_tokens_details?: { cached_tokens?: number };
       };
     };
-    if (json.error) throwProviderError("LLM API error", json.error);
-    const msg = json.choices?.[0]?.message;
+    const choice = json.choices?.[0];
+    if (choice?.error) throwProviderError("LLM API error", choice.error);
+    const msg = choice?.message;
+    checkFinish(choice?.finish_reason, Boolean(msg?.tool_calls?.length));
+    if (!msg || typeof msg !== "object" || Array.isArray(msg) ||
+        (msg.tool_calls != null && (!Array.isArray(msg.tool_calls) ||
+          msg.tool_calls.some(tc => typeof tc?.function?.name !== "string" || !tc.function.name.trim())))) {
+      throw new LlmTransportError("Incomplete model message or tool call", "invalid JSON envelope");
+    }
     const rawThinking = msg?.reasoning_content || msg?.reasoning || "";
     if (rawThinking) {
       splitter.disableThinkParsing();
@@ -1248,8 +1372,8 @@ async function callOpenAiCompatible(
   let lastImplicitIdx = -1;
   let usage: LlmResponse["usage"];
   type OpenAiChunk = {
-    error?: { message?: string; code?: string | number } | string;
     choices?: Array<{
+      error?: unknown;
       finish_reason?: string | null;
       delta?: {
         content?: string;
@@ -1271,7 +1395,6 @@ async function callOpenAiCompatible(
     };
   };
   const onChunk = (chunk: OpenAiChunk, terminal: boolean): SseEvent => {
-    if (!terminal && chunk.error) throwProviderError("LLM stream error", chunk.error);
     if (chunk.usage) {
       // Providers may split prompt and completion metrics over several chunks.
       // Empty final counters must not discard a real prompt measurement.
@@ -1287,8 +1410,10 @@ async function callOpenAiCompatible(
 
     if (terminal) return;
     const firstChoice = chunk.choices?.[0];
+    if (firstChoice?.error) throwProviderError("LLM stream error", firstChoice.error);
     const isTerminalChunk = Boolean(firstChoice?.finish_reason);
     const delta = firstChoice?.delta;
+    checkFinish(firstChoice?.finish_reason, Boolean(tcMap.size || delta?.tool_calls?.length));
     if (!delta) return isTerminalChunk ? "terminal" : undefined;
 
     const rDelta = delta.reasoning_content || delta.reasoning;
@@ -1306,8 +1431,17 @@ async function callOpenAiCompatible(
         splitter.push(delta.content);
       }
     }
+    if (delta.tool_calls != null && !Array.isArray(delta.tool_calls)) {
+      throw new LlmTransportError("Malformed tool list", "truncated tool stream");
+    }
+    let toolProgress = false;
     if (Array.isArray(delta.tool_calls)) {
       for (const tc of delta.tool_calls) {
+        if (!tc || typeof tc !== "object" || Array.isArray(tc) ||
+            (tc.function != null && (typeof tc.function !== "object" || Array.isArray(tc.function))) ||
+            (tc.function?.name != null && typeof tc.function.name !== "string")) {
+          throw new LlmTransportError("Malformed tool delta", "truncated tool stream");
+        }
         let idx: number;
         const knownIdx = tc.id ? toolIndexes.get(tc.id) : undefined;
         if (knownIdx !== undefined) {
@@ -1326,6 +1460,7 @@ async function callOpenAiCompatible(
         }
         lastImplicitIdx = idx;
         if (tc.id) toolIndexes.set(tc.id, idx);
+        if (!tcMap.has(idx) && tc.id) toolProgress = true;
         const cur = tcMap.get(idx) ?? {
           id: tc.id || `tc-${idx}-${Date.now()}`,
           name: "",
@@ -1336,11 +1471,13 @@ async function callOpenAiCompatible(
           // Guard against proxies repeating the full function name on subsequent chunks
           if (!cur.name) {
             cur.name = tc.function.name;
+            toolProgress = true;
           } else if (tc.function.name !== cur.name && !isTerminalChunk) {
             cur.name += tc.function.name;
+            toolProgress = true;
           }
         }
-        if (tc.function?.arguments) {
+        if (tc.function?.arguments != null && tc.function.arguments !== "") {
           const argStr =
             typeof tc.function.arguments === "string"
               ? tc.function.arguments
@@ -1348,14 +1485,14 @@ async function callOpenAiCompatible(
           // Guard against terminal chunk echoing full accumulated arguments
           if (!(isTerminalChunk && cur.rawArgs.length > 0 && argStr === cur.rawArgs)) {
             cur.rawArgs += argStr;
+            toolProgress = true;
           }
         }
         tcMap.set(idx, cur);
       }
     }
     if (isTerminalChunk) return "terminal";
-    if (rDelta || delta.content || (Array.isArray(delta.tool_calls) &&
-        delta.tool_calls.some(tc => tc.id || tc.function?.name || tc.function?.arguments))) {
+    if (rDelta || delta.content || toolProgress) {
       return "progress";
     }
   };
@@ -1365,8 +1502,10 @@ async function callOpenAiCompatible(
 
   const toolCalls: ToolCallItem[] = Array.from(tcMap.entries())
     .sort((a, b) => a[0] - b[0])
-    .filter(([, tc]) => Boolean(tc.name))
     .map(([i, tc]) => {
+      if (typeof tc.name !== "string" || !tc.name.trim()) {
+        throw new LlmTransportError("Missing tool name", "truncated tool stream");
+      }
       const parsed = safeJsonParseWithError(tc.rawArgs || "");
       return {
         id: tc.id || `tc-${Date.now()}-${i}`,
@@ -1415,7 +1554,6 @@ async function callAnthropic(
 ): Promise<LlmResponse> {
   const reqTimeoutMs = opts?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const streamTimeoutMs = opts?.streamInactivityTimeoutMs ?? STREAM_INACTIVITY_TIMEOUT_MS;
-  const retryMaxDelayMs = opts?.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS;
   const base = normalizeBaseUrl("anthropic", config.baseUrl);
   const url = base.endsWith("/v1/messages")
     ? base
@@ -1588,13 +1726,8 @@ async function callAnthropic(
       break;
     }
     anthLastStatus = attempt.status;
-    anthRetryAfterMs = parseRetryAfterMs(attempt.headers, retryMaxDelayMs);
-    anthLastErr = await awaitWithSignal(
-      attempt.text(),
-      signal,
-      Math.min(reqTimeoutMs, 15_000),
-      handle.abortRequest
-    ).catch(() => "");
+    anthRetryAfterMs = parseRetryAfterMs(attempt.headers);
+    anthLastErr = await readResponseBody(handle, signal, Math.min(reqTimeoutMs, 15_000)).catch(() => "");
     handle.cleanup();
     if (idx < anthLadder.length - 1 && isAnthropicHistoryThinkingMismatch(anthLastErr)) {
       steppedDownForHistoryMismatch = true;
@@ -1629,7 +1762,7 @@ async function callAnthropic(
   let cacheWriteTokens: number | undefined;
 
   try {
-  const anthContentType = res.headers.get("content-type") || "";
+  const anthContentType = res.headers.get("content-type")?.toLowerCase() || "";
   if (anthContentType.includes("text/event-stream") && res.body) {
     const blockState = new Map<
       number,
@@ -1649,7 +1782,6 @@ async function callAnthropic(
       const evType = ev.type;
       if (evType === "message_stop") return "stop";
       if (terminal && evType !== "message_delta") return;
-      if (evType === "error" || ev.error) throwProviderError("Anthropic stream error", ev.error || ev);
       if (evType === "message_start") {
         const msgObj = ev.message as {
           usage?: {
@@ -1678,6 +1810,9 @@ async function callAnthropic(
       }
       if (evType === "message_delta") {
         const deltaObj = ev.delta as { stop_reason?: unknown } | undefined;
+        if (!terminal && deltaObj?.stop_reason) {
+          checkFinish(deltaObj.stop_reason, Array.from(blockState.values()).some(st => st.type === "tool_use"));
+        }
         const usageObj = ev.usage as { output_tokens?: number } | undefined;
         if (typeof usageObj?.output_tokens === "number") {
           completionTokens = usageObj.output_tokens;
@@ -1688,6 +1823,9 @@ async function callAnthropic(
         const idx = typeof ev.index === "number" ? ev.index : blockState.size;
         const cbObj = (ev.content_block || {}) as Record<string, unknown>;
         const bType = typeof cbObj.type === "string" ? cbObj.type : "";
+        if (blockState.has(idx)) {
+          throw new LlmTransportError("Duplicate Anthropic content block", "corrupt SSE frame");
+        }
         const initThinking = typeof cbObj.thinking === "string" ? cbObj.thinking : "";
         const initSig = typeof cbObj.signature === "string" ? cbObj.signature : "";
         const initData = typeof cbObj.data === "string" ? cbObj.data : "";
@@ -1715,6 +1853,9 @@ async function callAnthropic(
         const idx = typeof ev.index === "number" ? ev.index : 0;
         const st = blockState.get(idx);
         const delta = (ev.delta || {}) as Record<string, unknown>;
+        if (delta.type === "input_json_delta" && (!st || typeof delta.partial_json !== "string")) {
+          throw new LlmTransportError("Missing Anthropic tool data", "truncated tool stream");
+        }
         if (!st) return;
         if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
           st.thinking += delta.thinking;
@@ -1745,7 +1886,10 @@ async function callAnthropic(
           type: "redacted_thinking",
           data: st.data,
         });
-      } else if (st.type === "tool_use" && st.name) {
+      } else if (st.type === "tool_use") {
+        if (!st.name.trim()) {
+          throw new LlmTransportError("Missing tool name", "truncated tool stream");
+        }
         const parsed = safeJsonParseWithError(st.rawInput || st.initialInput);
         toolCalls.push({
           id: st.id || `tc-${Date.now()}-${toolCalls.length}`,
@@ -1785,15 +1929,10 @@ async function callAnthropic(
     };
   }
 
-  const rawAnthText = await awaitWithSignal(
-    res.text(),
-    signal,
-    streamTimeoutMs,
-    activeHandle.abortRequest
-  );
+  const rawAnthText = await readResponseBody(activeHandle, signal, streamTimeoutMs);
   const anthResponseBytes = Buffer.byteLength(rawAnthText, "utf8");
-  const json = JSON.parse(rawAnthText) as {
-    error?: unknown;
+  const json = parseResponse(rawAnthText) as {
+    stop_reason?: string;
     content?: Array<
       Record<string, unknown> & {
         type: string;
@@ -1814,8 +1953,11 @@ async function callAnthropic(
     };
   };
 
-  if (json.error) throwProviderError("Anthropic API error", json.error);
-  for (const block of json.content || []) {
+  if (!Array.isArray(json.content) || json.content.some(block => !block?.type)) {
+    throw new LlmTransportError("Incomplete Anthropic message", "invalid JSON envelope");
+  }
+  checkFinish(json.stop_reason, json.content.some(block => block.type === "tool_use"));
+  for (const block of json.content) {
     if (block.type === "thinking") {
       if (block.thinking) {
         thinking += block.thinking;
@@ -1836,11 +1978,14 @@ async function callAnthropic(
     } else if (block.type === "text" && block.text) {
       text += block.text;
       cb?.onTextDelta?.(block.text);
-    } else if (block.type === "tool_use" && block.name) {
+    } else if (block.type === "tool_use") {
+      if (typeof block.name !== "string" || !block.name.trim()) {
+        throw new LlmTransportError("Missing tool name", "invalid JSON envelope");
+      }
       toolCalls.push({
         id: block.id || `tc-${Date.now()}-${toolCalls.length}`,
         name: block.name,
-        args: block.input && typeof block.input === "object" ? block.input : {},
+        ...safeJsonParseWithError(block.input),
       });
     }
   }
@@ -1890,7 +2035,6 @@ async function callGemini(
 ): Promise<LlmResponse> {
   const reqTimeoutMs = opts?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const streamTimeoutMs = opts?.streamInactivityTimeoutMs ?? STREAM_INACTIVITY_TIMEOUT_MS;
-  const retryMaxDelayMs = opts?.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS;
   const base = normalizeBaseUrl("gemini", config.baseUrl);
   const modelsRoot = /\/v1(beta)?$/i.test(base) ? `${base}/models` : `${base}/v1beta/models`;
   const url = `${modelsRoot}/${encodeURIComponent(config.model)}:generateContent?key=${encodeURIComponent(
@@ -2051,13 +2195,8 @@ async function callGemini(
       break;
     }
     gemLastStatus = attempt.status;
-    gemRetryAfterMs = parseRetryAfterMs(attempt.headers, retryMaxDelayMs);
-    gemLastErr = await awaitWithSignal(
-      attempt.text(),
-      signal,
-      Math.min(reqTimeoutMs, 15_000),
-      handle.abortRequest
-    ).catch(() => "");
+    gemRetryAfterMs = parseRetryAfterMs(attempt.headers);
+    gemLastErr = await readResponseBody(handle, signal, Math.min(reqTimeoutMs, 15_000)).catch(() => "");
     handle.cleanup();
     if (
       idx < geminiLadder.length - 1 &&
@@ -2075,10 +2214,10 @@ async function callGemini(
     throw new LlmHttpError("Gemini API error", gemLastStatus, gemLastErr, gemRetryAfterMs);
   }
 
-  const res = activeHandle.response;
   let json: {
-    error?: unknown;
+    promptFeedback?: { blockReason?: string };
     candidates?: Array<{
+      finishReason?: string;
       content?: {
         parts?: Array<{
           text?: string;
@@ -2097,15 +2236,9 @@ async function callGemini(
   };
   let gemResponseBytes = 0;
   try {
-    const rawGemText = await awaitWithSignal(
-      res.text(),
-      signal,
-      streamTimeoutMs,
-      activeHandle.abortRequest
-    );
+    const rawGemText = await readResponseBody(activeHandle, signal, streamTimeoutMs);
     gemResponseBytes = Buffer.byteLength(rawGemText, "utf8");
-    json = JSON.parse(rawGemText) as typeof json;
-    if (json.error) throwProviderError("Gemini API error", json.error);
+    json = parseResponse(rawGemText) as typeof json;
   } finally {
     activeHandle.cleanup();
   }
@@ -2115,7 +2248,18 @@ async function callGemini(
   let geminiThoughtSignature: string | undefined;
   const toolCalls: ToolCallItem[] = [];
 
-  for (const part of json.candidates?.[0]?.content?.parts || []) {
+  const candidate = json.candidates?.[0];
+  const parts = candidate?.content?.parts;
+  if (json.promptFeedback?.blockReason) throwProviderError("Gemini refused the prompt", json.promptFeedback.blockReason);
+  if (!Array.isArray(parts)) {
+    if (candidate?.finishReason) throwProviderError("Gemini stopped without output", candidate.finishReason);
+    throw new LlmTransportError("Incomplete Gemini message", "invalid JSON envelope");
+  }
+  checkFinish(candidate?.finishReason, parts.some(part => Boolean(part?.functionCall)));
+  for (const part of parts) {
+    if (!part || (part.functionCall && (typeof part.functionCall.name !== "string" || !part.functionCall.name.trim()))) {
+      throw new LlmTransportError("Incomplete Gemini tool call", "invalid JSON envelope");
+    }
     if (part.thoughtSignature && !geminiThoughtSignature) {
       geminiThoughtSignature = part.thoughtSignature;
     }
@@ -2134,7 +2278,7 @@ async function callGemini(
       toolCalls.push({
         id: `gm-${Date.now()}-${toolCalls.length}`,
         name: part.functionCall.name,
-        args: part.functionCall.args || {},
+        ...safeJsonParseWithError(part.functionCall.args),
         ...(fcSig ? { thoughtSignature: fcSig } : {}),
       });
     }
@@ -2187,12 +2331,8 @@ export async function callLlm(
     retryMaxDelayMs: Math.max(0, options?.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS),
   };
 
-  const request =
-    config.provider === "anthropic"
-      ? callAnthropic
-      : config.provider === "gemini"
-        ? callGemini
-        : callOpenAiCompatible;
+  const gate = cb?.retryGate ?? new ModelRetryGate();
+  const serverWaitCap = options?.retryMaxDelayMs === undefined ? MAX_SERVER_WAIT_MS : resolvedOpts.retryMaxDelayMs;
 
   const callStartMs = Date.now();
   for (let attempt = 0; ; attempt++) {
@@ -2218,6 +2358,8 @@ export async function callLlm(
       : undefined;
 
     try {
+      const request = config.provider === "anthropic" ? callAnthropic
+        : config.provider === "gemini" ? callGemini : callOpenAiCompatible;
       const response = await request(
         config,
         systemPrompt,
@@ -2253,7 +2395,11 @@ export async function callLlm(
       // can retract it. No tool calls are published until request() succeeds.
       const visible = (emittedText && !!cb?.onTextDelta) || (emittedThinking && !!cb?.onThinkingDelta);
       const cls = classifyRetryableError(err, signal, !visible || !!cb?.onRetry);
-      if (!cls.retryable || attempt >= resolvedOpts.maxRetries) {
+      const kind = retryKind(err, cls.reason);
+      const maxRetries = cb?.retryGate && options?.maxRetries === undefined && kind === "network" && !visible
+        ? NETWORK_RETRIES : resolvedOpts.maxRetries;
+      if (!cls.retryable || attempt >= maxRetries ||
+          (options?.retryMaxDelayMs === undefined && (cls.retryAfterMs ?? 0) > MAX_SERVER_WAIT_MS)) {
         throw err;
       }
 
@@ -2265,22 +2411,22 @@ export async function callLlm(
       const jitter = 0.85 + Math.random() * 0.3;
       const delayMs =
         cls.retryAfterMs !== undefined
-          ? Math.min(resolvedOpts.retryMaxDelayMs, Math.max(cls.retryAfterMs, resolvedOpts.retryBaseDelayMs))
+          ? Math.min(serverWaitCap, Math.max(cls.retryAfterMs, resolvedOpts.retryBaseDelayMs))
           : Math.min(resolvedOpts.retryMaxDelayMs, Math.round(expDelay * jitter));
 
-      const info: LlmRetryInfo = {
-        attempt: nextAttempt,
-        maxRetries: resolvedOpts.maxRetries,
-        delayMs,
-        reason: cls.reason,
-        hadPartialOutput: emittedThinking || emittedText,
-      };
-      cb?.onRetry?.(info);
-      await sleepWithSignal(delayMs, signal);
+      const canRetryNow = kind !== "rate_limit" && !cls.retryAfterMs;
+      let info!: LlmRetryInfo;
+      await gate.wait({ attempt: nextAttempt, maxRetries, kind, canRetryNow }, delayMs, signal, state => {
+        info = { ...state, delayMs, reason: cls.reason, hadPartialOutput: emittedThinking || emittedText };
+        cb?.onRetry?.(info);
+      });
       signal.throwIfAborted();
       if (cb?.beforeRetry) {
         const refreshed = await awaitWithSignal(cb.beforeRetry(info), signal);
-        if (refreshed) ({ systemPrompt, messages, tools } = refreshed);
+        if (refreshed) {
+          config = refreshed.config ?? config;
+          ({ systemPrompt, messages, tools } = refreshed);
+        }
       }
     }
   }

@@ -17,6 +17,7 @@ await build({
       export * from "./electron/agent/configStore";
       export * from "./electron/agent/providerFetcher";
       export * from "./electron/agent/llmClient";
+      export * from "./electron/agent/modelRetry";
       export * from "./electron/agent/messageSanitizer";
     `,
     resolveDir: process.cwd(),
@@ -37,6 +38,8 @@ await build({
 const {
   AgentBridge,
   ConfigStore,
+  ModelRetryGate,
+  describeModelFailure,
   callLlm,
   fetchProviderModels,
   isContextOverflowError,
@@ -786,4 +789,136 @@ test("rate limiting respects the delay cap, while exhausted quota is final", asy
   }), /insufficient_quota/);
   assert.deepEqual(delays, [20]);
   assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("offline attempts have a bounded budget, with one wake per delay even on double clicks", { timeout: 2000 }, async t => {
+  const gate = new ModelRetryGate();
+  const ids = new Set();
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    const cause = Object.assign(new Error("offline"), { code: "ENETDOWN" });
+    throw new TypeError("fetch failed", { cause });
+  });
+  await assert.rejects(chat({}, {
+    retryGate: gate,
+    onRetry(info) {
+      assert.equal(info.kind, "network");
+      assert.equal(info.attempt, ids.size + 1);
+      assert.equal(info.maxRetries, 8);
+      assert.ok(!ids.has(info.id));
+      ids.add(info.id);
+      assert.equal(gate.retryNow(info.id), true);
+      assert.equal(gate.retryNow(info.id), false);
+      gate.networkRestored();
+    },
+  }), /fetch failed/);
+  assert.equal(ids.size, 8);
+  assert.equal(fetch.mock.callCount(), 9);
+});
+
+test("network restoration cannot wake another run's overload or bypass a cancelled delay", async () => {
+  const gate = new ModelRetryGate();
+  const stopped = new AbortController();
+  const active = new AbortController();
+  const state = { attempt: 1, maxRetries: 3, canRetryNow: true };
+  const ids = {};
+  const wait = (kind, signal) => gate.wait({ ...state, kind }, 3000, signal, s => { ids[kind] = s.id; });
+  const pending = wait("network", stopped.signal);
+  const busy = wait("busy", active.signal);
+  stopped.abort();
+  gate.networkRestored();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(gate.retryNow(ids.network), false);
+  assert.equal(gate.retryNow(ids.busy), true);
+  active.abort();
+  await assert.rejects(busy, { name: "AbortError" });
+});
+
+test("server-directed waits are never cut to the ordinary 30s cap or skipped on reconnect", { timeout: 2000 }, async t => {
+  const gate = new ModelRetryGate();
+  const fetch = t.mock.method(globalThis, "fetch", async () =>
+    new Response("busy", { status: 503, headers: { "Retry-After": "90" } }));
+  const ctrl = new AbortController();
+  let info;
+  await assert.rejects(chat({}, {
+    retryGate: gate,
+    onRetry(retry) {
+      info = retry;
+      gate.networkRestored();
+      assert.equal(gate.retryNow(retry.id), false);
+      ctrl.abort();
+    },
+  }, ctrl.signal), { name: "AbortError" });
+  assert.equal(info.canRetryNow, false);
+  assert.equal(info.delayMs, 90000);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("an excessive Retry-After stops instead of retrying early or hanging the session", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () =>
+    new Response("busy", { status: 429, headers: { "Retry-After": "7200" } }));
+  await assert.rejects(chat({}, { retryGate: new ModelRetryGate(), onRetry: assert.fail }), /429/);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("fetch wraps TLS and address errors, which require correction before replay", async t => {
+  for (const code of ["ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED", "ERR_SOCKET_BAD_PORT", "ERR_INVALID_URL"]) {
+    const cause = Object.assign(new Error(code), { code });
+    const fetch = t.mock.method(globalThis, "fetch", async () => { throw new TypeError("fetch failed", { cause }); });
+    await assert.rejects(reconnect(), err => {
+      assert.match(describeModelFailure(err, true), /证书|模型地址/);
+      return true;
+    });
+    assert.equal(fetch.mock.callCount(), 1);
+    fetch.mock.restore();
+  }
+});
+
+test("a gateway masking a permanent credentials or billing issue with 503 does not get retries", async t => {
+  const errors = ["insufficient_quota", "invalid_api_key sk-example", "余额不足"];
+  const fetch = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ error: { message: errors.shift() } }, { status: 503 }));
+  for (let n = 0; n < 3; n++) {
+    await assert.rejects(reconnect(), err => {
+      const message = describeModelFailure(err, true);
+      assert.match(message, /额度|权限/);
+      assert.doesNotMatch(message, /sk-example/);
+      return true;
+    });
+  }
+  assert.equal(fetch.mock.callCount(), 3);
+});
+
+test("switching protocols during backoff replaces URL, credentials and payload together", async t => {
+  const seen = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    seen.push({ url, headers: new Headers(init.headers), body: JSON.parse(init.body) });
+    if (seen.length === 1) return new Response("busy", { status: 503 });
+    return Response.json({ content: [{ type: "text", text: "ready" }], stop_reason: "end_turn" });
+  });
+  const response = await reconnect({
+    callbacks: {
+      beforeRetry: async () => ({
+        config: { ...config, provider: "anthropic", model: "alternate", baseUrl: "https://example.invalid", apiKey: "new-key" },
+        systemPrompt: "updated", messages: [user("next")], tools: [],
+      }),
+    },
+  });
+  assert.equal(response.text, "ready");
+  assert.equal(seen.length, 2);
+  assert.match(seen[1].url, /^https:\/\/example\.invalid\/v1\/messages/);
+  assert.equal(seen[1].headers.get("x-api-key"), "new-key");
+  assert.equal(seen[1].headers.get("authorization"), null);
+  assert.equal(seen[1].body.model, "alternate");
+  assert.match(JSON.stringify(seen[1].body), /next/);
+  assert.doesNotMatch(JSON.stringify(seen[1].body), /original/);
+});
+
+test("an incomplete saved base URL never turns an API route into a hostname", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected request"); });
+  for (const provider of ["openai", "anthropic", "gemini", "ollama"]) {
+    for (const baseUrl of ["https://", "https:///v1", "http://localhost:99999", "ftp://example.invalid"]) {
+      await assert.rejects(reconnect({ patch: { provider, baseUrl } }), /Invalid URL/);
+    }
+  }
+  assert.equal(fetch.mock.callCount(), 0);
 });

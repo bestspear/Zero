@@ -271,6 +271,9 @@ export interface AssistantMessage {
   runId: string;
   blocks: AssistantBlock[];
   status: "streaming" | "waiting_approval" | "done" | "cancelled" | "error";
+  /** Display only. A retracted attempt is never a completed answer or model history. */
+  interruptedText?: string;
+  modelFailure?: boolean;
   errorMessage?: string;
   createdAt: number;
 }
@@ -304,6 +307,7 @@ export interface Conversation {
   messages: TimelineMessage[];
   status: "idle" | "running" | "waiting_approval";
   liveFocus?: string;
+  liveRetry?: ModelRetryState;
   activeRunId?: string;
   /** Per-session selected provider ID (isolated from other sessions & global default) */
   providerId?: string;
@@ -396,6 +400,7 @@ export interface SubagentViewState {
   skillDomains?: string[];
   status: "running" | "completed" | "failed" | "cancelled" | "interrupted";
   liveFocus?: string;
+  liveRetry?: ModelRetryState;
   plan: StepItem[];
   messages: AssistantMessage[];
   startedAt: number;
@@ -426,7 +431,7 @@ export type AgentEvent = (
       adoptedFromRunId?: string;
       resumeReason?: "user_resume" | "auto_restart";
     }
-  | { type: "focus_updated"; runId: string; conversationId: string; timestamp: number; focus: string }
+  | { type: "focus_updated"; runId: string; conversationId: string; timestamp: number; focus: string; retry?: ModelRetryState }
   | { type: "thinking_delta"; runId: string; conversationId: string; timestamp: number; blockId: string; delta: string }
   | { type: "thinking_done"; runId: string; conversationId: string; timestamp: number; blockId: string; durationMs: number }
   | { type: "steps_updated"; runId: string; conversationId: string; timestamp: number; blockId: string; steps: StepItem[] }
@@ -508,7 +513,7 @@ export type AgentEvent = (
     }
   | { type: "run_completed"; runId: string; conversationId: string; timestamp: number }
   | { type: "run_cancelled"; runId: string; conversationId: string; timestamp: number }
-  | { type: "run_error"; runId: string; conversationId: string; timestamp: number; message: string }
+  | { type: "run_error"; runId: string; conversationId: string; timestamp: number; message: string; modelFailure?: boolean }
 ) & {
   isSubagentEvent?: boolean;
   subagentParentId?: string;
@@ -823,4 +828,15 @@ export interface UsageSnapshot {
   recentRecords: UsageRecord[];
   sessionTotals: Record<string, SessionUsageTotal>;
   builtinPricingCount: number;
+}
+
+// Ephemeral. The engine owns the timer and invalidates its ID on Stop or steering.
+export interface ModelRetryState {
+  id: string;
+  attempt: number;
+  maxRetries: number;
+  kind: "network" | "timeout" | "interrupted" | "busy" | "rate_limit";
+  canRetryNow: boolean;
+  /** Absolute deadline for the countdown. Zero while the new request is in flight. */
+  retryAt: number;
 }
