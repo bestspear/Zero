@@ -6,6 +6,7 @@ import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { useAppStore } from "./store/useAppStore";
 import { CurrentSessionFiles, useSessionFiles } from "./store/useSessionFiles";
+import { agentDesktopBridge } from "./services/desktopBridge";
 import { PanelBoundary } from "./components/PanelBoundary";
 
 const SettingsModal = React.lazy(() => import("./components/SettingsModal").then(m => ({ default: m.SettingsModal })));
@@ -41,6 +42,13 @@ function LocalSaveWarning() {
 }
 
 export const App: React.FC = () => {
+  useEffect(() => {
+    // A hint only. Local relays can work even when the OS reports offline.
+    const online = () => { void agentDesktopBridge.networkRestored().catch(() => {}); };
+    window.addEventListener("online", online);
+    return () => window.removeEventListener("online", online);
+  }, []);
+
   const initWorkspace = useAppStore((s) => s.initWorkspace);
   const initBrowser = useAppStore((s) => s.initBrowser);
   const initAgent = useAppStore((s) => s.initAgent);

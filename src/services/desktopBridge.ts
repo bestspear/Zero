@@ -451,6 +451,9 @@ export const agentDesktopBridge = {
     if (!window.zeroDesktop) return [];
     return window.zeroDesktop.agent.listActiveRuns();
   },
+  retryModelNow: async (id: string): Promise<boolean> =>
+    window.zeroDesktop?.agent.retryModelNow(id) ?? false,
+  networkRestored: async (): Promise<void> => window.zeroDesktop?.agent.networkRestored(),
   cancelTask: async (taskId: string): Promise<boolean> => {
     if (!window.zeroDesktop) return false;
     return window.zeroDesktop.agent.cancelTask(taskId);

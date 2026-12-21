@@ -12,9 +12,12 @@ import {
 import {
   callLlm,
   callLlmTextOnly,
+  describeModelFailure,
+  type LlmRetryInfo,
   isContextOverflowError,
   LlmHttpError,
 } from "./llmClient";
+import { ModelRetryGate } from "./modelRetry";
 import type { McpManager } from "./mcpManager";
 import { sanitizeMiddleMessages } from "./messageSanitizer";
 import type { SessionStore } from "./sessionStore";
@@ -325,7 +328,10 @@ function hasUserTurnAfterLastPlan(session: AgentSessionRecord): boolean {
   return lastUserIdx > lastPlanIdx;
 }
 
+class ModelRequestError extends Error {}
+
 export class AgentLoopEngine {
+  readonly retryGate = new ModelRetryGate();
   private configStore: ConfigStore;
   private skillStore: SkillStore;
   private sessionStore: SessionStore;
@@ -1121,7 +1127,6 @@ export class AgentLoopEngine {
           s.stopReason = "error";
         }
         this.sessionStore.update(s);
-        hooks.onSessionStateChanged?.();
       }
       if (isCurrentRun) {
         const errBase = baseFor(latestRunId);
@@ -1133,6 +1138,7 @@ export class AgentLoopEngine {
           hooks.emit({
             ...errBase,
             type: "run_error",
+            modelFailure: err instanceof ModelRequestError,
             message: err instanceof Error ? err.message : String(err),
           });
         }
@@ -1140,7 +1146,9 @@ export class AgentLoopEngine {
     } finally {
       const wasLatest = this.isLatestRunForSession(input.conversationId, ctrl);
       this.unregisterSessionRun(input.conversationId, ctrl);
-      if (isManualCompact && !this.shuttingDown) hooks.onSessionStateChanged?.();
+      // The bridge excludes active runs from the resumable list. Publish
+      // after the terminal event and unregister, including early failures.
+      if (wasLatest && !this.shuttingDown) hooks.onSessionStateChanged?.();
       if (wasLatest && !this.shuttingDown && !ctrl.signal.aborted) {
         hooks.onRunFinalized?.(input.conversationId);
       }
@@ -1184,6 +1192,7 @@ export class AgentLoopEngine {
         hooks.emit({
           ...base,
           type: "run_error",
+          modelFailure: true,
           message: isZh
             ? "无法从快照恢复：尚未配置可用模型供应商。"
             : "Cannot resume from snapshot: no active model provider configured.",
@@ -1194,6 +1203,7 @@ export class AgentLoopEngine {
         hooks.emit({
           ...base,
           type: "run_error",
+          modelFailure: true,
           message: isZh
             ? `无法从快照恢复：供应商 ${effectiveConfig.providerName} 尚未填写 API Key。`
             : `Cannot resume from snapshot: provider ${effectiveConfig.providerName} is missing an API Key.`,
@@ -1399,7 +1409,6 @@ export class AgentLoopEngine {
           s.stopReason = "error";
         }
         this.sessionStore.update(s);
-        hooks.onSessionStateChanged?.();
       }
       if (isCurrentRun) {
         const errBase = baseFor(latestRunId);
@@ -1411,6 +1420,7 @@ export class AgentLoopEngine {
           hooks.emit({
             ...errBase,
             type: "run_error",
+            modelFailure: err instanceof ModelRequestError,
             message: err instanceof Error ? err.message : String(err),
           });
         }
@@ -1418,6 +1428,7 @@ export class AgentLoopEngine {
     } finally {
       const wasLatest = this.isLatestRunForSession(session.id, ctrl);
       this.unregisterSessionRun(session.id, ctrl);
+      if (wasLatest && !this.shuttingDown) hooks.onSessionStateChanged?.();
       if (wasLatest && !this.shuttingDown && !ctrl.signal.aborted) {
         hooks.onRunFinalized?.(session.id);
       }
@@ -2192,6 +2203,27 @@ export class AgentLoopEngine {
         };
         const attemptStartMs = Date.now();
         let attemptRetries = 0;
+        let reconnecting = false;
+        const updateRetry = ({ id, attempt, maxRetries, kind, canRetryNow, retryAt }: LlmRetryInfo, waiting: boolean) => {
+          reconnecting = true;
+          const state = waiting
+            ? isZh ? "等待自动重连" : "Waiting to reconnect"
+            : isZh ? "正在重新连接模型" : "Reconnecting to model";
+          hooks.emit({
+            ...currentBase(),
+            type: "focus_updated",
+            focus: `${state} (${attempt}/${maxRetries})`,
+            retry: { id, attempt, maxRetries, kind, canRetryNow: waiting && canRetryNow, retryAt: waiting ? retryAt : 0 },
+          });
+        };
+        const markConnected = () => {
+          if (!reconnecting || signal.aborted) return;
+          reconnecting = false;
+          hooks.emit({
+            ...currentBase(), type: "focus_updated",
+            focus: isZh ? "连接已恢复，正在接收回复..." : "Connected, receiving response...",
+          });
+        };
         let sentToProvider = false;
         signal.addEventListener("abort", savePartialText, { once: true });
         try {
@@ -2213,8 +2245,10 @@ export class AgentLoopEngine {
             signal,
             emitToUi
               ? {
+                  retryGate: this.retryGate,
                   onThinkingDelta: (delta) => {
                     if (signal.aborted) return;
+                    markConnected();
                     sawThinking = true;
                     emittedAnyThinking = true;
                     hooks.emit({
@@ -2226,6 +2260,7 @@ export class AgentLoopEngine {
                   },
                   onTextDelta: (delta) => {
                     if (signal.aborted) return;
+                    markConnected();
                     partialText += delta;
                     if (sawThinking) {
                       sawThinking = false;
@@ -2246,17 +2281,25 @@ export class AgentLoopEngine {
                   beforeRetry: async (info) => {
                     signal.throwIfAborted();
                     thinkStart = Date.now();
-                    hooks.emit({
-                      ...currentBase(),
-                      type: "focus_updated",
-                      focus: isZh
-                        ? `正在重新连接模型（${info.attempt}/${info.maxRetries}）...`
-                        : `Reconnecting to model (${info.attempt}/${info.maxRetries})...`,
-                    });
-                    if (!integrateCallbacks()) return;
+                    updateRetry(info, false);
+                    // Respect a corrected key, address or explicit model choice.
+                    // Never fall through to a different provider if disabled.
+                    const selected = session.role === "primary" ? session.lastRunConfig : undefined;
+                    const providerId = selected?.providerId ?? iterConfig.providerId;
+                    const modelId = selected?.model ?? iterConfig.model;
+                    const current = this.configStore.resolveLlmConfig({ providerId, modelId });
+                    if (!current || current.providerId !== providerId || current.model !== modelId ||
+                        (current.provider !== "ollama" && !current.apiKey.trim())) {
+                      throw new ModelRequestError(isZh ? "当前模型已不可用，请重新选择模型后继续。" : "Selected model unavailable. Choose a model to continue.");
+                    }
+                    const changed = current.providerId !== iterConfig.providerId || current.model !== iterConfig.model ||
+                      current.provider !== iterConfig.provider || current.baseUrl !== iterConfig.baseUrl ||
+                      current.apiKey !== iterConfig.apiKey;
+                    if (!integrateCallbacks() && !changed) return;
+                    iterConfig = current;
                     compiled = compileStep();
                     const messages = await hydrate();
-                    return { messages, systemPrompt: compiled.systemPrompt, tools: compiled.tools };
+                    return { config: iterConfig, messages, systemPrompt: compiled.systemPrompt, tools: compiled.tools };
                   },
                   onRetry: (info) => {
                     attemptRetries = info.attempt;
@@ -2281,14 +2324,7 @@ export class AgentLoopEngine {
                       }
                     }
                     thinkStart = Date.now();
-                    const delaySec = Math.max(1, Math.round(info.delayMs / 1000));
-                    hooks.emit({
-                      ...currentBase(),
-                      type: "focus_updated",
-                      focus: isZh
-                        ? `连接超时或服务波动（${info.reason}），${delaySec} 秒后自动重连重试 (${info.attempt}/${info.maxRetries})...`
-                        : `Connection timeout/transient error (${info.reason}) — reconnecting in ${delaySec}s (${info.attempt}/${info.maxRetries})...`,
-                    });
+                    updateRetry(info, true);
                   },
                 }
               : {
@@ -2298,6 +2334,7 @@ export class AgentLoopEngine {
                   },
                 }
           );
+          markConnected();
           pendingImages.clear();
           if (emitToUi && sawThinking) {
             hooks.emit({
@@ -2361,6 +2398,7 @@ export class AgentLoopEngine {
               durationMs: Date.now() - thinkStart,
             });
           }
+          const failure = describeModelFailure(llmErr, isZh, iterConfig.apiKey);
           this.recordLlmUsage({
             session,
             config: iterConfig,
@@ -2373,7 +2411,7 @@ export class AgentLoopEngine {
             latencyMs: Date.now() - attemptStartMs,
             retryCount: attemptRetries,
             status: signal.aborted ? "aborted" : "error",
-            errorMessage: llmErr instanceof Error ? llmErr.message : String(llmErr),
+            errorMessage: failure ?? (llmErr instanceof Error ? llmErr.message : String(llmErr)),
           });
           if (steering.signal.aborted) {
             // The interrupted request already included these images. Reserve
@@ -2404,6 +2442,7 @@ export class AgentLoopEngine {
 
           if (!canRecoverByCompacting) {
             savePartialText();
+            if (!signal.aborted && failure) throw new ModelRequestError(failure, { cause: llmErr });
             throw llmErr;
           }
 

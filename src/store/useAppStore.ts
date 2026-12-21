@@ -359,6 +359,15 @@ function sanitizePersistedBlocks(raw: unknown, msgId: string): AssistantBlock[] 
 // Reattach in-progress blocks only after the main process confirms ownership.
 const liveBlockIdsByRun = new Map<string, Set<string>>();
 
+function retractBlock(message: AssistantMessage, blockId: string): AssistantMessage {
+  const block = message.blocks.find(b => b.id === blockId);
+  return {
+    ...message,
+    ...(block?.kind === "text" && block.content.trim() ? { interruptedText: block.content } : {}),
+    blocks: message.blocks.filter(b => b.id !== blockId),
+  };
+}
+
 function restoreLiveMessage(message: AssistantMessage): AssistantMessage {
   const ids = liveBlockIdsByRun.get(message.runId);
   return {
@@ -427,6 +436,10 @@ function sanitizePersistedMessages(messages: Conversation["messages"]): Conversa
         runId: typeof m.runId === "string" ? m.runId : `run-mig-${i}`,
         blocks,
         status: nextStatus,
+        ...(m.modelFailure === true && rawStatus === "error" ? { modelFailure: true } : {}),
+        ...(typeof m.interruptedText === "string" && m.interruptedText && rawStatus !== "done"
+          ? { interruptedText: m.interruptedText }
+          : {}),
         ...(typeof m.errorMessage === "string" && m.errorMessage
           ? { errorMessage: m.errorMessage }
           : {}),
@@ -443,6 +456,7 @@ function pruneConversationsForStorage(
 ): Conversation[] {
   return conversations.map((c) => ({
     ...c,
+    liveRetry: undefined,
     messages: c.messages.map((m) => {
       if (m.role === "user") {
         const cleanAtts = stripAttachmentPreviewUrls(m.attachments);
@@ -1071,7 +1085,7 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
           lastUserInputAt: derivedUserInputAt,
           messages: cleanMessages,
           status: "idle" as const,
-          liveFocus: undefined,
+          liveFocus: undefined, liveRetry: undefined,
           activeRunId: undefined,
           ...(sanitizedPlan !== undefined ? { currentPlan: sanitizedPlan } : {}),
           ...(providerId ? { providerId } : {}),
@@ -2990,6 +3004,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               status: "running",
               activeRunId: runId,
               liveFocus: TRANSLATIONS[s.locale].store.initializingLoop,
+              liveRetry: undefined,
               providerId: resolvedModel?.providerId ?? c.providerId,
               modelId: resolvedModel?.modelId ?? c.modelId,
               // Clear any already-completed plan from the previous turn when starting a new turn;
@@ -3371,8 +3386,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       // Resume silently from persisted snapshot — NEVER creates or sends a user chat message!
       // Events are authoritative. An immediate error or completion may arrive
       // before the IPC acknowledgement, which must never resurrect a finished run.
+      // Keep a one-off /plan turn in its saved mode without changing the next draft.
       const res = await agentDesktopBridge.resumeSession(conv.id, {
-        mode: composerFor(state, conv.id).mode,
         providerId: resolvedModel?.providerId,
         model: resolvedModel?.modelId,
         locale: state.locale,
@@ -3501,7 +3516,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           [subagentId]: {
             ...cur,
             status: "cancelled",
-            liveFocus: undefined,
+            liveFocus: undefined, liveRetry: undefined,
             updatedAt: Date.now(),
             messages: cur.messages.map((m) => ({
               ...m,
@@ -3686,11 +3701,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
           case "run_started":
             if (msg.status === "waiting_approval") return { eventTrace: nextTrace };
-            nextSub = { ...nextSub, status: "running", messages: [{ ...msg, status: "streaming" }] };
+            nextSub = { ...nextSub, status: "running", liveRetry: undefined, messages: [{ ...msg, status: "streaming" }] };
             break;
 
           case "focus_updated":
-            nextSub = { ...nextSub, liveFocus: event.focus };
+            nextSub = { ...nextSub, liveFocus: event.focus, liveRetry: event.retry };
             break;
 
           case "thinking_delta":
@@ -3758,6 +3773,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               messages: [
                 {
                   ...msg,
+                  interruptedText: undefined,
                   blocks: upsertSubBlock(
                     msg.blocks,
                     event.toolCallId,
@@ -3913,6 +3929,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               messages: [
                 {
                   ...msg,
+                  interruptedText: undefined,
                   blocks: upsertSubBlock(
                     msg.blocks,
                     event.blockId,
@@ -3927,12 +3944,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           case "block_reset":
             nextSub = {
               ...nextSub,
-              messages: [
-                {
-                  ...msg,
-                  blocks: msg.blocks.filter((b) => b.id !== event.blockId),
-                },
-              ],
+              messages: [retractBlock(msg, event.blockId)],
             };
             break;
 
@@ -3940,10 +3952,11 @@ export const useAppStore = create<AppState>((set, get) => ({
             nextSub = {
               ...nextSub,
               status: "completed",
-              liveFocus: undefined,
+              liveFocus: undefined, liveRetry: undefined,
               messages: [
                 {
                   ...msg,
+                  interruptedText: undefined,
                   status: "done",
                   blocks: sanitizeFinishedBlocks(msg.blocks),
                 },
@@ -3955,7 +3968,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             nextSub = {
               ...nextSub,
               status: "cancelled",
-              liveFocus: undefined,
+              liveFocus: undefined, liveRetry: undefined,
               messages: [
                 {
                   ...msg,
@@ -3973,7 +3986,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             nextSub = {
               ...nextSub,
               status: "failed",
-              liveFocus: undefined,
+              liveFocus: undefined, liveRetry: undefined,
               messages: [
                 {
                   ...msg,
@@ -4073,7 +4086,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 : m);
             return {
               ...conv, messages, status: "running" as const, activeRunId: event.runId,
-              updatedAt: event.timestamp, liveFocus: undefined,
+              updatedAt: event.timestamp, liveFocus: undefined, liveRetry: undefined,
             };
           }
           if (conv.messages.some(m => m.role === "assistant" && m.runId === event.runId &&
@@ -4103,6 +4116,8 @@ export const useAppStore = create<AppState>((set, get) => ({
                     ...m,
                     runId: event.runId,
                     status: "streaming" as const,
+                    interruptedText: undefined,
+                    modelFailure: undefined,
                     errorMessage: undefined,
                   }
                 : m
@@ -4162,6 +4177,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               ...conv,
               status: "running" as const,
               activeRunId: event.runId,
+              liveRetry: undefined,
               messages: baseMessages,
               updatedAt: event.timestamp,
             };
@@ -4207,7 +4223,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
           case "focus_updated":
             if (isStaleRunEvent) return conv;
-            return { ...conv, liveFocus: event.focus, updatedAt: event.timestamp };
+            return { ...conv, liveFocus: event.focus, liveRetry: event.retry, updatedAt: event.timestamp };
 
           case "thinking_delta":
             if (isStaleRunEvent) return conv;
@@ -4289,6 +4305,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               messages: updateAssistant(
                 (msg) => ({
                   ...msg,
+                  interruptedText: undefined,
                   blocks: upsertBlock(
                     msg.blocks,
                     event.toolCallId,
@@ -4434,6 +4451,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               messages: updateAssistant(
                 (msg) => ({
                   ...msg,
+                  interruptedText: undefined,
                   blocks: upsertBlock(
                     msg.blocks,
                     event.blockId,
@@ -4455,13 +4473,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             return {
               ...conv,
               updatedAt: event.timestamp,
-              messages: updateAssistant(
-                (msg) => ({
-                  ...msg,
-                  blocks: msg.blocks.filter((b) => b.id !== event.blockId),
-                }),
-                true
-              ),
+              messages: updateAssistant(msg => retractBlock(msg, event.blockId), true),
             };
 
           case "interjection_absorbed": {
@@ -4533,7 +4545,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               ...conv,
               status: "running" as const,
               activeRunId: event.continuationRunId,
-              liveFocus: undefined,
+              liveFocus: undefined, liveRetry: undefined,
               updatedAt: event.timestamp,
               messages: [...frozenMessages, interjectedUserMsg, continuationAssistantMsg],
             };
@@ -4555,6 +4567,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             );
             const finalizeMsg = (msg: AssistantMessage): AssistantMessage => ({
               ...msg,
+              interruptedText: undefined,
               status: "done",
               blocks: sanitizeFinishedBlocks(msg.blocks),
             });
@@ -4564,7 +4577,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             return {
               ...conv,
               status: "idle" as const,
-              liveFocus: undefined,
+              liveFocus: undefined, liveRetry: undefined,
               activeRunId: undefined,
               currentPlan: keepUnfinishedPlan ? conv.currentPlan : [],
               updatedAt: event.timestamp,
@@ -4594,7 +4607,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             return {
               ...conv,
               status: "idle" as const,
-              liveFocus: undefined,
+              liveFocus: undefined, liveRetry: undefined,
               activeRunId: undefined,
               updatedAt: event.timestamp,
               messages: hasMatchingMsg
@@ -4621,6 +4634,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               ...msg,
               status: "error",
               errorMessage: event.message,
+              modelFailure: event.modelFailure,
               blocks: sanitizeFinishedBlocks(msg.blocks),
             });
             const nextMsgs = hasMatchingMsg
@@ -4636,13 +4650,14 @@ export const useAppStore = create<AppState>((set, get) => ({
                       blocks: [],
                       status: "error" as const,
                       errorMessage: event.message,
+                      modelFailure: event.modelFailure,
                       createdAt: event.timestamp,
                     },
                   ];
             return {
               ...conv,
               status: "idle" as const,
-              liveFocus: undefined,
+              liveFocus: undefined, liveRetry: undefined,
               activeRunId: undefined,
               updatedAt: event.timestamp,
               messages: nextMsgs,

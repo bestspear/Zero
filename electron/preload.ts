@@ -51,6 +51,7 @@ const desktopApi: Desktop = {
       "listMcpServers", "upsertMcpServer", "importMcpJson", "connectMcpServer",
       "disconnectMcpServer", "removeMcpServer", "startRun", "interjectSession",
       "cancelInterjection", "cancelRun", "cancelSession", "listTasks", "cancelTask",
+      "retryModelNow", "networkRestored",
       "listResumableSessions", "triggerAutoResume", "resumeSession", "resolveApproval",
       "getUsageSnapshot", "updateBillingSettings", "upsertModelPricing", "deleteModelPricing",
       "clearUsage", "exportUsage",

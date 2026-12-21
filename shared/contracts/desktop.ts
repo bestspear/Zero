@@ -147,6 +147,8 @@ export interface ZeroDesktopAPI {
       interjectionId: string
     ) => Promise<{ ok: boolean; removed: boolean }>;
     listTasks: (conversationId?: string) => Promise<TrackedTaskSnapshot[]>;
+    retryModelNow: (id: string) => Promise<boolean>;
+    networkRestored: () => Promise<void>;
     cancelTask: (taskId: string) => Promise<boolean>;
     listResumableSessions: () => Promise<ResumableSessionInfo[]>;
     getUsageSnapshot?: (range?: UsageTimeRange) => Promise<UsageSnapshot | null>;

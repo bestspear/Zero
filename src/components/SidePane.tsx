@@ -39,6 +39,7 @@ import {
   resolveRootConversationId,
 } from "../store/conversationActivity";
 import { fileIssue, fileIssueLabel, useCurrentSessionFiles } from "../store/useSessionFiles";
+import { InterruptedText, ModelRetryNotice } from "./timeline/ModelRetryNotice";
 import { useAppStore, useI18n } from "../store/useAppStore";
 import type {
   FileEntry,
@@ -327,7 +328,10 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
               </div>
             </div>
 
-            {activeSub.liveFocus && activeSub.status === "running" && !isSubagentWaitingApproval(activeSub) && (
+            {activeSub.liveRetry && activeSub.status === "running" && (
+              <ModelRetryNotice retry={activeSub.liveRetry} />
+            )}
+            {activeSub.liveFocus && !activeSub.liveRetry && activeSub.status === "running" && !isSubagentWaitingApproval(activeSub) && (
               <div className="mt-1.5 flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)]">
                 <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--text-muted)]" />
                 <span className="truncate">{activeSub.liveFocus}</span>
@@ -419,7 +423,7 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
                       isRunning={activeSub.status === "running" && activeMsg.status === "streaming"}
                     />
                   ))
-                ) : activeSub.status === "running" ? (
+                ) : activeSub.liveRetry || activeMsg?.interruptedText ? null : activeSub.status === "running" ? (
                   <div className="flex items-center gap-2 py-2 text-[12px] text-[var(--text-muted)]">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     <span>{isZh ? "子 Agent 正在启动推理..." : "Subagent starting..."}</span>
@@ -430,6 +434,9 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
                   </div>
                 )}
 
+                {activeMsg?.interruptedText && (activeSub.status === "failed" || activeSub.status === "cancelled") && (
+                  <InterruptedText text={activeMsg.interruptedText} />
+                )}
                 {activeSub.status === "failed" && (
                   <div role="alert" className="mt-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[12px] whitespace-pre-wrap text-rose-700 [overflow-wrap:anywhere] dark:text-rose-300">
                     {activeMsg?.errorMessage || (isZh ? "子 Agent 执行失败" : "Subagent failed")}

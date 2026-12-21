@@ -1,7 +1,86 @@
+import {
+  transportIssue, RETRYABLE_HTTP_STATUSES, parseRetryAfterMs, exhaustedQuota, rejectedCredentials,
+} from "./modelRetry";
+import { validProviderBaseUrl } from "../../shared/providerUrl";
 import type { ConfiguredModel, FetchModelsResult, LlmProvider } from "./types";
+
+const DISCOVERY_BUDGET_MS = 15_000;
 
 function cleanUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
+}
+
+// A single deadline covers response headers, body reads, route fallback and backoff.
+async function loadCatalog(
+  url: string,
+  headers: Record<string, string>,
+  label: string,
+  deadline: number,
+  isCurrent: () => boolean,
+  fallback?: string
+): Promise<Record<string, unknown>> {
+  for (let attempt = 0; ; attempt++) {
+    if (!isCurrent()) throw new Error("Provider changed while fetching models. Refresh the list again.");
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("Model list request timed out");
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(() => controller.abort(), Math.min(7_000, remaining));
+    let response: Response | undefined;
+    let wait: number;
+    const read = async () => {
+      response = await fetch(url, { headers, signal });
+      signal.throwIfAborted();
+      if (fallback && (response.status === 404 || response.status === 405) && isCurrent()) {
+        void response.body?.cancel().catch(() => {});
+        url = fallback;
+        fallback = undefined;
+        response = undefined;
+        response = await fetch(url, { headers, signal });
+      }
+      if (!response.ok) {
+        const detail = await response.text().catch(() => "");
+        throw new Error(`${label} ${response.status}: ${detail}`);
+      }
+      const json = await response.json();
+      if (!json || typeof json !== "object") throw new Error("Invalid models response");
+      if ("error" in json && json.error) {
+        const message = typeof json.error === "object" && "message" in json.error ? json.error.message : json.error;
+        throw new Error(`Models API error: ${typeof message === "string" ? message : JSON.stringify(message)}`);
+      }
+      return json as Record<string, unknown>;
+    };
+    try {
+      // Some proxies or transports keep a pending body read alive despite abort.
+      return await Promise.race([
+        read(),
+        new Promise<never>((_, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("Model list request timed out")), { once: true });
+        }),
+      ]);
+    } catch (err) {
+      const status = response?.status;
+      const detail = err instanceof Error ? err.message : String(err);
+      const httpError = response && !response.ok;
+      const issue = httpError || detail.startsWith("Models API error:") ? undefined : transportIssue(err);
+      if (issue === "address") throw new Error("Invalid API Base URL");
+      if (issue === "certificate") throw new Error("Model provider TLS error");
+      const incomplete = err instanceof SyntaxError && /unexpected end of json|unterminated string/i.test(detail);
+      const retry = status && httpError
+        ? RETRYABLE_HTTP_STATUSES.has(status) && !exhaustedQuota.test(detail) && !rejectedCredentials.test(detail)
+        : signal.aborted || incomplete || issue === "network";
+      wait = Math.max(250 * (2 ** attempt), parseRetryAfterMs(response?.headers) ?? 0);
+      if (!retry || attempt >= 2 || wait + 500 >= deadline - Date.now()) {
+        if (httpError && signal.aborted) throw new Error(`${label} ${status}`);
+        if (issue === "network") throw new Error("Could not connect to the model provider");
+        if (incomplete) throw new Error("Incomplete models response");
+        throw err;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    await new Promise(resolve => setTimeout(resolve, wait));
+  }
 }
 
 /**
@@ -13,10 +92,9 @@ export async function fetchProviderModels(params: {
   baseUrl: string;
   apiKey: string;
   existingModels?: ConfiguredModel[];
-}): Promise<FetchModelsResult> {
+}, isCurrent: () => boolean = () => true): Promise<FetchModelsResult> {
   const start = Date.now();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
+  const deadline = start + DISCOVERY_BUDGET_MS;
 
   const existingById = new Map<string, ConfiguredModel>(
     (params.existingModels || []).map((m) => [m.id, m])
@@ -56,15 +134,14 @@ export async function fetchProviderModels(params: {
   };
 
   try {
+    if (!validProviderBaseUrl(params.baseUrl)) {
+      throw new Error("Invalid API Base URL");
+    }
     if (params.protocol === "ollama") {
       const base = cleanUrl(params.baseUrl || "http://127.0.0.1:11434")
         .replace(/\/chat\/completions$/i, "")
         .replace(/\/v1$/i, "");
-      const res = await fetch(`${base}/api/tags`, { signal: controller.signal });
-      if (!res.ok) {
-        throw new Error(`Ollama API ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
-      }
-      const json = (await res.json()) as Record<string, unknown>;
+      const json = await loadCatalog(`${base}/api/tags`, {}, "Ollama API", deadline, isCurrent);
       const models = mergeCatalog(json.models, (m) => ({
         id: typeof m.name === "string" && m.name.trim() ? m.name : m.model,
       }), 5);
@@ -82,17 +159,10 @@ export async function fetchProviderModels(params: {
           ? `${base}/models`
           : `${base}/v1/models`;
 
-      const res = await fetch(url, {
-        headers: {
-          "x-api-key": params.apiKey.trim(),
-          "anthropic-version": "2023-06-01",
-        },
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        throw new Error(`Anthropic API ${res.status}: ${(await res.text().catch(() => "")).slice(0, 240)}`);
-      }
-      const json = (await res.json()) as Record<string, unknown>;
+      const json = await loadCatalog(url, {
+        "x-api-key": params.apiKey.trim(),
+        "anthropic-version": "2023-06-01",
+      }, "Anthropic API", deadline, isCurrent);
       const models = mergeCatalog(json.data, (m) => ({ id: m.id, name: m.display_name }), 4);
       return { ok: true, models, latencyMs: Date.now() - start };
     }
@@ -107,11 +177,7 @@ export async function fetchProviderModels(params: {
       const url = `${modelsBase}?pageSize=200&key=${encodeURIComponent(
         params.apiKey.trim()
       )}`;
-      const res = await fetch(url, { signal: controller.signal });
-      if (!res.ok) {
-        throw new Error(`Gemini API ${res.status}: ${(await res.text().catch(() => "")).slice(0, 240)}`);
-      }
-      const json = (await res.json()) as Record<string, unknown>;
+      const json = await loadCatalog(url, {}, "Gemini API", deadline, isCurrent);
       const models = mergeCatalog(json.models, (m) => {
         const methods = m.supportedGenerationMethods;
         if (typeof m.name !== "string" || (methods && (!Array.isArray(methods) || !methods.includes("generateContent")))) {
@@ -138,29 +204,9 @@ export async function fetchProviderModels(params: {
       headers.Authorization = `Bearer ${params.apiKey.trim()}`;
     }
 
-    let res = await fetch(url, { headers, signal: controller.signal });
     // Some non-standard OpenAI proxies mount directly at `{base}/models` without `/v1`
-    const alt = `${base}/models`;
-    if ((res.status === 404 || res.status === 405) && url === `${base}/v1/models`) {
-      void res.body?.cancel().catch(() => {});
-      res = await fetch(alt, { headers, signal: controller.signal });
-    }
-
-    if (!res.ok) {
-      throw new Error(`API ${res.status}: ${(await res.text().catch(() => "")).slice(0, 240)}`);
-    }
-
-    const json = (await res.json()) as {
-      error?: { message?: string } | string;
-      data?: Array<{ id: string; name?: string; context_length?: number; max_model_len?: number }>;
-      models?: Array<{ id?: string; name?: string; context_length?: number }>;
-    };
-    if (json.error) {
-      const message = typeof json.error === "string"
-        ? json.error
-        : json.error.message || JSON.stringify(json.error);
-      throw new Error(`Models API error: ${message.slice(0, 240)}`);
-    }
+    const alt = url === `${base}/v1/models` ? `${base}/models` : undefined;
+    const json = await loadCatalog(url, headers, "API", deadline, isCurrent, alt);
     if (!Array.isArray(json.data) && !Array.isArray(json.models)) {
       throw new Error("Invalid models response: expected a data or models array");
     }
@@ -174,18 +220,15 @@ export async function fetchProviderModels(params: {
     );
     return { ok: true, models, latencyMs: Date.now() - start };
   } catch (err) {
+    // A proxy may echo authorization headers or Gemini's key-bearing URL.
+    const key = params.apiKey.trim();
+    let message = err instanceof Error ? err.message : String(err);
+    if (key) message = message.replaceAll(encodeURIComponent(key), "[redacted]").replaceAll(key, "[redacted]");
     return {
       ok: false,
       models: params.existingModels || [],
       latencyMs: Date.now() - start,
-      error:
-        err instanceof Error
-          ? err.name === "AbortError"
-            ? "请求超时（15秒）"
-            : err.message
-          : String(err),
+      error: message.slice(0, 260),
     };
-  } finally {
-    clearTimeout(timer);
   }
 }

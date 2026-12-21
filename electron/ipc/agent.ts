@@ -54,6 +54,10 @@ export function registerAgentIpc(services: Pick<IpcServices, "agentBridge">) {
   ipcMain.handle("agent:listTasks", (_e, conversationId?: string) =>
     services.agentBridge?.listRunningTasks(conversationId) ?? []
   );
+  ipcMain.handle("agent:retryModelNow", (_e, id: string) =>
+    services.agentBridge?.retryModelNow(id) ?? false
+  );
+  ipcMain.handle("agent:networkRestored", () => services.agentBridge?.networkRestored());
   ipcMain.handle("agent:cancelTask", (_e, taskId: string) =>
     services.agentBridge?.cancelTask(taskId) ?? false
   );

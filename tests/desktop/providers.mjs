@@ -5,6 +5,7 @@ import { button, configure, desktop, shortcut } from "./helpers.mjs";
 
 // Hold selected responses open so edits occur strictly between request and reply.
 let pending;
+let retryCalls = 0;
 const server = createServer((req, res) => {
   if (req.headers.authorization !== "Bearer sk-local") return res.writeHead(401).end("Unauthorized");
   const respond = (ids) => {
@@ -13,6 +14,10 @@ const server = createServer((req, res) => {
   };
   if (req.url === "/v1/models") respond(["pro", "qwen3.8-flash", "qwen3.8-max"]);
   else if (req.url === "/slow/v1/models") pending = () => respond(["old-route-model"]);
+  else if (req.url === "/retry/v1/models") {
+    if (++retryCalls === 1) res.writeHead(503).end("Temporarily unavailable");
+    else respond(["retry-model"]);
+  }
   else res.writeHead(404).end("Not found");
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
@@ -95,9 +100,29 @@ try {
     console.log("PASS filtered model enable/disable, default fallback and stale response");
 
     await beginSlowFetch();
+    await base().fill("https://");
+    await button(p, "保存配置").click();
+    await p.getByText(/请检查接口地址和端口/).waitFor();
+    assert.equal((await config()).providers[0].baseUrl, delayed);
+    await fetchModels();
+    await p.getByText(/请检查接口地址和端口/).waitFor();
+    assert.equal((await config()).providers[0].baseUrl, delayed);
+    await base().fill(origin + "/retry/v1");
+    await fetchModels();
+    await p.getByText("retry-model", { exact: true }).waitFor();
+    assert.equal(retryCalls, 2);
+    pending();
+    await delay(100);
+    assert.equal(await p.getByText("old-route-model").count(), 0);
+    assert.ok(!(await config()).providers[0].models.some((m) => m.id === "old-route-model"));
+    console.log("PASS invalid URL, immediate endpoint correction and retry after 503");
+
+    await beginSlowFetch();
     await p.keyboard.press("Escape");
     await open();
     await base().waitFor();
+    await p.getByText(/正在拉取模型/).waitFor();
+    assert.ok(await button(p, "拉取模型").isDisabled());
     pending();
     await p.getByText("old-route-model", { exact: true }).waitFor();
     console.log("PASS model discovery survives closing and reopening settings");

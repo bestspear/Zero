@@ -4,10 +4,10 @@ import { fileURLToPath } from "node:url";
 // Live scripts make billable requests. Keep them out of discovery and CI.
 const fixtures = [
   "providers", "settings", "organization", "interactions", "timeline", "desktop-actions",
-  "billing", "flows", "reload", "shutdown", "activity", "subagent-failure", "concurrent",
+  "billing", "flows", "reload", "shutdown", "activity", "network", "subagent-failure", "concurrent",
   "tools", "workspace", "preview", "preview-projects", "images", "artifacts", "compaction",
 ];
-const relay = ["live", "subagent-live", "concurrent-live", "compaction-live"];
+const relay = ["live", "network-live", "subagent-live", "concurrent-live", "compaction-live"];
 const mode = process.argv[2];
 if (mode !== "fixtures" && mode !== "relay") throw new Error("Choose fixtures or relay");
 const suites = mode === "fixtures" ? fixtures : relay;

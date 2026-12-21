@@ -69,6 +69,7 @@ export class AgentBridge {
   private callbackWakeups = new Map<string, ReturnType<typeof setTimeout>>();
   private disposed = false;
   private shuttingDown = false;
+  private readonly retryEvents = new Map<string, Record<string, unknown>>();
   private reconnect: {
     activeRuns: ReturnType<AgentLoopEngine["listActiveRuns"]>;
     events: Record<string, unknown>[];
@@ -117,7 +118,10 @@ export class AgentBridge {
     // from the navigation boundary until the new UI has subscribed.
     this.mainWindow.webContents.on("did-start-navigation", (details) => {
       if (details.isMainFrame && !details.isSameDocument) {
-        this.reconnect ??= { activeRuns: this.listActiveRuns(), events: [] };
+        this.reconnect ??= {
+          activeRuns: this.listActiveRuns(),
+          events: this.activeRetryEvents(),
+        };
       }
     });
     this.mainWindow.webContents.on("render-process-gone", () => {
@@ -183,9 +187,26 @@ export class AgentBridge {
     }
   }
 
+  private activeRetryEvents() {
+    return this.listActiveRuns().flatMap(({ conversationId, runId }) => {
+      const event = this.retryEvents.get(conversationId);
+      return event?.runId === runId ? [event] : [];
+    });
+  }
+
   private emit(payload: Record<string, unknown>) {
     if (this.disposed || this.mainWindow.isDestroyed()) return;
     const event: Record<string, unknown> = { timestamp: Date.now(), ...payload };
+    const { conversationId, runId, type } = event;
+    if (typeof conversationId === "string") {
+      if (type === "focus_updated" && event.retry) {
+        this.retryEvents.set(conversationId, event);
+      } else if (type === "run_started" || (this.retryEvents.get(conversationId)?.runId === runId &&
+          (type === "focus_updated" || type === "run_completed" || type === "run_cancelled" ||
+           type === "run_error" || type === "interjection_absorbed"))) {
+        this.retryEvents.delete(conversationId);
+      }
+    }
     if (this.reconnect) {
       // Pending approvals are replayed from the authoritative map on attach.
       if (event.type === "approval_requested") return;
@@ -210,7 +231,7 @@ export class AgentBridge {
   }
 
   attachRenderer() {
-    const snapshot = this.reconnect ?? { activeRuns: this.listActiveRuns(), events: [] };
+    const snapshot = this.reconnect ?? { activeRuns: this.listActiveRuns(), events: this.activeRetryEvents() };
     this.reconnect = null;
     // Auto-resumed sessions replay their own callbacks. Idle conversations
     // need their interruption notice before a user decides whether to resume.
@@ -456,6 +477,14 @@ export class AgentBridge {
     return this.taskManager.listRunningTasks(conversationId);
   }
 
+  retryModelNow(id: string): boolean {
+    return !this.shuttingDown && this.loopEngine.retryGate.retryNow(id);
+  }
+
+  networkRestored(): void {
+    if (!this.shuttingDown) this.loopEngine.retryGate.networkRestored();
+  }
+
   cancelTask(taskId: string): boolean {
     const task = this.taskManager.getTask(taskId);
     if (task?.subagentSessionId) {
@@ -673,15 +702,20 @@ export class AgentBridge {
     if (!params.providerId) return fetchProviderModels(params);
     const findProvider = () => this.configStore.getConfig().providers.find((p) => p.id === params.providerId);
     const original = findProvider();
-    const result = await fetchProviderModels({ ...params, existingModels: original?.models ?? params.existingModels });
+    const stillCurrent = (provider: ProviderConfig | undefined) =>
+      !!provider && provider.protocol === params.protocol && provider.baseUrl === params.baseUrl.trim() &&
+      provider.apiKey === params.apiKey.trim() && provider.lastFetchedAt === original?.lastFetchedAt &&
+      JSON.stringify(provider.models) === JSON.stringify(original?.models);
+    const result = await fetchProviderModels(
+      { ...params, existingModels: original?.models ?? params.existingModels },
+      () => stillCurrent(findProvider())
+    );
     if (!result.ok) return result;
 
     // Discovery may outlive the editor. Never restore a deleted provider, old
     // credentials, or a model selection changed while the request was in flight.
     const current = findProvider();
-    if (!current || current.protocol !== params.protocol || current.baseUrl !== params.baseUrl.trim() ||
-        current.apiKey !== params.apiKey.trim() || current.lastFetchedAt !== original?.lastFetchedAt ||
-        JSON.stringify(current.models) !== JSON.stringify(original?.models)) {
+    if (!current || !stillCurrent(current)) {
       return {
         ok: false,
         error: "Provider changed while fetching models. Refresh the list again.",

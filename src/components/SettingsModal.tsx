@@ -26,6 +26,7 @@ import { isDesktopRuntime } from "../services/desktopBridge";
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
 import type {
   ConfiguredModel,
+  FetchModelsResult,
   LlmProvider,
   McpTransport,
   ProviderConfig,
@@ -38,6 +39,7 @@ import {
   MAX_CONTEXT_WINDOW_TOKENS,
   MIN_COMPACTION_THRESHOLD,
 } from "../../shared/compaction";
+import { validProviderBaseUrl } from "../../shared/providerUrl";
 import { triggerBounds } from "./contextSettings";
 import { useContextSettings } from "./useContextSettings";
 import { UsageBillingPanel } from "./UsageBillingPanel";
@@ -95,6 +97,35 @@ const PROTOCOL_LABELS: Record<LlmProvider, string> = {
   gemini: "Google Gemini",
   ollama: "Ollama 本地",
 };
+
+// Settings can be closed during a slow discovery. Reattach by provider instead
+// of starting another request and racing the original response.
+const pendingModelLists = new Map<string, Promise<FetchModelsResult>>();
+
+function modelListError(error: string | undefined, zh: boolean) {
+  if (error === "Could not connect to the model provider" || error === "Model list request timed out") {
+    const timeout = error.includes("timed out");
+    return zh
+      ? `${timeout ? "拉取模型超时" : "无法连接供应商"}。请检查服务是否已启动、地址和网络，恢复后点击「拉取模型」。已保留原有模型列表。`
+      : `${timeout ? "Model discovery timed out" : "Could not reach the provider"}. Check the service, URL and network, then click Fetch Models. Saved models are preserved.`;
+  }
+  if (error === "Invalid API Base URL") {
+    return zh ? "请检查接口地址和端口，使用完整的 HTTP 或 HTTPS 地址。" : "Check the port and enter a complete HTTP or HTTPS API Base URL.";
+  }
+  if (error === "Model provider TLS error") {
+    return zh ? "无法建立安全连接。请检查服务的 HTTPS 地址和证书。" : "Could not establish a secure connection. Check the service's HTTPS URL and certificate.";
+  }
+  if (error === "Incomplete models response") {
+    return zh ? "模型列表接收不完整。已保留原有列表，请稍后重试。" : "Incomplete model list. The previous list was kept. Try again later.";
+  }
+  if (error === "Provider changed while fetching models. Refresh the list again." && zh) {
+    return "拉取期间供应商配置已变更，请重新拉取。";
+  }
+  if (error && /API (401|403)\b/.test(error)) {
+    return (zh ? "请检查 API Key 和访问权限。" : "Check the API key and access permissions. ") + error;
+  }
+  return error || (zh ? "拉取失败" : "Failed to fetch models");
+}
 
 const CONTEXT_PRESETS = [
   32_768,
@@ -193,6 +224,32 @@ export const SettingsModal: React.FC = () => {
 
   const providers = agentConfig?.providers ?? [];
 
+  const watchModelList = async (pending: Promise<FetchModelsResult>, seq: number) => {
+    setFetchingModels(true);
+    try {
+      const res = await pending;
+      if (fetchSeqRef.current !== seq) return;
+      const zh = useAppStore.getState().locale === "zh-CN";
+      if (res.ok) {
+        setProvModels(res.models);
+        setFetchStatus({
+          ok: true,
+          msg: zh
+            ? `已拉取 ${res.models.length} 个模型 (${res.latencyMs}ms)`
+            : `Loaded ${res.models.length} models (${res.latencyMs}ms)`,
+        });
+      } else {
+        setFetchStatus({ ok: false, msg: modelListError(res.error, zh) });
+      }
+    } catch (err) {
+      if (fetchSeqRef.current === seq) {
+        setFetchStatus({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+      }
+    } finally {
+      if (fetchSeqRef.current === seq) setFetchingModels(false);
+    }
+  };
+
   // Initialize Context & Rules fields ONLY when the modal opens (or when agentConfig first hydrates while open),
   // so toggling models / saving providers never wipes unsaved Context edits or hides the visible API key.
   // Hydrate before paint to avoid clobbering an immediate edit on reopen.
@@ -248,13 +305,10 @@ export const SettingsModal: React.FC = () => {
     setFetchStatus(null);
     setFetchingModels(false);
     setShowApiKey(false);
+    const pending = pendingModelLists.get(selectedProvider.id);
+    if (pending) void watchModelList(pending, fetchSeqRef.current);
+    return () => { fetchSeqRef.current += 1; };
   }, [open, selectedProvider?.id]);
-
-  // A fetch can finish while this provider is closed and then re-opened.
-  // Synchronize its model list without discarding unsaved connection fields.
-  useEffect(() => {
-    if (open && selectedProvider?.lastFetchedAt) setProvModels(selectedProvider.models);
-  }, [open, selectedProvider?.id, selectedProvider?.lastFetchedAt]);
 
   // Keep provider edits (including unsaved credentials) intact, but never let
   // a stale model draft restore an override cleared in the Context tab.
@@ -346,13 +400,22 @@ export const SettingsModal: React.FC = () => {
     models: provModels,
   };
 
-  const persistCurrentProvider = async (nextModels?: ConfiguredModel[]) => {
-    if (!providerDraft) return;
-    const seq = ++fetchSeqRef.current;
-    setProviderWriteFailed(false);
+  const invalidateModelList = () => {
+    if (selectedProviderId) pendingModelLists.delete(selectedProviderId);
     setFetchingModels(false);
     setFetchStatus(null);
     setProvSaved(false);
+    return ++fetchSeqRef.current;
+  };
+
+  const persistCurrentProvider = async (nextModels?: ConfiguredModel[]) => {
+    if (!providerDraft) return;
+    const seq = invalidateModelList();
+    if (!nextModels && !validProviderBaseUrl(providerDraft.baseUrl)) {
+      setFetchStatus({ ok: false, msg: modelListError("Invalid API Base URL", isZh) });
+      return;
+    }
+    setProviderWriteFailed(false);
     try {
       await upsertProvider({ ...providerDraft, models: nextModels ?? provModels });
       if (fetchSeqRef.current !== seq) return;
@@ -369,51 +432,28 @@ export const SettingsModal: React.FC = () => {
 
   const handleFetchModels = async () => {
     if (!providerDraft) return;
+    const id = providerDraft.id;
+    if (pendingModelLists.has(id)) return;
+    if (!validProviderBaseUrl(providerDraft.baseUrl)) {
+      setFetchStatus({ ok: false, msg: modelListError("Invalid API Base URL", isZh) });
+      return;
+    }
     setProviderWriteFailed(false);
-    const targetProvId = providerDraft.id;
     const seq = ++fetchSeqRef.current;
     setProvSaved(false);
-    setFetchingModels(true);
     setFetchStatus(null);
-    try {
-      await upsertProvider(providerDraft);
-      if (fetchSeqRef.current !== seq || selectedProviderIdRef.current !== targetProvId) return;
-      const res = await fetchProviderModels({
-        providerId: targetProvId,
+    const pending = upsertProvider(providerDraft).then(() =>
+      fetchProviderModels({
+        providerId: id,
         protocol: providerDraft.protocol,
         baseUrl: providerDraft.baseUrl,
         apiKey: providerDraft.apiKey,
         existingModels: providerDraft.models,
-      });
-      if (fetchSeqRef.current !== seq || selectedProviderIdRef.current !== targetProvId) {
-        return;
-      }
-      if (res.ok) {
-        setProvModels(res.models);
-        setFetchStatus({
-          ok: true,
-          msg: isZh
-            ? `已拉取 ${res.models.length} 个模型 (${res.latencyMs}ms)`
-            : `Loaded ${res.models.length} models (${res.latencyMs}ms)`,
-        });
-      } else {
-        setFetchStatus({
-          ok: false,
-          msg: res.error || (isZh ? "拉取失败" : "Failed to fetch models"),
-        });
-      }
-    } catch (err) {
-      if (fetchSeqRef.current === seq && selectedProviderIdRef.current === targetProvId) {
-        setFetchStatus({
-          ok: false,
-          msg: err instanceof Error ? err.message : String(err),
-        });
-      }
-    } finally {
-      if (fetchSeqRef.current === seq) {
-        setFetchingModels(false);
-      }
-    }
+      })
+    );
+    pendingModelLists.set(id, pending);
+    await watchModelList(pending, seq);
+    if (pendingModelLists.get(id) === pending) pendingModelLists.delete(id);
   };
 
   const handleAddManualModel = async () => {
@@ -829,7 +869,7 @@ export const SettingsModal: React.FC = () => {
                         <select
                           aria-label={isZh ? "接口协议" : "Protocol"}
                           value={provProtocol}
-                          onChange={(e) => setProvProtocol(e.target.value as LlmProvider)}
+                          onChange={(e) => { invalidateModelList(); setProvProtocol(e.target.value as LlmProvider); }}
                           className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-1.5 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
                         >
                           {(Object.keys(PROTOCOL_LABELS) as LlmProvider[]).map((k) => (
@@ -848,7 +888,7 @@ export const SettingsModal: React.FC = () => {
                       <input
                         aria-label="API Base URL"
                         value={provBaseUrl}
-                        onChange={(e) => setProvBaseUrl(e.target.value)}
+                        onChange={(e) => { invalidateModelList(); setProvBaseUrl(e.target.value); }}
                         placeholder="https://api.openai.com/v1"
                         className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
                       />
@@ -868,7 +908,7 @@ export const SettingsModal: React.FC = () => {
                           aria-label="API Key"
                           type={showApiKey ? "text" : "password"}
                           value={provApiKey}
-                          onChange={(e) => setProvApiKey(e.target.value)}
+                          onChange={(e) => { invalidateModelList(); setProvApiKey(e.target.value); }}
                           placeholder={provProtocol === "ollama" ? "" : "sk-..."}
                           className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
                         />
@@ -943,9 +983,17 @@ export const SettingsModal: React.FC = () => {
                       </div>
                     </div>
 
+                    {fetchingModels && (
+                      <div role="status" className="text-[11.5px] text-[var(--text-secondary)]">
+                        {isZh
+                          ? "正在拉取模型，网络暂时不可用时会自动重试。可关闭设置，稍后回来查看。"
+                          : "Fetching models. Temporary failures will retry automatically. You can close Settings and return later."}
+                      </div>
+                    )}
                     {fetchStatus && (
                       <div
-                        className={`rounded-lg px-3 py-2 text-[11.5px] ${
+                        role={fetchStatus.ok ? "status" : "alert"}
+                        className={`rounded-lg px-3 py-2 text-[11.5px] [overflow-wrap:anywhere] ${
                           fetchStatus.ok
                             ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
                             : "bg-rose-500/10 text-rose-700 dark:text-rose-300"

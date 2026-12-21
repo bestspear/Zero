@@ -4,6 +4,7 @@ import { replyArtifactId, responseText, useAppStore, useI18n } from "../../store
 import type { AssistantMessage, UserMessage } from "../../types/agent";
 import { AttachmentImageThumb, isImageFilePath } from "../AttachmentThumbnail";
 import { AssistantBlockRenderer } from "../TimelineBlocks";
+import { InterruptedText, ModelRetryNotice } from "./ModelRetryNotice";
 import { useCopyText } from "../useCopyText";
 
 export const UserTurn: React.FC<{ msg: UserMessage; workspacePath: string }> = React.memo(({ msg, workspacePath }) => {
@@ -106,15 +107,19 @@ export const AssistantTurn: React.FC<{
   const fullText = responseText(msg);
   const zh = useAppStore((s) => s.locale === "zh-CN");
   const saveResponse = useAppStore((s) => s.saveResponseArtifact);
+  const openSettingsTab = useAppStore(s => s.openSettingsTab);
   const saved = useAppStore((s) => Boolean(s.artifacts[replyArtifactId(conversationId, msg.id)]));
 
   const { copy: handleCopy, copied, failed } = useCopyText(fullText);
 
   const isMsgActivelyStreaming = conversationRunning && msg.status === "streaming";
+  const retry = useAppStore(s => isMsgActivelyStreaming
+    ? s.conversations.find(c => c.id === conversationId && c.activeRunId === msg.runId)?.liveRetry
+    : undefined);
 
   return (
     <div className="group w-full min-w-0" data-assistant-turn={msg.status}>
-      {msg.blocks.length === 0 && isMsgActivelyStreaming && (
+      {msg.blocks.length === 0 && isMsgActivelyStreaming && !retry && (
         <div role="status" className="thinking-shimmer w-fit py-1 text-[12.5px]">{t.chat.preparing}</div>
       )}
       {msg.blocks.map((block) => (
@@ -125,6 +130,10 @@ export const AssistantTurn: React.FC<{
           isRunning={isMsgActivelyStreaming}
         />
       ))}
+      {retry && <ModelRetryNotice retry={retry} />}
+      {msg.interruptedText && (msg.status === "error" || msg.status === "cancelled") && (
+        <InterruptedText text={msg.interruptedText} />
+      )}
       {msg.status === "cancelled" && (
         <div className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)]">
           {t.chat.stoppedByUser}
@@ -133,7 +142,15 @@ export const AssistantTurn: React.FC<{
       {msg.status === "error" && (
         <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-[12.5px] text-rose-700 dark:text-rose-300">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500 dark:text-rose-400" />
-          <span>{msg.errorMessage || t.chat.genericError}</span>
+          <div className="min-w-0 [overflow-wrap:anywhere]">
+            <span>{msg.errorMessage || t.chat.genericError}</span>
+            {msg.modelFailure && (
+              <button type="button" onClick={() => openSettingsTab("providers")}
+                className="ml-2 inline-flex whitespace-nowrap font-medium underline underline-offset-2">
+                {zh ? "检查模型设置" : "Check model settings"}
+              </button>
+            )}
+          </div>
         </div>
       )}
       {msg.status === "done" && fullText.trim() && (

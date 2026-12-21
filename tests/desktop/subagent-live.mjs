@@ -31,6 +31,11 @@ await desktop(async ({ page }) => {
   assert.ok(fail > 0 && takeover > fail, JSON.stringify(actions));
   await page.locator("[data-subagent-failure]").filter({ hasText: "样本缺失" }).waitFor();
   const chat = page.getByRole("region", { name: "对话记录" });
-  await chat.getByText(/子任务失败，已接管_7419/).last().waitFor();
+  // The provider can omit the separator before the digits. Require the
+  // complete answer in the finished assistant turn and verify the actual
+  // parent tool sequence independently of the model's punctuation.
+  assert.deepEqual(actions.filter(e => !e.child && e.type === "tool_started").map(e => e.name), ["subagent", "fs"]);
+  await chat.locator('[data-assistant-turn="done"]')
+    .getByText(/^子任务失败[，,]\s*已接管[_\s]*7419[。.]?$/).last().waitFor();
   console.log("PASS real Qwen subagent reports failed plan and parent takes over with fs.read");
 });
