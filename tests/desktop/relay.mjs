@@ -34,7 +34,7 @@ export async function withRelay(run) {
       });
       return;
     }
-    if (req.url === "/page") {
+    if (req.url === "/page" || req.url?.startsWith("/page?")) {
       res.writeHead(200, { "content-type": "text/html" });
       res.end(
         '<title>Zero sample</title><input id="sample"><button onclick="document.title=document.querySelector(\'#sample\').value">Apply</button>'
@@ -70,7 +70,10 @@ export async function withRelay(run) {
       else request.delta("stream" + received.length);
     } else if (reply.error) {
       res
-        .writeHead(400, { "content-type": "application/json" })
+        .writeHead(reply.status ?? 400, {
+          "content-type": "application/json",
+          ...(reply.retryAfter != null ? { "retry-after": String(reply.retryAfter) } : {}),
+        })
         .end(JSON.stringify({ error: { message: reply.error } }));
     } else {
       res.writeHead(200, { "content-type": "application/json" });
@@ -87,7 +90,18 @@ export async function withRelay(run) {
       await eventually(() => received.length >= index, "No request " + index);
       return received[index - 1];
     };
-    await run({ url, received, request, script, stalledPages });
+    const port = server.address().port;
+    const disconnect = async () => {
+      const closed = once(server, "close");
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    };
+    const reconnect = async () => {
+      server.listen(port, "127.0.0.1");
+      await once(server, "listening");
+    };
+    await run({ url, received, request, script, stalledPages, disconnect, reconnect });
     assert.equal(script.length, 0, "Incomplete script");
   } finally {
     server.closeAllConnections();

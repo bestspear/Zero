@@ -166,7 +166,7 @@ await desktop(async ({ page: p, workspace }) => {
   console.log("PASS launcher reports invalid ports and opens local file line numbers as previews");
 });
 
-await withRelay(async ({ url, stalledPages }) => {
+await withRelay(async ({ url, stalledPages, disconnect, reconnect }) => {
   await desktop(async ({ page: p, app }) => {
     const call = (name, args) => p.evaluate(
       ([name, args]) => window.zeroDesktop.browser.executeTool("browser_" + name, args),
@@ -210,8 +210,13 @@ await withRelay(async ({ url, stalledPages }) => {
     }, "headless page did not load");
     await button(p, "抓取画面").click();
     await eventually(async () => (await state()).tabs.some(t => t.lastScreenshot), "thumbnail missing");
+    const loaded = async target => eventually(async () => {
+      const tab = (await state()).tabs.find(t => t.id === tabId);
+      return tab?.url === target && !tab.loading && !tab.navigationError && tab.title === "Zero sample";
+    }, "Page did not load: " + target);
     await navigate(url + "/page?next");
-    await eventually(async () => (await address.inputValue()) === url + "/page?next", "navigation failed");
+    assert.equal((await state()).tabs.some(t => t.lastScreenshot), false, "stale thumbnail during navigation");
+    await loaded(url + "/page?next");
     assert.equal((await state()).tabs.some(t => t.lastScreenshot), false);
     console.log("PASS user-created headless tab is selected and navigating clears the old screenshot");
 
@@ -222,14 +227,25 @@ await withRelay(async ({ url, stalledPages }) => {
     await error.filter({ hasText: "ERR_TIMED_OUT" }).waitFor();
     await navigate(url + "/page");
     await error.waitFor({ state: "hidden" });
-    await eventually(async () => (await address.inputValue()) === url + "/page", "recovery failed");
+    await loaded(url + "/page");
     await navigate(url + "/hold");
     await eventually(() => stalledPages.length === 2, "stalled page was not opened");
     await navigate(url + "/page?replacement");
     await eventually(() => stalledPages[1].closed, "replacement did not cancel the previous request");
-    await eventually(async () => (await address.inputValue()) === url + "/page?replacement", "replacement lost");
+    await loaded(url + "/page?replacement");
     assert.equal(await error.count(), 0);
     console.log("PASS browser timeout fails, closes the stalled request and supports retry or immediate replacement");
+
+    await disconnect();
+    await navigate(url + "/page?offline");
+    await error.filter({ hasText: "ERR_CONNECTION_REFUSED" }).waitFor();
+    assert.equal(await address.inputValue(), url + "/page?offline");
+    assert.equal(await address.getAttribute("aria-invalid"), "false");
+    await reconnect();
+    await address.press("Enter");
+    await loaded(url + "/page?offline");
+    await error.waitFor({ state: "hidden" });
+    console.log("PASS an unreachable site keeps the valid URL editable and retries on Enter after restart");
 
     await app.evaluate(({ BrowserWindow }) => {
       BrowserWindow.getAllWindows().find(w => w.isVisible()).setSize(960, 680);

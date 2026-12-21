@@ -1085,6 +1085,12 @@ export class BrowserEngine {
     const owner = new AbortController();
     tab.navigation = owner;
     previous?.abort();
+    // Invalidate the old page as soon as a navigation is accepted. Debugger
+    // setup can yield before Chromium fires did-start-navigation.
+    tab.pageRevision++;
+    tab.lastScreenshot = undefined;
+    tab.navigationError = undefined;
+    this.emitState();
     const request = signal ? AbortSignal.any([signal, owner.signal]) : owner.signal;
 
     try {
@@ -1149,6 +1155,12 @@ export class BrowserEngine {
           finish(err);
         }
       });
+    } catch (error) {
+      if (tab.navigation === owner && !request.aborted && !wc.isDestroyed() && !tab.navigationError) {
+        tab.navigationError = String(error).match(/ERR_[A-Z_]+/)?.[0] ?? "ERR_FAILED";
+        this.emitState();
+      }
+      throw error;
     } finally {
       if (tab.navigation === owner) tab.navigation = undefined;
     }
@@ -1232,7 +1244,7 @@ export class BrowserEngine {
 
     const dataUrl = `data:image/${format};base64,${buf.toString("base64")}`;
     // Only cache small JPEG thumbnail previews for headless tabs without double-capturing
-    if (tab.mode === "headless" && tab.pageRevision === revision && !tab.loading) {
+    if (tab.mode === "headless" && tab.pageRevision === revision && !tab.loading && !tab.navigation) {
       try {
         const previewImg = capturedImage ?? nativeImage.createFromBuffer(buf);
         if (!previewImg.isEmpty()) {

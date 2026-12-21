@@ -236,14 +236,11 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
     } catch (error) {
       // Keep an invalid address editable. Load errors are tracked per tab by Chromium.
       if (attempt !== navigationAttempt.current) return;
-      const state = useAppStore.getState().browserState;
-      if (!String(error).includes("Invalid browser URL") &&
-          state.tabs.find((tab) => tab.id === activeTab?.id)?.navigationError) {
-        setAddressFocused(false);
-      } else {
-        setAddressDraft(target);
-        setInvalidAddress(true);
-      }
+      // The IPC rejection and Chromium's state event can arrive in either
+      // order. A failed connection is still a valid URL and can be retried.
+      if (String(error).includes("AbortError")) return;
+      setAddressDraft(target);
+      setInvalidAddress(String(error).includes("Invalid browser URL"));
     }
   };
 
