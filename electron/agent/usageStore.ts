@@ -192,8 +192,9 @@ export function computeRecordCostUsd(
 ): number {
   const prompt = Math.max(0, tokens.promptTokens || 0);
   const cached = Math.min(prompt, Math.max(0, tokens.cachedPromptTokens || 0));
-  const uncachedPrompt = Math.max(0, prompt - cached);
-  const cacheWrite = Math.max(0, tokens.cacheWriteTokens || 0);
+  // The provider adapters already include cache reads and writes in promptTokens.
+  const cacheWrite = Math.min(prompt - cached, Math.max(0, tokens.cacheWriteTokens || 0));
+  const uncachedPrompt = prompt - cached - cacheWrite;
   const completion = Math.max(0, tokens.completionTokens || 0);
 
   // Anthropic cache creation is billed at 1.25x base input rate when explicitly reported
@@ -265,8 +266,9 @@ function formatLocalDateKey(ts: number): string {
   return `${y}-${m}-${day}`;
 }
 
-function startOfLocalDay(now: number): number {
+function startOfLocalDay(now: number, daysAgo = 0): number {
   const d = new Date(now);
+  d.setDate(d.getDate() - daysAgo);
   d.setHours(0, 0, 0, 0);
   return d.getTime();
 }
@@ -280,8 +282,8 @@ function startOfLocalMonth(now: number): number {
 
 function cutoffForRange(range: UsageTimeRange, now: number): number {
   if (range === "today") return startOfLocalDay(now);
-  if (range === "7d") return startOfLocalDay(now) - 6 * 24 * 60 * 60 * 1000;
-  if (range === "30d") return startOfLocalDay(now) - 29 * 24 * 60 * 60 * 1000;
+  if (range === "7d") return startOfLocalDay(now, 6);
+  if (range === "30d") return startOfLocalDay(now, 29);
   return 0;
 }
 
@@ -463,7 +465,8 @@ export class UsageStore {
           await fsp.unlink(tmpPath).catch(() => {});
           return;
         }
-        await fsp.rename(tmpPath, this.filePath);
+        // Commit in the same turn as the version check so an older write cannot undo Clear.
+        fs.renameSync(tmpPath, this.filePath);
       } catch {
         if (this.writeVersion === version) this.dirty = true;
         await fsp.unlink(tmpPath).catch(() => {});
@@ -493,12 +496,27 @@ export class UsageStore {
     try {
       fs.writeFileSync(tmpPath, this.serialize(), "utf8");
       fs.renameSync(tmpPath, this.filePath);
+      return true;
     } catch {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
       } catch {
         // ignore
       }
+      return false;
+    }
+  }
+
+  renameSession(conversationId: string, title: string) {
+    let changed = false;
+    for (const record of this.records) {
+      if (record.conversationId !== conversationId) continue;
+      record.sessionTitle = title.trim().slice(0, 80);
+      changed = true;
+    }
+    if (changed) {
+      this.persist();
+      this.notify();
     }
   }
 
@@ -510,12 +528,17 @@ export class UsageStore {
   }
 
   updateBillingSettings(patch: Partial<BillingSettings>): BillingSettings {
+    const previous = this.billing;
     this.billing = this.sanitizeBilling({
       ...this.billing,
       ...patch,
       customPricing: patch.customPricing !== undefined ? patch.customPricing : this.billing.customPricing,
     });
-    this.persist();
+    if (!this.flushSync()) {
+      this.billing = previous;
+      this.persist();
+      throw new Error("Failed to save billing settings");
+    }
     this.notify();
     return this.getBillingSettings();
   }
@@ -536,26 +559,16 @@ export class UsageStore {
     const filtered = this.billing.customPricing.filter(
       (r) => r.modelPattern.trim().toLowerCase() !== keyLower
     );
-    this.billing = this.sanitizeBilling({
-      ...this.billing,
-      customPricing: [nextRule, ...filtered],
-    });
-    this.persist();
-    this.notify();
-    return this.getBillingSettings();
+    return this.updateBillingSettings({ customPricing: [nextRule, ...filtered] });
   }
 
   deleteModelPricing(modelPattern: string): BillingSettings {
     const keyLower = (modelPattern || "").trim().toLowerCase();
-    this.billing = this.sanitizeBilling({
-      ...this.billing,
+    return this.updateBillingSettings({
       customPricing: this.billing.customPricing.filter(
         (r) => r.modelPattern.trim().toLowerCase() !== keyLower
       ),
     });
-    this.persist();
-    this.notify();
-    return this.getBillingSettings();
   }
 
   record(input: RecordUsageInput): UsageRecord {
@@ -613,7 +626,7 @@ export class UsageStore {
   }
 
   clear(conversationId?: string): { removed: number } {
-    const before = this.records.length;
+    const previous = this.records;
     if (conversationId) {
       this.records = this.records.filter(
         (r) => r.conversationId !== conversationId && r.sessionId !== conversationId
@@ -621,15 +634,19 @@ export class UsageStore {
     } else {
       this.records = [];
     }
-    const removed = before - this.records.length;
+    const removed = previous.length - this.records.length;
     if (removed > 0) {
-      this.flushSync();
+      if (!this.flushSync()) {
+        this.records = previous;
+        this.persist();
+        throw new Error("Failed to clear usage history");
+      }
       this.notify();
     }
     return { removed };
   }
 
-  getSnapshot(range: UsageTimeRange = "30d", now = Date.now()): UsageSnapshot {
+  getSnapshot(range: UsageTimeRange = "30d", now = Date.now(), detailLimit = 60): UsageSnapshot {
     const cutoff = cutoffForRange(range, now);
     const todayCutoff = startOfLocalDay(now);
     const monthCutoff = startOfLocalMonth(now);
@@ -649,9 +666,8 @@ export class UsageStore {
 
     // Prepare continuous 14-day series buckets (ending today)
     const dayMap = new Map<string, DailyUsagePoint>();
-    const todayStart = startOfLocalDay(now);
     for (let i = 13; i >= 0; i--) {
-      const key = formatLocalDateKey(todayStart - i * 24 * 60 * 60 * 1000);
+      const key = formatLocalDateKey(startOfLocalDay(now, i));
       dayMap.set(key, {
         date: key,
         requests: 0,
@@ -782,51 +798,47 @@ export class UsageStore {
         compaction: finalizeBucket(byRole.compaction),
       },
       dailySeries,
-      recentRecords: inRangeRecords.slice(-60).reverse(),
+      recentRecords: inRangeRecords.slice(-detailLimit).reverse(),
       sessionTotals,
       builtinPricingCount: BUILTIN_MODEL_PRICING.length,
     };
   }
 
   exportReport(format: "json" | "csv", range: UsageTimeRange = "all"): string {
-    const snap = this.getSnapshot(range);
-    if (format === "json") {
-      return JSON.stringify(snap, null, 2);
-    }
-    const cutoff = cutoffForRange(range, Date.now());
-    const rows = this.records
-      .filter((r) => r.timestamp >= cutoff)
-      .map((rawRec) => {
-        const p = resolveModelPricing(rawRec.provider, rawRec.model, this.billing.customPricing);
-        const costUsd = computeRecordCostUsd(rawRec, p);
-        const costCny = Number((costUsd * this.billing.usdToCnyRate).toFixed(6));
-        return [
-          new Date(rawRec.timestamp).toISOString(),
-          rawRec.id,
-          rawRec.conversationId,
-          rawRec.sessionTitle || "",
-          rawRec.role,
-          rawRec.providerName,
-          rawRec.model,
-          rawRec.status,
-          rawRec.promptTokens,
-          rawRec.cachedPromptTokens,
-          rawRec.completionTokens,
-          rawRec.totalTokens,
-          rawRec.estimated ? "true" : "false",
-          rawRec.requestBytes,
-          rawRec.responseBytes,
-          rawRec.totalBytes,
-          rawRec.latencyMs,
-          rawRec.retryCount,
-          costUsd.toFixed(6),
-          costCny.toFixed(6),
-          p.source,
-          rawRec.errorMessage || "",
-        ]
-          .map(csvEscape)
-          .join(",");
-      });
+    // Keep live IPC snapshots small, but export the entire selected range in both formats.
+    const snap = this.getSnapshot(range, Date.now(), MAX_RETAINED_RECORDS);
+    if (format === "json") return JSON.stringify(snap, null, 2);
+    const rows = snap.recentRecords.reverse().map((rawRec) => {
+      const costUsd = rawRec.costUsd;
+      const costCny = Number((costUsd * this.billing.usdToCnyRate).toFixed(6));
+      return [
+        new Date(rawRec.timestamp).toISOString(),
+        rawRec.id,
+        rawRec.conversationId,
+        rawRec.sessionTitle || "",
+        rawRec.role,
+        rawRec.providerName,
+        rawRec.model,
+        rawRec.status,
+        rawRec.promptTokens,
+        rawRec.cachedPromptTokens,
+        rawRec.completionTokens,
+        rawRec.totalTokens,
+        rawRec.estimated ? "true" : "false",
+        rawRec.requestBytes,
+        rawRec.responseBytes,
+        rawRec.totalBytes,
+        rawRec.latencyMs,
+        rawRec.retryCount,
+        costUsd.toFixed(6),
+        costCny.toFixed(6),
+        rawRec.pricingSource,
+        rawRec.errorMessage || "",
+        rawRec.cacheWriteTokens || 0,
+      ]
+        .map(csvEscape)
+        .join(",");
+    });
 
     const header = [
       "timestamp",
@@ -851,6 +863,7 @@ export class UsageStore {
       "costCny",
       "pricingSource",
       "errorMessage",
+      "cacheWriteTokens",
     ].join(",");
 
     return [header, ...rows].join("\n");

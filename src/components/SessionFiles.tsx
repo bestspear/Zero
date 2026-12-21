@@ -1,3 +1,4 @@
+import { useCopyText } from "./useCopyText";
 import { useState } from "react";
 import {
   AlertCircle,
@@ -79,16 +80,7 @@ function ArtifactDocumentView({ doc, root }: { doc: ArtifactDocument; root: stri
   // A saved reply often starts with its own Markdown heading.
   const firstLine = doc.content.split("\n", 1)[0].trim();
   const repeatedTitle = /^#{1,6}\s+/.test(firstLine) && firstLine.replace(/^#{1,6}\s+/, "") === doc.title;
-  const [copy, setCopy] = useState<"idle" | "done" | "failed">("idle");
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(doc.content);
-      setCopy("done");
-    } catch {
-      setCopy("failed");
-    }
-    setTimeout(() => setCopy("idle"), 1600);
-  };
+  const { copy: handleCopy, copied, failed } = useCopyText(doc.content);
   return (
     <section aria-label={zh ? "产物详情" : "Artifact details"} className="flex h-full min-w-0 flex-col">
       <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-2 text-[var(--text-secondary)]">
@@ -108,7 +100,7 @@ function ArtifactDocumentView({ doc, root }: { doc: ArtifactDocument; root: stri
           onClick={handleCopy}
           className="rounded p-1 hover:bg-[var(--bg-hover)]"
         >
-          {copy === "done" ? <Check size={15} /> : <Copy size={15} />}
+          {copied ? <Check size={15} /> : <Copy size={15} />}
         </button>
       </div>
       <div className="min-h-0 flex-1 overflow-auto px-5 py-5">
@@ -132,7 +124,7 @@ function ArtifactDocumentView({ doc, root }: { doc: ArtifactDocument; root: stri
               </p>
             )}
           </div>
-          {copy === "failed" && (
+          {failed && (
             <p role="alert">{zh ? "复制失败，请检查剪贴板权限。" : "Check clipboard permissions."}</p>
           )}
           {doc.requestFeedback && (
@@ -344,14 +336,13 @@ function FileIndex({ files, preview = false }: { files: Files; preview?: boolean
     .filter((group) => group.count);
   const current = groups.length > 2 && groups.some((group) => group.id === filter) ? filter : "all";
   const search = query.trim().toLocaleLowerCase();
-  const visible = ready.filter(
-    (item) =>
-      (current === "all" || fileGroup(item) === current) &&
-      (!search ||
-        [item.name, item.filePath, item.sourceLabel].some((label) =>
-          label?.toLocaleLowerCase().includes(search)
-        ))
-  );
+  const matches = (item: SessionFile) =>
+    (current === "all" || fileGroup(item) === current) &&
+    (!search || [item.name, item.filePath, item.sourceLabel].some((label) =>
+      label?.toLocaleLowerCase().includes(search)
+    ));
+  const visible = ready.filter(matches);
+  const missing = unavailable.filter(matches);
   const row = (item: SessionFile | UnavailableFile) => <FileRow key={item.id} root={root} item={item} />;
   return (
     <section aria-label={preview ? (zh ? "会话文件" : "Session files") : t.sidePane.tabs.artifacts}>
@@ -361,7 +352,7 @@ function FileIndex({ files, preview = false }: { files: Files; preview?: boolean
         </span>
         <RefreshFiles files={files} />
       </div>
-      {!preview && (ready.length > 5 || query) && (
+      {!preview && (ready.length + unavailable.length > 5 || query) && (
         <label className="mx-2 mb-2 flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] px-2 py-1.5 text-[var(--text-muted)] focus-within:border-[var(--border-focus)]">
           <Search size={14} />
           <input
@@ -389,12 +380,12 @@ function FileIndex({ files, preview = false }: { files: Files; preview?: boolean
         </div>
       )}
       {visible.map(row)}
-      {!!ready.length && !visible.length && (
+      {(!!ready.length || !!search) && !visible.length && !missing.length && (
         <p className="px-2 py-6 text-center text-xs text-[var(--text-muted)]">
           {zh ? "没有匹配的产物" : "No matching artifacts"}
         </p>
       )}
-      {!ready.length && (
+      {!ready.length && !search && (
         <div className="flex flex-col items-center gap-2 px-4 py-8 text-center text-[12px] text-[var(--text-muted)]">
           {!checking && <Package size={22} className="opacity-60" />}
           {checking
@@ -412,12 +403,12 @@ function FileIndex({ files, preview = false }: { files: Files; preview?: boolean
                 : t.sidePane.artifacts.emptyTitle}
         </div>
       )}
-      {!!unavailable.length && (
-        <details className="mt-2 border-t border-[var(--border-subtle)] pt-2">
+      {!!missing.length && (
+        <details key={search} open={!!search} className="mt-2 border-t border-[var(--border-subtle)] pt-2">
           <summary className="cursor-pointer px-2 py-1.5 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]">
-            {zh ? "不可用的文件引用" : "Unavailable references"} ({unavailable.length})
+            {zh ? "不可用的文件引用" : "Unavailable references"} ({missing.length})
           </summary>
-          {unavailable.map(row)}
+          {missing.map(row)}
         </details>
       )}
     </section>

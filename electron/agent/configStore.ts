@@ -218,6 +218,9 @@ export class ConfigStore {
             ? raw.fullAccess
             : DEFAULT_AGENT_CONFIG.fullAccess,
         hardConstraints: (() => {
+          // A saved empty list explicitly clears the pinned rules. Only a missing
+          // or invalid legacy list needs the built-in defaults.
+          if (Array.isArray(raw.hardConstraints) && raw.hardConstraints.length === 0) return [];
           const filtered = Array.isArray(raw.hardConstraints)
             ? raw.hardConstraints
                 .map((s) => String(s).trim())

@@ -11,6 +11,7 @@ import { fetchProviderModels } from "./agent/providerFetcher";
 import { SessionStore } from "./agent/sessionStore";
 import { SKILL_LAYER1_THRESHOLD, SkillStore } from "./agent/skillStore";
 import { TaskManager } from "./agent/taskManager";
+import { finishPendingProcessTerminations } from "./agent/processTree";
 import { UsageStore } from "./agent/usageStore";
 import type {
   AgentConfig,
@@ -125,15 +126,50 @@ export class AgentBridge {
     for (const timer of this.callbackWakeups.values()) clearTimeout(timer);
     this.callbackWakeups.clear();
     this.rejectAllPendingApprovals();
+    const detached = this.taskManager.listDetachedWork();
     this.loopEngine.prepareShutdown();
+    for (const task of detached) {
+      let owner = this.sessionStore.get(task.callbackSessionId);
+      const seen = new Set<string>();
+      while (owner?.role === "subagent" && owner.parentSessionId && !seen.has(owner.id)) {
+        seen.add(owner.id);
+        owner = this.sessionStore.get(owner.parentSessionId);
+      }
+      if (owner?.role !== "primary" || owner.status === "paused" || owner.status === "cancelled" ||
+          owner.stopReason === "user_paused") continue;
+      // A finished foreground turn must not auto-execute a potentially
+      // non-idempotent command on restart. Offer a visible manual recovery.
+      if (owner.status === "idle" || owner.status === "completed") {
+        owner.status = "failed";
+        owner.stopReason = "error";
+      }
+      const en = owner.lastRunConfig?.locale === "en-US";
+      const label = task.kind === "mcp" ? "MCP" : en ? "Background command" : "后台命令";
+      const summary = en ? label + " interrupted on exit. Check progress before retrying."
+        : "应用退出时" + label + "中断，请先检查进度再决定是否重试。";
+      this.sessionStore.enqueueCallback(owner.id, {
+        id: "cb-interrupted-" + task.id, taskId: task.id, kind: task.kind,
+        targetSessionId: owner.id, label: task.label, summary,
+        status: "failed", createdAt: Date.now(),
+        payload: {
+          taskId: task.id, interruptedByShutdown: true, originalParentSessionId: task.callbackSessionId,
+          error: "No final result. Inspect existing work before retrying. Do not automatically rerun.",
+        },
+      });
+    }
+    if (detached.length) this.sessionStore.flushSync();
     this.usageStore.flushSync();
   }
 
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
-    this.prepareShutdown();
-    this.mcpManager.disposeAll();
+    try {
+      this.prepareShutdown();
+      this.mcpManager.disposeAll();
+    } finally {
+      finishPendingProcessTerminations();
+    }
   }
 
   private emit(payload: Record<string, unknown>) {
@@ -165,9 +201,19 @@ export class AgentBridge {
   attachRenderer() {
     const snapshot = this.reconnect ?? { activeRuns: this.listActiveRuns(), events: [] };
     this.reconnect = null;
+    // Auto-resumed sessions replay their own callbacks. Idle conversations
+    // need their interruption notice before a user decides whether to resume.
+    const notices = this.listResumableSessions().filter(s => !s.canAutoResume).flatMap(s =>
+      (this.sessionStore.get(s.id)?.pendingCallbacks ?? [])
+        .filter(cb => cb.payload?.interruptedByShutdown)
+        .map(callback => ({
+          type: "callback_received", runId: "cb-ev-" + callback.id, conversationId: s.id,
+          timestamp: callback.createdAt, callback,
+        }))
+    );
     return {
       activeRuns: snapshot.activeRuns,
-      events: [...snapshot.events, ...Array.from(this.pendingApprovals.values(), item => item.event)],
+      events: [...snapshot.events, ...notices, ...Array.from(this.pendingApprovals.values(), item => item.event)],
     };
   }
 
@@ -240,6 +286,12 @@ export class AgentBridge {
 
   listActiveRuns() {
     return this.loopEngine.listActiveRuns();
+  }
+
+  renameSession(conversationId: string, title: string) {
+    if (!this.sessionStore.renameSession(conversationId, title)) return;
+    this.usageStore.renameSession(conversationId, title);
+    this.notifyResumableChanged();
   }
 
   deleteSession(conversationId: string): { deletedIds: string[] } {
@@ -442,6 +494,7 @@ export class AgentBridge {
     payload: {
       id: string;
       prompt: string;
+      mode?: "planning" | "auto" | "fast";
       attachments?: Array<{ id?: string; name: string; path: string; kind: string; mimeType?: string }>;
     }
   ): { ok: boolean; mode: "interjected" | "run_now" } {
@@ -454,6 +507,7 @@ export class AgentBridge {
       }
       this.sessionStore.enqueueInterjection(conversationId, {
         id: payload.id,
+        mode: payload.mode,
         prompt: payload.prompt,
         attachments: payload.attachments,
         createdAt: Date.now(),
@@ -525,7 +579,7 @@ export class AgentBridge {
       if (visited.has(target.id) || target.status === "paused" || target.status === "cancelled" ||
           target.status === "interrupted" || target.stopReason === "user_paused") return;
       if (target.role === "primary" || this.loopEngine.isSessionRunning(target.id)) break;
-      if (envelope.kind !== "subagent" || envelope.status === "checkpoint" || !target.parentSessionId) return;
+      if (envelope.status === "checkpoint" || !target.parentSessionId) return;
       visited.add(target.id);
       target = this.sessionStore.get(target.parentSessionId);
     }
@@ -536,7 +590,9 @@ export class AgentBridge {
         targetSessionId: target.id,
         payload: { ...envelope.payload, originalParentSessionId: envelope.targetSessionId },
       };
-      if (envelope.status === "failed") this.taskManager.notifySubagentFailure(target.id, envelope.taskId);
+      if (envelope.kind === "subagent" && envelope.status === "failed") {
+        this.taskManager.notifySubagentFailure(target.id, envelope.taskId);
+      }
     }
 
     if (!this.sessionStore.enqueueCallback(target.id, envelope)) return;

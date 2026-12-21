@@ -17,6 +17,7 @@ export interface BrowserTabState {
   canGoBack: boolean;
   canGoForward: boolean;
   lastScreenshot?: string;
+  navigationError?: string;
   createdAt: number;
 }
 

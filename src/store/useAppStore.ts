@@ -82,7 +82,7 @@ const cancelledRunIds = new Set<string>();
 const cancellingConversationIds = new Set<string>();
 const resumingConversationIds = new Set<string>();
 const cancelledInterjectionIds = new Set<string>();
-let activeModelUpdateSeq = 0;
+const pendingModelUpdates = new Map<string, Promise<boolean>>();
 let taskRefreshSeq = 0;
 let modelWindowWrite = Promise.resolve();
 function markInterjectionCancelled(interjectionId: string) {
@@ -175,11 +175,18 @@ function joinCallbackNotes(messages: Conversation["messages"], runId: string) {
 }
 
 function isBrokenFrontendWorkspacePath(p: string | undefined): boolean {
-  if (!p || !p.trim()) return true;
+  if (typeof p !== "string" || !p.trim()) return true;
   const trimmed = p.trim();
   if (trimmed === "~/zero-workspace" || trimmed === "/" || trimmed === "\\") return true;
   if (trimmed.includes(".app/Contents")) return true;
   return false;
+}
+
+// Launching Zero from another directory may change the default for new chats.
+// A previous chat's file tree and @ search must follow its actual Agent workspace.
+function workspaceFor(project: Project, conv?: Conversation): WorkspaceInfo {
+  const path = conv?.workspacePath;
+  return { name: project.name, path: path && !isBrokenFrontendWorkspacePath(path) ? path : project.path };
 }
 
 const VALID_STEP_STATUSES = new Set<StepItem["status"]>([
@@ -754,6 +761,11 @@ function applyConfigSnapshot(state: AppState, config: AgentConfig) {
   if ((state.agentConfig?.revision ?? 0) > (config.revision ?? 0)) return {};
   return {
     agentConfig: config,
+    // Disabling the default can select a fallback. Re-enabling that old
+    // option later must not silently switch new chats back to it.
+    lastSelectedModel: config.activeProviderId && config.activeModelId
+      ? { providerId: config.activeProviderId, modelId: config.activeModelId }
+      : null,
     contextByConversation: syncContextWindowOnBreakdowns(
       state.conversations, config, state.contextByConversation
     ),
@@ -1050,6 +1062,8 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
             typeof c.title === "string" && c.title.trim()
               ? c.title
               : TRANSLATIONS[locale].store.newConversationTitle,
+          titleIsCustom: c.titleIsCustom === true || (cleanMessages.length === 0 && Boolean(c.title) &&
+            !Object.values(TRANSLATIONS).some(t => t.store.newConversationTitle === c.title)),
           workspacePath,
           pinned: Boolean(c.pinned),
           createdAt: safeCreatedAt,
@@ -1315,7 +1329,7 @@ interface AppState {
   updateAgentConfig: (patch: Partial<AgentConfig>) => Promise<void>;
   upsertProvider: (provider: ProviderConfig) => Promise<void>;
   deleteProvider: (providerId: string) => Promise<void>;
-  setActiveModel: (providerId: string, modelId: string) => Promise<void>;
+  setActiveModel: (providerId: string, modelId: string, pinTo?: string) => Promise<void>;
   setConversationModel: (
     conversationId: string,
     providerId: string,
@@ -1513,10 +1527,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   defaultWorkspacePath: initialDefaultPath,
   projects: persisted.projects,
   activeProjectId: initialActiveProject.id,
-  workspace: {
-    name: initialActiveProject.name,
-    path: initialActiveProject.path,
-  },
+  workspace: workspaceFor(initialActiveProject, persisted.conversations.find(c => c.id === persisted.activeConversationId)),
   dirCache: {},
   directoryErrors: {},
   expandedDirs: {},
@@ -1581,7 +1592,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         defaultWorkspacePath: ws.path,
         projects: updatedProjects,
         conversations: updatedConversations,
-        workspace: { name: activeProj.name, path: activeProj.path },
+        workspace: workspaceFor(activeProj, updatedConversations.find(c => c.id === state.activeConversationId)),
       };
     });
     await get().loadDir("");
@@ -1893,75 +1904,41 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => applyConfigSnapshot(s, updated));
   },
 
-  setActiveModel: async (providerId, modelId) => {
-    const seq = ++activeModelUpdateSeq;
-    // Freeze any existing unpinned conversations at their currently displayed model BEFORE changing
-    // the default so existing sessions keep their own model while new sessions inherit the new choice.
-    set((s) => {
-      const prevFallback = resolveNewSessionModel(s.lastSelectedModel, s.agentConfig);
-      return {
-        lastSelectedModel: { providerId, modelId },
-        agentConfig: s.agentConfig
-          ? { ...s.agentConfig, activeProviderId: providerId, activeModelId: modelId }
-          : s.agentConfig,
-        conversations: s.conversations.map((c) =>
-          c.providerId && c.modelId
-            ? c
-            : prevFallback
-              ? { ...c, providerId: prevFallback.providerId, modelId: prevFallback.modelId }
-              : c
-        ),
-      };
+  setActiveModel: async (providerId, modelId, pinTo) => {
+    const owner = pinTo ?? get().activeConversationId;
+    // Wait for the durable selection before showing it or routing a request.
+    // A failed write leaves both the old pin and the user's draft untouched.
+    const write = agentDesktopBridge.setActiveModel(providerId, modelId).then(async (updated) => {
+      if (pendingModelUpdates.get(owner) !== pending) return false;
+      if (updated.activeProviderId !== providerId || updated.activeModelId !== modelId) {
+        throw new Error("The selected model is no longer available");
+      }
+      if (pinTo) await agentDesktopBridge.setSessionModel(pinTo, providerId, modelId);
+      if (pendingModelUpdates.get(owner) !== pending) return false;
+      set((s) => {
+        // Preserve other sessions. A first-run draft has no model yet and
+        // should follow the default the user just chose in settings.
+        const conversations = s.conversations.map((c) => {
+          if (c.id === pinTo) return { ...c, providerId, modelId };
+          if ((c.providerId && c.modelId) || c.messages.length === 0) return c;
+          const frozen = resolveConversationModel(c, s.agentConfig);
+          return frozen ? { ...c, providerId: frozen.providerId, modelId: frozen.modelId } : c;
+        });
+        return { conversations, ...applyConfigSnapshot({ ...s, conversations }, updated) };
+      });
+      return true;
     });
-    const updated = await agentDesktopBridge.setActiveModel(providerId, modelId);
-    if (seq === activeModelUpdateSeq) {
-      set((s) => applyConfigSnapshot(s, updated));
+    const pending: Promise<boolean> = write.catch(() => false);
+    pendingModelUpdates.set(owner, pending);
+    try {
+      await write;
+    } finally {
+      if (pendingModelUpdates.get(owner) === pending) pendingModelUpdates.delete(owner);
     }
   },
 
-  setConversationModel: async (conversationId, providerId, modelId) => {
-    const seq = ++activeModelUpdateSeq;
-    // 1. Freeze any OTHER existing unpinned conversations at their previous model so switching
-    //    this session's model NEVER affects other existing sessions.
-    // 2. Pin `(providerId, modelId)` onto this conversation.
-    // 3. Remember `(providerId, modelId)` as the user's last-selected model so EVERY newly created
-    //    session afterwards defaults to it (persisted across both localStorage and backend config.json).
-    set((s) => {
-      const prevFallback = resolveNewSessionModel(s.lastSelectedModel, s.agentConfig);
-      const nextConfig = s.agentConfig
-        ? { ...s.agentConfig, activeProviderId: providerId, activeModelId: modelId }
-        : s.agentConfig;
-      const nextConvs = s.conversations.map((c) => {
-        if (c.id === conversationId) {
-          return { ...c, providerId, modelId };
-        }
-        if (!c.providerId || !c.modelId) {
-          const frozen = resolveConversationModel(c, s.agentConfig) ?? prevFallback;
-          if (frozen) {
-            return { ...c, providerId: frozen.providerId, modelId: frozen.modelId };
-          }
-        }
-        return c;
-      });
-      return {
-        lastSelectedModel: { providerId, modelId },
-        agentConfig: nextConfig,
-        conversations: nextConvs,
-        contextByConversation: syncContextWindowOnBreakdowns(
-          nextConvs,
-          nextConfig,
-          s.contextByConversation
-        ),
-      };
-    });
-    const [, updatedConfig] = await Promise.all([
-      agentDesktopBridge.setSessionModel(conversationId, providerId, modelId),
-      agentDesktopBridge.setActiveModel(providerId, modelId),
-    ]);
-    if (seq === activeModelUpdateSeq && updatedConfig) {
-      set((s) => applyConfigSnapshot(s, updatedConfig));
-    }
-  },
+  setConversationModel: (conversationId, providerId, modelId) =>
+    get().setActiveModel(providerId, modelId, conversationId),
 
   setModelContextWindow: async (providerId, modelId, contextWindowTokens) => {
     // A provider save replaces its entire model list. Serialize window edits
@@ -2053,12 +2030,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   refreshBrowserSession: async () => {
+    // Session metrics can be slower than tab changes pushed by Chromium.
+    const previous = get().browserState;
     const [state, info] = await Promise.all([
       browserBridge.getState(),
       browserBridge.getSessionInfo(),
     ]);
     set((s) => ({
-      browserState: state ?? s.browserState,
+      browserState: state && s.browserState === previous ? state : s.browserState,
       browserSessionInfo: info ?? s.browserSessionInfo,
     }));
   },
@@ -2092,6 +2071,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       const nextDefaultName = TRANSLATIONS[locale].store.defaultProjectName;
       return {
         locale,
+        conversations: state.conversations.map((c) =>
+          !c.titleIsCustom && !c.messages.length && c.title === TRANSLATIONS[state.locale].store.newConversationTitle
+            ? { ...c, title: TRANSLATIONS[locale].store.newConversationTitle } : c
+        ),
         projects: state.projects.map((p) =>
           p.id === DEFAULT_PROJ_ID ? { ...p, name: nextDefaultName } : p
         ),
@@ -2388,7 +2371,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     const state = get();
     const proj = state.projects.find((p) => p.id === projectId);
     if (!proj) return;
-    const pathChanged = proj.path !== state.workspace.path;
     const currentConv = state.conversations.find((c) => c.id === state.activeConversationId);
     const projectConv =
       currentConv?.projectId === proj.id
@@ -2397,12 +2379,14 @@ export const useAppStore = create<AppState>((set, get) => ({
             .filter((c) => c.projectId === proj.id)
             .sort(compareConversationsByUserInput)[0];
 
+    const workspace = workspaceFor(proj, projectConv);
+    const pathChanged = workspace.path !== state.workspace.path;
     set({
       activeProjectId: proj.id,
       ...(projectConv && projectConv.id !== state.activeConversationId
         ? { activeConversationId: projectConv.id, activeArtifactId: null }
         : {}),
-      workspace: { name: proj.name, path: proj.path },
+      workspace,
       browserFullView: false,
       ...(pathChanged
         ? {
@@ -2519,7 +2503,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       conversations: nextConvs,
       activeConversationId: nextActiveConvId,
       activeProjectId: nextProj.id,
-      workspace: { name: nextProj.name, path: nextProj.path },
+      workspace: workspaceFor(nextProj, nextActiveConv),
       diffsByConversation: nextDiffs,
       contextByConversation: nextCtx,
       resumableSessions: nextResumable,
@@ -2577,11 +2561,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   toggleDir: async (relPath) => {
-    const isExpanded = !!get().expandedDirs[relPath];
+    const isExpanded = get().expandedDirs[relPath] === true;
     set((s) => ({
       expandedDirs: { ...s.expandedDirs, [relPath]: !isExpanded },
     }));
-    if (!isExpanded && !get().dirCache[relPath]) {
+    if (!isExpanded && !Object.hasOwn(get().dirCache, relPath)) {
       await get().loadDir(relPath);
     }
   },
@@ -2654,13 +2638,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!conv) return;
     const proj =
       state.projects.find((p) => p.id === conv.projectId) || state.projects[0];
-    const pathChanged = proj.path !== state.workspace.path;
+    const workspace = workspaceFor(proj, conv);
+    const pathChanged = workspace.path !== state.workspace.path;
 
     set({
       activeConversationId: id,
       activeProjectId: proj.id,
       browserFullView: false,
-      workspace: { name: proj.name, path: proj.path },
+      workspace,
       activeArtifactId: id === state.activeConversationId ? state.activeArtifactId : null,
       ...(pathChanged
         ? {
@@ -2681,9 +2666,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!clean) return;
     set((s) => ({
       conversations: s.conversations.map((c) =>
-        c.id === id ? { ...c, title: clean } : c
+        c.id === id ? { ...c, title: clean, titleIsCustom: true } : c
       ),
     }));
+    // An empty chat has no main-process session yet. Its title travels with the first request.
+    if (typeof window !== "undefined" && get().conversations.find(c => c.id === id)?.messages.length) {
+      void window.zeroDesktop?.agent.renameSession?.(id, clean);
+    }
   },
 
   togglePinConversation: (id) => {
@@ -2796,19 +2785,21 @@ export const useAppStore = create<AppState>((set, get) => ({
             : {}),
         };
       }
-      const nextActive =
-        s.activeConversationId === id ? remaining[0].id : s.activeConversationId;
+      const nextActive = s.activeConversationId === id
+        ? (remaining.filter((c) => c.projectId === target?.projectId).sort(compareConversationsByUserInput)[0] ?? remaining[0]).id
+        : s.activeConversationId;
       const nextConv = remaining.find((c) => c.id === nextActive)!;
       const nextProj =
         s.projects.find((p) => p.id === nextConv.projectId) || s.projects[0];
-      const pathChanged = nextProj.path !== prevPath;
+      const workspace = workspaceFor(nextProj, nextConv);
+      const pathChanged = workspace.path !== prevPath;
       if (pathChanged) shouldReloadDir = true;
       return {
         ...commonPurge,
         conversations: remaining,
         activeConversationId: nextActive,
         activeProjectId: nextProj.id,
-        workspace: { name: nextProj.name, path: nextProj.path },
+        workspace,
         ...(pathChanged
           ? {
               dirCache: {},
@@ -2889,6 +2880,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   sendPrompt: async (promptOverride, options) => {
+    const owner = options?.conversationId ?? get().activeConversationId;
+    const switching = pendingModelUpdates.get(owner);
+    if (switching && get().conversations.find((c) => c.id === owner)?.status === "idle") {
+      const before = composerFor(get(), owner);
+      if (!(await switching) || pendingModelUpdates.has(owner)) return;
+      // Editing the draft or navigating away cancels this deferred Enter.
+      if (composerFor(get(), owner) !== before ||
+          (!options?.conversationId && get().activeConversationId !== owner)) return;
+    }
     const state = get();
     const draft = composerFor(state, options?.conversationId);
     const text = (promptOverride ?? draft.text).trim();
@@ -2940,7 +2940,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     if (!hasUsableModel(conv, state.agentConfig)) {
-      if (conv.id === state.activeConversationId) get().setSettingsOpen(true);
+      if (conv.id === state.activeConversationId) get().openSettingsTab("providers");
       return;
     }
     const runId = makeId("run");
@@ -2952,7 +2952,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? (attachments[0].kind === "image" ? imageTitlePrefix : "") + attachments[0].name
         : conv.title;
     const autoTitle =
-      conv.messages.length === 0
+      conv.messages.length === 0 && !conv.titleIsCustom
         ? (text.replace(/^\/\S+\s*/, "").slice(0, 42) || text.slice(0, 42) || fallbackAttachmentTitle.slice(0, 42))
         : conv.title;
 
@@ -3017,6 +3017,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         runId,
         conversationId: conv.id,
         workspacePath: resolvedWorkspacePath,
+        sessionTitle: autoTitle,
         prompt: text,
         mode: options?.mode ?? draft.mode,
         providerId: resolvedModel?.providerId,
@@ -3097,6 +3098,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       res = await agentDesktopBridge.interjectSession(conv.id, {
         id: item.id,
+        mode: item.mode,
         prompt: item.prompt,
         attachments: stripAttachmentPreviewUrls(item.attachments),
       });
@@ -3226,6 +3228,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   dispatchNextQueuedPrompt: async (conversationId) => {
+    const switching = pendingModelUpdates.get(conversationId);
+    if (switching) {
+      const before = get().queuedMessagesByConversation[conversationId];
+      if (!(await switching) || pendingModelUpdates.has(conversationId) ||
+          get().queuedMessagesByConversation[conversationId] !== before) return;
+    }
     const state = get();
     const conv = state.conversations.find((c) => c.id === conversationId);
     if (!conv || conv.status !== "idle") return;
@@ -3233,7 +3241,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (queue.length === 0) return;
 
     if (!hasUsableModel(conv, state.agentConfig)) {
-      if (conversationId === state.activeConversationId) get().setSettingsOpen(true);
+      if (conversationId === state.activeConversationId) get().openSettingsTab("providers");
       return;
     }
     const [nextItem, ...rest] = queue;
@@ -3335,9 +3343,17 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   resumeActiveSession: async () => {
+    const owner = get().activeConversationId;
+    const switching = pendingModelUpdates.get(owner);
+    if (switching && (!(await switching) || pendingModelUpdates.has(owner) ||
+        get().activeConversationId !== owner)) return;
     const state = get();
     const conv = state.conversations.find((c) => c.id === state.activeConversationId);
     if (!conv || conv.status !== "idle" || !state.resumableSessions[conv.id]) return;
+    if (!hasUsableModel(conv, state.agentConfig)) {
+      get().openSettingsTab("providers");
+      return;
+    }
     if (resumingConversationIds.has(conv.id)) return;
     resumingConversationIds.add(conv.id);
     cancellingConversationIds.delete(conv.id);

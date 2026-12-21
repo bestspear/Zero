@@ -120,6 +120,11 @@ export async function pickWorkspaceFolder(
   return window.zeroDesktop.workspace.pickFolder(defaultPath, title);
 }
 
+// Electron no longer exposes File.path. Only a real OS-backed file has a path.
+export function getDroppedFilePath(file: File): string {
+  return window.zeroDesktop?.workspace?.getDroppedFilePath?.(file) || "";
+}
+
 export async function pickAttachmentFiles(
   defaultPath?: string,
   title = "选择上下文文件"
@@ -459,6 +464,7 @@ export const agentDesktopBridge = {
     payload: {
       id: string;
       prompt: string;
+      mode?: "planning" | "auto" | "fast";
       attachments?: Array<{ id?: string; name: string; path: string; kind: string; mimeType?: string }>;
     }
   ): Promise<{ ok: boolean; mode: "interjected" | "run_now" }> => {

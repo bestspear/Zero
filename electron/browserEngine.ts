@@ -59,6 +59,7 @@ export interface BrowserTabPublicState {
   canGoBack: boolean;
   canGoForward: boolean;
   lastScreenshot?: string;
+  navigationError?: string;
   createdAt: number;
 }
 
@@ -109,9 +110,11 @@ interface InternalTab {
   canGoForward: boolean;
   debuggerAttached: boolean;
   navigation?: AbortController;
+  pageRevision: number;
   consoleLogs: BrowserConsoleEntry[];
   networkLogs: BrowserNetworkEntry[];
   lastScreenshot?: string;
+  navigationError?: string;
   createdAt: number;
 }
 
@@ -409,20 +412,19 @@ function isAllowedBrowserUrl(url: string): boolean {
 function normalizeUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed || /^about:blank$/i.test(trimmed)) return "about:blank";
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  // Block dangerous schemes (file://, javascript:, data:, chrome:, about:crash, etc.)
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
-    throw new Error(
-      `Unsupported or unsafe browser URL scheme: ${trimmed.slice(0, 48)} (only http://, https://, and about:blank are allowed)`
-    );
+  // A host with a port is not a URL scheme (localhost:5173 is common in previews).
+  let url = trimmed;
+  if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?([/?#]|$)/i.test(trimmed)) {
+    url = `http://${trimmed}`;
+  } else if (/^[\w-]+(\.[\w-]+)+(:\d+)?([/?#].*)?$/.test(trimmed)) {
+    url = `https://${trimmed}`;
+  } else if (!/^[a-z][\w+.-]*:/i.test(trimmed)) {
+    return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
   }
-  if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(trimmed)) {
-    return `http://${trimmed}`;
+  if (!/^https?:\/\//i.test(url) || !isAllowedBrowserUrl(url)) {
+    throw new Error("Invalid browser URL. Only HTTP, HTTPS and about:blank are supported.");
   }
-  if (/^[\w-]+(\.[\w-]+)+([/?#].*)?$/.test(trimmed)) {
-    return `https://${trimmed}`;
-  }
-  return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
+  return url;
 }
 
 function makeTabId(mode: BrowserTabMode): string {
@@ -512,6 +514,7 @@ export class BrowserEngine {
       canGoBack: t.canGoBack,
       canGoForward: t.canGoForward,
       lastScreenshot: t.lastScreenshot,
+      navigationError: t.navigationError,
       createdAt: t.createdAt,
     }));
 
@@ -552,6 +555,7 @@ export class BrowserEngine {
     if (this.disposed) {
       throw new Error("BrowserEngine has been disposed");
     }
+    const url = normalizeUrl(initialUrl ?? "");
     const id = makeTabId(mode);
     let view: WebContentsView | undefined;
     let headlessWindow: BrowserWindow | undefined;
@@ -600,7 +604,8 @@ export class BrowserEngine {
       view,
       headlessWindow,
       webContents: wc,
-      url: initialUrl ? normalizeUrl(initialUrl) : "about:blank",
+      url,
+      pageRevision: 0,
       title: mode === "headless" ? "Headless Tab" : "New Tab",
       loading: false,
       canGoBack: false,
@@ -650,6 +655,20 @@ export class BrowserEngine {
       this.emitState();
     };
 
+    wc.on("did-start-navigation", ({ isMainFrame }) => {
+      if (!isMainFrame) return;
+      tab.pageRevision++;
+      tab.lastScreenshot = undefined;
+      tab.navigationError = undefined;
+      this.emitState();
+    });
+    wc.on("did-fail-load", (_event, code, desc, _url, main) => {
+      // Superseded navigations can finish after the next request has started.
+      if (!main || code === -3) return;
+      tab.navigationError = desc || String(code);
+      this.emitState();
+    });
+
     wc.on("did-start-loading", () => {
       tab.loading = true;
       this.emitState();
@@ -693,8 +712,8 @@ export class BrowserEngine {
       }
     }
 
-    if (initialUrl && initialUrl !== "about:blank") {
-      void wc.loadURL(normalizeUrl(initialUrl)).catch(() => {});
+    if (url !== "about:blank") {
+      void wc.loadURL(url).catch(() => {});
     }
 
     this.emitState();
@@ -1019,12 +1038,12 @@ export class BrowserEngine {
     signal?: AbortSignal
   ): Promise<{ tabId: string; mode: BrowserTabMode; url: string; title: string }> {
     signal?.throwIfAborted();
+    const normalized = normalizeUrl(url);
     const tab = this.resolveTab(tabId, mode);
     if (tab.webContents.isDestroyed()) {
       throw new Error("Target browser tab has been closed");
     }
-    const normalized = normalizeUrl(url);
-    const clampedTimeout = Math.min(60_000, Math.max(1_000, timeoutMs));
+    const clampedTimeout = Number.isFinite(timeoutMs) ? Math.min(60_000, Math.max(1_000, timeoutMs)) : 20_000;
 
     await this.waitForTabNavigation(
       tab, () => tab.webContents.loadURL(normalized), signal, clampedTimeout, true
@@ -1093,8 +1112,8 @@ export class BrowserEngine {
           if (main) done();
         };
         const onFail = (_e: unknown, code: number, desc: string, _url: string, main: boolean) => {
-          if (!main || (loadUrl && code === -3)) return;
-          finish(loadUrl ? new Error(`Navigation failed (${code}): ${desc}`) : undefined);
+          if (!main || code === -3) return;
+          finish(new Error(`Navigation failed (${code}): ${desc}`));
         };
         const onAbort = () => {
           finish(request.reason);
@@ -1102,7 +1121,14 @@ export class BrowserEngine {
           // have taken over. Only stop the load started by this operation.
           if (signal?.aborted && tab.navigation === owner && !wc.isDestroyed()) wc.stop();
         };
-        const timer = setTimeout(done, timeoutMs);
+        const timer = setTimeout(() => {
+          // A stalled page must never return the old document as a successful navigation.
+          finish(new Error(`Navigation timed out after ${timeoutMs}ms`));
+          if (tab.navigation !== owner || wc.isDestroyed()) return;
+          tab.navigationError = "ERR_TIMED_OUT";
+          wc.stop();
+          this.emitState();
+        }, timeoutMs);
         timer.unref?.();
         request.addEventListener("abort", onAbort, { once: true });
         wc.once("did-finish-load", done);
@@ -1135,6 +1161,7 @@ export class BrowserEngine {
     if (tab.webContents.isDestroyed()) {
       throw new Error("Target browser tab has been closed");
     }
+    const revision = tab.pageRevision;
     const format = options?.format === "jpeg" ? "jpeg" : "png";
     const quality = options?.quality ?? 85;
 
@@ -1205,7 +1232,7 @@ export class BrowserEngine {
 
     const dataUrl = `data:image/${format};base64,${buf.toString("base64")}`;
     // Only cache small JPEG thumbnail previews for headless tabs without double-capturing
-    if (tab.mode === "headless") {
+    if (tab.mode === "headless" && tab.pageRevision === revision && !tab.loading) {
       try {
         const previewImg = capturedImage ?? nativeImage.createFromBuffer(buf);
         if (!previewImg.isEmpty()) {
@@ -1302,7 +1329,7 @@ export class BrowserEngine {
 
         case "browser_new_tab": {
           const targetMode = mode ?? "webview";
-          const initialUrl = typeof args.url === "string" ? args.url : undefined;
+          const initialUrl = typeof args.url === "string" && args.url ? normalizeUrl(args.url) : undefined;
           const tab = this.createTab(targetMode);
           if (initialUrl) {
             await this.navigateTab(initialUrl, tab.id, targetMode, undefined, signal);

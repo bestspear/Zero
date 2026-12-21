@@ -20,6 +20,7 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  getDroppedFilePath,
   isDesktopRuntime,
   pickAttachmentFiles,
   searchWorkspaceFiles,
@@ -64,7 +65,7 @@ export const Composer: React.FC = () => {
   const updateAgentConfig = useAppStore((s) => s.updateAgentConfig);
   const setConversationModel = useAppStore((s) => s.setConversationModel);
   const setModelContextWindow = useAppStore((s) => s.setModelContextWindow);
-  const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
+  const openSettingsTab = useAppStore((s) => s.openSettingsTab);
   const openFilePreview = useAppStore((s) => s.openFilePreview);
   const settingsOpen = useAppStore((s) => s.settingsOpen);
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
@@ -139,6 +140,24 @@ export const Composer: React.FC = () => {
     null
   );
   const [editingModelCtxKey, setEditingModelCtxKey] = useState<string | null>(null);
+
+  const [modelSwitchError, setModelSwitchError] = useState(false);
+  const [switchingModel, setSwitchingModel] = useState(false);
+  const switchModel = async (providerId: string, modelId: string) => {
+    if (!activeConversationId || switchingModel) return;
+    setSwitchingModel(true);
+    setModelSwitchError(false);
+    try {
+      await setConversationModel(activeConversationId, providerId, modelId);
+      if (useAppStore.getState().activeConversationId === activeConversationId)
+        setOpenMenu((menu) => menu === "model" ? null : menu);
+    } catch {
+      if (useAppStore.getState().activeConversationId === activeConversationId)
+        setModelSwitchError(true);
+    } finally {
+      setSwitchingModel(false);
+    }
+  };
 
   const [windowSaveError, setWindowSaveError] = useState(false);
   const changeWindow = async (providerId: string, modelId: string, tokens?: number) => {
@@ -241,6 +260,8 @@ export const Composer: React.FC = () => {
 
   useEffect(() => {
     if (openMenu !== "model") {
+      setModelSwitchError(false);
+      setWindowSaveError(false);
       setEditingModelCtxKey(null);
     }
     if (!openMenu) return;
@@ -291,6 +312,8 @@ export const Composer: React.FC = () => {
     if (!textarea || !event.clipboardData) return;
     if (target && target !== textarea && (target.closest?.("input,textarea,[role=dialog]") || target.isContentEditable)) return;
     try {
+      // A separate paste gesture ends any IME confirmation key sequence.
+      lastCompositionEndAtRef.current = 0;
       const { files, text } = readImagePaste(event.clipboardData, isZh);
       if (!files.length) return;
       event.preventDefault();
@@ -326,6 +349,22 @@ export const Composer: React.FC = () => {
     }
   };
 
+  const attachPath = (fullPath: string, isDir = false) => {
+    const normalize = (path: string) =>
+      window.zeroDesktop?.platform === "win32" ? path.replaceAll("\\", "/") : path;
+    const root = normalize(inputRoot).replace(/\/+$/, "");
+    const path = normalize(fullPath);
+    const rel = root && path.startsWith(root + "/") ? path.slice(root.length + 1) : path;
+    const isImg = !isDir && isImageFilePath(rel);
+    addAttachment({
+      id: "att-" + rel,
+      name: rel.split("/").pop() || rel,
+      path: rel,
+      kind: isDir ? "folder" : isImg ? "image" : "file",
+      ...(isImg ? { mimeType: guessImageMimeFromPath(rel) } : {}),
+    }, activeConversationId);
+  };
+
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     setIsDraggingOver(false);
     const files = Array.from(e.dataTransfer?.files ?? []);
@@ -333,32 +372,23 @@ export const Composer: React.FC = () => {
     e.preventDefault();
 
     const imgFiles: File[] = [];
-    const normRoot = workspace.path.replace(/\/+$/, "");
-    for (const file of files) {
-      if (file.type.startsWith("image/") || isImageFilePath(file.name)) {
+    const items = Array.from(e.dataTransfer.items).filter((item) => item.kind === "file");
+    let missingPath = false;
+    files.forEach((file, i) => {
+      const isDir = items[i]?.webkitGetAsEntry?.()?.isDirectory ?? false;
+      if (!isDir && (file.type.startsWith("image/") || isImageFilePath(file.name))) {
         imgFiles.push(file);
-      } else {
-        const electronPath = (file as File & { path?: string }).path;
-        if (electronPath) {
-          const rel =
-            normRoot && electronPath.startsWith(`${normRoot}/`)
-              ? electronPath.slice(normRoot.length + 1)
-              : electronPath;
-          const name = rel.split("/").pop() || file.name || rel;
-          addAttachment(
-            {
-              id: `att-${rel}`,
-              name,
-              path: rel,
-              kind: "file",
-            },
-            activeConversationId
-          );
-        }
+        return;
       }
-    }
-    if (imgFiles.length > 0) {
-      images.add(imgFiles);
+      const path = getDroppedFilePath(file);
+      if (path) attachPath(path, isDir);
+      else missingPath = true;
+    });
+    if (imgFiles.length) images.add(imgFiles);
+    if (missingPath) {
+      images.setError(isZh
+        ? "无法获取拖入文件的路径，请改用回形针按钮选择文件。"
+        : "Could not read a dropped file path. Use the paperclip to select it.");
     }
     textareaRef.current?.focus();
   };
@@ -374,25 +404,16 @@ export const Composer: React.FC = () => {
 
   const handleAttachClick = async () => {
     if (isDesktopRuntime()) {
-      const files = await pickAttachmentFiles(
-        workspace.path,
-        isZh ? "选择上下文文件或图片" : "Attach Files or Images"
-      );
-      const normRoot = workspace.path.replace(/\/+$/, "");
-      for (const fullPath of files) {
-        const rel =
-          normRoot && fullPath.startsWith(`${normRoot}/`)
-            ? fullPath.slice(normRoot.length + 1)
-            : fullPath;
-        const name = rel.split("/").pop() || rel;
-        const isImg = isImageFilePath(rel);
-        addAttachment({
-          id: `att-${rel}`,
-          name,
-          path: rel,
-          kind: isImg ? "image" : "file",
-          ...(isImg ? { mimeType: guessImageMimeFromPath(rel) } : {}),
-        }, activeConversationId);
+      try {
+        const files = await pickAttachmentFiles(
+          inputRoot,
+          isZh ? "选择上下文文件或图片" : "Attach Files or Images"
+        );
+        for (const path of files) attachPath(path);
+        if (useAppStore.getState().activeConversationId === activeConversationId)
+          textareaRef.current?.focus();
+      } catch {
+        images.setError(isZh ? "选择文件失败，请重试。" : "Unable to select files. Try again.");
       }
       return;
     }
@@ -407,15 +428,24 @@ export const Composer: React.FC = () => {
     setSlashIndex(0);
     isComposingRef.current = false;
     lastCompositionEndAtRef.current = 0;
+    if (!activeConv?.messages.length && !settingsOpen && !commandPaletteOpen && !addProjectModalOpen && !filePreviewTarget)
+      textareaRef.current?.focus({ preventScroll: true });
   }, [activeConversationId]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (
       isComposingRef.current ||
       e.nativeEvent.isComposing ||
-      e.keyCode === 229 ||
-      (e.key === "Enter" && Date.now() - lastCompositionEndAtRef.current < 80)
+      e.keyCode === 229
     ) {
+      return;
+    }
+    // Some IMEs end composition before delivering the confirming Enter.
+    // Ignore only that keystroke, not a new key after keyup or a paste.
+    const justComposed = Date.now() - lastCompositionEndAtRef.current < 80;
+    lastCompositionEndAtRef.current = 0;
+    if (e.key === "Enter" && justComposed) {
+      e.preventDefault();
       return;
     }
 
@@ -863,6 +893,7 @@ export const Composer: React.FC = () => {
             lastCompositionEndAtRef.current = Date.now();
           }}
           onKeyDown={handleKeyDown}
+          onKeyUp={() => { lastCompositionEndAtRef.current = 0; }}
           placeholder={
             isBusy
               ? isZh
@@ -1020,8 +1051,8 @@ export const Composer: React.FC = () => {
                               fullAccess: false,
                               label: isZh ? "手动审批（安全模式）" : "Manual Approval",
                               desc: isZh
-                                ? "执行命令、删除文件、打开应用前弹出确认"
-                                : "Ask before running commands or destructive ops",
+                                ? "写入文件、执行命令或访问桌面、剪贴板前确认"
+                                : "Ask before file writes, commands, desktop or clipboard access",
                             },
                           ] as const
                         ).map((opt) => (
@@ -1204,6 +1235,11 @@ export const Composer: React.FC = () => {
                   style={{ boxShadow: "var(--shadow-popover)" }}
                   className="absolute right-2 bottom-full z-30 mb-1.5 w-80 max-w-[calc(100%-1rem)] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)]"
                 >
+                  {modelSwitchError && (
+                    <div role="alert" className="px-3 py-2 text-[11.5px] text-amber-600 dark:text-amber-300">
+                      {isZh ? "模型切换失败，请重试" : "Failed to switch model. Try again."}
+                    </div>
+                  )}
                   <div className="max-h-80 overflow-y-auto p-1">
                     {enabledProviderGroups.length === 0 ? (
                       <div className="px-3 py-4 text-center text-[12px] text-[var(--text-muted)]">
@@ -1238,16 +1274,8 @@ export const Composer: React.FC = () => {
                                   >
                                     <button
                                       type="button"
-                                      onClick={() => {
-                                        if (activeConversationId) {
-                                          void setConversationModel(
-                                            activeConversationId,
-                                            provider.id,
-                                            m.id
-                                          );
-                                        }
-                                        setOpenMenu(null);
-                                      }}
+                                      disabled={switchingModel}
+                                      onClick={() => void switchModel(provider.id, m.id)}
                                       className="min-w-0 flex-1 truncate py-0.5 text-left font-mono"
                                     >
                                       {m.id}
@@ -1367,7 +1395,7 @@ export const Composer: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setOpenMenu(null);
-                        setSettingsOpen(true);
+                        openSettingsTab("providers");
                       }}
                       className="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >

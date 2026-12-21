@@ -170,6 +170,7 @@ export interface SessionLastRunConfig {
 }
 
 export interface PendingInterjection {
+  mode?: "planning" | "auto" | "fast";
   id: string;
   /** Already rendered user turn that raced an automatic callback wakeup. */
   submittedRunId?: string;

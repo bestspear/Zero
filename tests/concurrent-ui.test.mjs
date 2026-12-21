@@ -257,3 +257,21 @@ test("terminal snapshot restores tool completion during sibling callback and out
   assert.equal(blocks[0].status, "success");
   assert.equal(blocks[1].content, "part two");
 });
+
+test("a slow browser session refresh preserves newer tab snapshots", async () => {
+  const old = { ...state().browserState, activeTabId: "old" };
+  const latest = { ...old, activeTabId: "new" };
+  const metrics = Promise.withResolvers();
+  window.zeroDesktop.browser = {
+    getState: async () => old,
+    getSessionInfo: () => metrics.promise,
+  };
+  store.setState({ browserState: old });
+  const pending = state().refreshBrowserSession();
+  await tick();
+  store.setState({ browserState: latest });
+  metrics.resolve({ cookieCount: 2 });
+  await pending;
+  assert.equal(state().browserState, latest);
+  assert.equal(state().browserSessionInfo.cookieCount, 2);
+});

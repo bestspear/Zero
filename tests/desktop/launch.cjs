@@ -7,6 +7,6 @@ if (!root || !fs.existsSync(path.join(root, ".test-profile"))) throw new Error("
 app.setPath("appData", root);
 app.setPath("userData", path.join(root, "Zero"));
 app.setPath("sessionData", path.join(root, "Zero"));
-process.chdir(path.join(root, "workspace"));
+process.chdir(path.join(root, process.env.ZERO_E2E_WORKSPACE === "workspace-next" ? "workspace-next" : "workspace"));
 const bundle = process.env.ZERO_E2E_ASAR;
 require(bundle ? path.join(bundle, "dist-electron/main.cjs") : "../../dist-electron/main.cjs");

@@ -464,8 +464,10 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
 };
 
 function DirectoryStatus({ path }: { path: string }) {
-  const error = useAppStore((s) => s.directoryErrors[path]);
-  const entries = useAppStore((s) => s.dirCache[path]);
+  const error = useAppStore((s) =>
+    Object.hasOwn(s.directoryErrors, path) ? s.directoryErrors[path] : undefined
+  );
+  const entries = useAppStore((s) => Object.hasOwn(s.dirCache, path) ? s.dirCache[path] : undefined);
   const loadDir = useAppStore((s) => s.loadDir);
   const zh = useAppStore((s) => s.locale === "zh-CN");
   const t = useI18n();
@@ -504,7 +506,7 @@ function DirectoryStatus({ path }: { path: string }) {
   );
 }
 
-const FileTreeNode: React.FC<{ entry: FileEntry; depth: number }> = ({ entry, depth }) => {
+const FileTreeNode: React.FC<{ entry: FileEntry; ancestors: string[] }> = ({ entry, ancestors }) => {
   const t = useI18n();
   const expandedDirs = useAppStore((s) => s.expandedDirs);
   const dirCache = useAppStore((s) => s.dirCache);
@@ -513,8 +515,12 @@ const FileTreeNode: React.FC<{ entry: FileEntry; depth: number }> = ({ entry, de
   const root = useAppStore((s) => s.workspace.path);
   const addAttachment = useAppStore((s) => s.addAttachment);
 
-  const isExpanded = !!expandedDirs[entry.path];
-  const children = dirCache[entry.path] ?? [];
+  const zh = useAppStore((s) => s.locale === "zh-CN");
+  // A folder link can resolve to one of its parents. Stop only this branch,
+  // leaving normal links and the same folder in other branches usable.
+  const cycle = entry.isDir && ancestors.includes(entry.path);
+  const isExpanded = !cycle && expandedDirs[entry.path] === true;
+  const children = Object.hasOwn(dirCache, entry.path) ? dirCache[entry.path] : [];
 
   const attach = async () => {
     const { activeConversationId } = useAppStore.getState();
@@ -538,12 +544,13 @@ const FileTreeNode: React.FC<{ entry: FileEntry; depth: number }> = ({ entry, de
   return (
     <div>
       <div
-        style={{ paddingLeft: `${depth * 14 + 8}px` }}
+        style={{ paddingLeft: `${ancestors.length * 14 + 8}px` }}
         className="group flex items-center justify-between rounded-md py-1 pr-2 text-[12.5px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
       >
         <button
           type="button"
           title={entry.path}
+          disabled={cycle}
           aria-expanded={entry.isDir ? isExpanded : undefined}
           onClick={() =>
             entry.isDir
@@ -573,6 +580,9 @@ const FileTreeNode: React.FC<{ entry: FileEntry; depth: number }> = ({ entry, de
               </>
             )}
             <span className="truncate">{entry.name}</span>
+            {cycle && <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+              {zh ? "循环链接" : "Circular link"}
+            </span>}
           </div>
         </button>
 
@@ -592,7 +602,7 @@ const FileTreeNode: React.FC<{ entry: FileEntry; depth: number }> = ({ entry, de
         <div>
           {!children.length && <DirectoryStatus path={entry.path} />}
           {children.map((child) => (
-            <FileTreeNode key={child.path} entry={child} depth={depth + 1} />
+            <FileTreeNode key={child.path} entry={child} ancestors={[...ancestors, entry.path]} />
           ))}
         </div>
       )}
@@ -629,7 +639,7 @@ const FilesTab: React.FC = () => {
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-2">
         {entries?.length ? (
-          entries.map((entry) => <FileTreeNode key={entry.path} entry={entry} depth={0} />)
+          entries.map((entry) => <FileTreeNode key={entry.path} entry={entry} ancestors={[]} />)
         ) : (
           <DirectoryStatus path="" />
         )}
@@ -1201,10 +1211,9 @@ function detectNavigableUrl(raw: string): string | null {
   const hostMatch = /^([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(:\d+)?(\/\S*)?$/.exec(trimmed);
   if (hostMatch) {
     const host = hostMatch[1];
-    const hasPortOrPath = Boolean(hostMatch[2] || hostMatch[3]);
     const tld = host.slice(host.lastIndexOf(".") + 1).toLowerCase();
     // Avoid hijacking local code/config filenames like package.json or App.tsx as https:// URLs
-    if (!hasPortOrPath && (tld.length < 2 || NON_URL_FILE_EXTS.has(tld) || parseFilePathRef(trimmed))) {
+    if (!hostMatch[3] && ((!hostMatch[2] && tld.length < 2) || NON_URL_FILE_EXTS.has(tld) || parseFilePathRef(trimmed))) {
       return null;
     }
     return `https://${trimmed}`;
@@ -1223,7 +1232,6 @@ const LauncherTabView: React.FC = () => {
   const setBrowserFullView = useAppStore((s) => s.setBrowserFullView);
   const loadSubagentsForConversation = useAppStore((s) => s.loadSubagentsForConversation);
   const refreshRunningTasks = useAppStore((s) => s.refreshRunningTasks);
-  const refreshBrowserSession = useAppStore((s) => s.refreshBrowserSession);
   const runningTasks = useAppStore((s) => s.runningTasks);
   const subagentsById = useAppStore((s) => s.subagentsById);
   const diffsByConversation = useAppStore((s) => s.diffsByConversation);
@@ -1234,6 +1242,7 @@ const LauncherTabView: React.FC = () => {
   );
 
   const [query, setQuery] = useState("");
+  const [failedUrl, setFailedUrl] = useState("");
   const [nowTick, setNowTick] = useState(() => Date.now());
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -1452,15 +1461,20 @@ const LauncherTabView: React.FC = () => {
     const activeBrowserTab = browserState.tabs.find(
       (tb) => tb.id === browserState.activeTabId && tb.mode === "webview"
     );
-    if (activeBrowserTab) {
-      openSidePaneModule("browser");
-      await browserBridge.navigate(url, activeBrowserTab.id, "webview");
-      await refreshBrowserSession();
-    } else {
-      await browserBridge.createTab("webview", url);
-      await refreshBrowserSession();
-      openSidePaneModule("browser");
+    setFailedUrl("");
+    if (!URL.canParse(url)) {
+      setFailedUrl(url);
+      return;
     }
+    // Open a new tab before mounting the pane to avoid its first-visit default tab.
+    // Route both paths through the same timeout and error reporting as the address bar.
+    const target = activeBrowserTab ?? await browserBridge.createTab("webview").catch(() => null);
+    if (!target) {
+      setFailedUrl(url);
+      return;
+    }
+    openSidePaneModule("browser");
+    await browserBridge.navigate(url, target.id, "webview").catch(() => null);
   };
 
   const handleSearchSubmit = (e: React.FormEvent) => {
@@ -1525,6 +1539,12 @@ const LauncherTabView: React.FC = () => {
             </button>
           )}
         </form>
+
+        {failedUrl && detectedUrl === failedUrl && (
+          <p role="alert" className="mt-3 px-2 text-xs text-rose-600 dark:text-rose-400">
+            {isZh ? "无法打开这个地址，请检查网址和端口。" : "Unable to open this address. Check the URL and port."}
+          </p>
+        )}
 
         {/* Clean Borderless Core Module Actions */}
         {coreActions.length > 0 && (

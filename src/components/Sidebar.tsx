@@ -139,6 +139,24 @@ export const Sidebar: React.FC = () => {
     setEditingId(null);
   };
 
+  const confirmRemoval = async (target: Project | Conversation) => {
+    const zh = locale === "zh-CN";
+    const isProject = "path" in target;
+    const count = isProject ? conversations.filter((c) => c.projectId === target.id).length : 1;
+    const message = isProject
+      ? zh ? `移除项目“${target.name}”并删除其中的 ${count} 条对话？` : `Remove “${target.name}” and delete its ${count} conversations?`
+      : zh ? `删除对话“${target.title}”？` : `Delete “${target.title}”?`;
+    const detail = zh
+      ? "正在运行的相关任务会停止，草稿、队列和会话内保存的产物将一并删除，无法撤销。磁盘上的项目文件会保留。"
+      : "Related tasks will stop. Drafts, queued messages and saved artifacts will be permanently deleted. Project files on disk will be kept.";
+    const confirmed = window.zeroDesktop
+      ? await window.zeroDesktop.workspace.confirmRemoval(message, detail, zh)
+      : window.confirm(message + "\n\n" + detail);
+    if (!confirmed) return;
+    if (isProject) removeProject(target.id);
+    else deleteConversation(target.id);
+  };
+
   const renderConversationRow = (conv: Conversation, indented: boolean) => {
     const isActive = conv.id === activeConversationId;
     const isEditing = editingId === conv.id;
@@ -216,7 +234,7 @@ export const Sidebar: React.FC = () => {
                 title={t.sidebar.delete}
                 onClick={(e) => {
                   e.stopPropagation();
-                  deleteConversation(conv.id);
+                  void confirmRemoval(conv);
                 }}
                 className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
               >
@@ -293,7 +311,7 @@ export const Sidebar: React.FC = () => {
                 title={t.sidebar.removeProject}
                 onClick={(e) => {
                   e.stopPropagation();
-                  removeProject(project.id);
+                  void confirmRemoval(project);
                 }}
                 className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
               >

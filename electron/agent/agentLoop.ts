@@ -36,6 +36,7 @@ import type {
 const MAX_SUBAGENT_DEPTH = 3;
 
 export interface AgentLoopRunInput {
+  sessionTitle?: string;
   runId: string;
   conversationId: string;
   workspacePath: string;
@@ -128,6 +129,11 @@ export interface ResumeSessionInput {
   providerId?: string;
   model?: string;
   locale?: "zh-CN" | "en-US";
+}
+
+// An explicit /plan applies only to this turn, without changing the user's default.
+function turnMode(prompt: string, selected: string): string {
+  return /^\/plan(?:\s|$)/i.test(prompt.trim()) ? "planning" : selected;
 }
 
 export function detectSkillCreationIntent(prompt: string): boolean {
@@ -399,10 +405,10 @@ export class AgentLoopEngine {
     if (!this.usageStore) return;
     const root = this.resolveRootConversation(params.session);
     const apiUsage = params.response?.usage;
-    const hasApiPrompt = typeof apiUsage?.promptTokens === "number" && apiUsage.promptTokens > 0;
+    const hasApiPrompt = typeof apiUsage?.promptTokens === "number" && apiUsage.promptTokens >= 0;
     const hasApiCompletion =
-      typeof apiUsage?.completionTokens === "number" && apiUsage.completionTokens > 0;
-    const estimated = params.status === "ok" ? !(hasApiPrompt || hasApiCompletion) : true;
+      typeof apiUsage?.completionTokens === "number" && apiUsage.completionTokens >= 0;
+    const estimated = params.status !== "ok" || !hasApiPrompt || !hasApiCompletion;
 
     const promptTokens = hasApiPrompt
       ? apiUsage!.promptTokens!
@@ -524,7 +530,7 @@ export class AgentLoopEngine {
     if (!session) return false;
     run.aliases.add(input.runId);
     session.lastRunConfig = {
-      mode: input.mode,
+      mode: turnMode(input.prompt, input.mode),
       providerId: input.providerId ?? session.lastRunConfig?.providerId,
       model: input.model || session.lastRunConfig?.model,
       locale: input.locale ?? session.lastRunConfig?.locale,
@@ -776,6 +782,7 @@ export class AgentLoopEngine {
   async run(input: AgentLoopRunInput, hooks: AgentLoopHooks): Promise<void> {
     if (this.shuttingDown) return;
     const isZh = (input.locale ?? "zh-CN") === "zh-CN";
+    if (!input.isCallbackWakeup) input = { ...input, mode: turnMode(input.prompt, input.mode) };
     let latestRunId = input.runId;
     const baseFor = (rid = latestRunId) => ({ runId: rid, conversationId: input.conversationId });
     const base = baseFor(input.runId);
@@ -797,6 +804,7 @@ export class AgentLoopEngine {
             id: input.conversationId,
             workspacePath: input.workspacePath,
             firstUserPrompt: userContent,
+            title: input.sessionTitle,
           });
       if (!session) {
         hooks.emit({
@@ -1857,6 +1865,9 @@ export class AgentLoopEngine {
         for (const image of intjImages) pendingImages.add(image.path);
         if (detectSkillCreationIntent(item.prompt)) {
           session.skillAuthoringActive = true;
+        }
+        if (session.lastRunConfig) {
+          session.lastRunConfig.mode = turnMode(item.prompt, item.mode ?? session.lastRunConfig.mode);
         }
         session.latestUserPrompt = fullContent;
         session.middleMessages.push({

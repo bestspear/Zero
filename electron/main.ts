@@ -30,6 +30,7 @@ import {
   findWorkspaceFilesByName,
   getDefaultWorkspace,
   listWorkspaceDir,
+  resolveProjectFolder,
   readWorkspaceFile,
   searchWorkspaceFiles,
 } from "./workspaceService";
@@ -321,6 +322,20 @@ function registerIpcHandlers() {
 
   // Workspace
   ipcMain.handle("workspace:getDefault", () => getDefaultWorkspace());
+  ipcMain.handle("workspace:resolveFolder", (_e, folder: string) => resolveProjectFolder(folder));
+  ipcMain.handle("workspace:confirmRemoval", async (_e, message: string, detail: string, zh: boolean) => {
+    const owner = mainWindow;
+    if (!owner || owner.isDestroyed()) return false;
+    const result = await dialog.showMessageBox(owner, {
+      type: "warning",
+      buttons: zh ? ["取消", "确认删除"] : ["Cancel", "Delete"],
+      defaultId: 0,
+      cancelId: 0,
+      message,
+      detail,
+    });
+    return owner === mainWindow && !owner.isDestroyed() && result.response === 1;
+  });
   ipcMain.handle("workspace:pickFolder", async (_e, defaultPath?: string, title?: string) => {
     if (!mainWindow || mainWindow.isDestroyed()) return null;
     const result = await dialog.showOpenDialog(mainWindow, {
@@ -440,6 +455,9 @@ function registerIpcHandlers() {
   ipcMain.handle("agent:listSubagentSessions", (_e, parentConversationId?: string) =>
     agentBridge?.listSubagentSessions(parentConversationId) ?? []
   );
+  ipcMain.handle("agent:renameSession", (_e, id: string, title: string) =>
+    agentBridge?.renameSession(id, title)
+  );
   ipcMain.handle("agent:deleteSession", (_e, conversationId: string) =>
     agentBridge?.deleteSession(conversationId) ?? { deletedIds: [] }
   );
@@ -480,6 +498,7 @@ function registerIpcHandlers() {
       payload: {
         id: string;
         prompt: string;
+        mode?: "planning" | "auto" | "fast";
         attachments?: Array<{ id?: string; name: string; path: string; kind: string; mimeType?: string }>;
       }
     ) => agentBridge?.interjectSession(conversationId, payload) ?? { ok: false, mode: "run_now" }

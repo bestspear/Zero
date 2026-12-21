@@ -65,7 +65,7 @@ const VALID_SESSION_STATUSES = new Set<NonNullable<AgentSessionRecord["status"]>
 ]);
 
 function isBrokenWorkspacePath(p: string | undefined): boolean {
-  if (!p || !p.trim()) return true;
+  if (typeof p !== "string" || !p.trim()) return true;
   const trimmed = p.trim();
   if (trimmed === "~/zero-workspace" || trimmed === "/" || trimmed === "\\") return true;
   if (trimmed.includes(".app/Contents")) return true;
@@ -271,6 +271,7 @@ function normalizePendingInterjections(raw: unknown): {
       typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : Date.now();
     items.push({
       id, prompt, ...(attachments && attachments.length > 0 ? { attachments } : {}), createdAt,
+      ...(obj.mode === "planning" || obj.mode === "fast" || obj.mode === "auto" ? { mode: obj.mode } : {}),
       ...(typeof obj.submittedRunId === "string" ? { submittedRunId: obj.submittedRunId } : {}),
     });
   }
@@ -712,7 +713,16 @@ export class SessionStore {
     return out.sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
+  renameSession(id: string, title: string) {
+    const session = this.sessions.get(id);
+    if (session?.role !== "primary" || !title.trim()) return false;
+    session.title = title.trim();
+    this.persist();
+    return true;
+  }
+
   getOrCreate(params: {
+    title?: string;
     id: string;
     workspacePath: string;
     firstUserPrompt: string;
@@ -722,6 +732,7 @@ export class SessionStore {
       if (!existing.originalUserRequest && params.firstUserPrompt) {
         existing.originalUserRequest = params.firstUserPrompt;
       }
+      if (params.title?.trim()) existing.title = params.title.trim();
       existing.workspacePath = params.workspacePath || existing.workspacePath;
       existing.updatedAt = Date.now();
       this.persist();
@@ -732,7 +743,7 @@ export class SessionStore {
     const record: AgentSessionRecord = {
       schemaVersion: CURRENT_SESSION_SCHEMA_VERSION,
       id: params.id,
-      title: params.firstUserPrompt.slice(0, 48) || "Session",
+      title: params.title?.trim() || params.firstUserPrompt.slice(0, 48) || "Session",
       role: "primary",
       depth: 0,
       workspacePath: params.workspacePath,

@@ -70,11 +70,12 @@ export class SkillStore {
     }
   }
 
-  private persist() {
-    const arr = Array.from(this.skills.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+  private persist(next: Map<string, SkillRecord>) {
+    const arr = Array.from(next.values()).sort((a, b) => b.updatedAt - a.updatedAt);
     const tmpPath = `${this.filePath}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(arr, null, 2), "utf8");
     fs.renameSync(tmpPath, this.filePath);
+    this.skills = next;
   }
 
   count(): number {
@@ -146,14 +147,14 @@ export class SkillStore {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
-    this.skills.set(id, record);
-    this.persist();
+    this.persist(new Map(this.skills).set(id, record));
     return record;
   }
 
   deleteSkill(id: string): boolean {
-    const ok = this.skills.delete(id.trim());
-    if (ok) this.persist();
+    const next = new Map(this.skills);
+    const ok = next.delete(id.trim());
+    if (ok) this.persist(next);
     return ok;
   }
 

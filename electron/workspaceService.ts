@@ -126,6 +126,19 @@ export function getDefaultWorkspace(): WorkspaceInfo {
   }
 }
 
+/** Resolve the same absolute folder for the file tree, Agent tools and future launches. */
+export async function resolveProjectFolder(raw: string): Promise<WorkspaceInfo> {
+  const folder = expandHomePath(raw.trim());
+  if (!path.isAbsolute(folder)) throw new Error("INVALID_PROJECT_PATH");
+  const canonical = await fsp.realpath(folder);
+  if (canonical === path.parse(canonical).root || /\.app[\\/]Contents([\\/]|$)/i.test(canonical)) {
+    throw new Error("INVALID_PROJECT_PATH");
+  }
+  if (!(await fsp.stat(canonical)).isDirectory()) throw new Error("ENOTDIR");
+  await fsp.access(canonical, fs.constants.R_OK | fs.constants.X_OK);
+  return { path: canonical, name: path.basename(canonical) };
+}
+
 export async function listWorkspaceDir(
   root: string,
   relPath?: string | null,

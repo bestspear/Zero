@@ -38,7 +38,10 @@ export interface ZeroDesktopAPI {
   platform: string;
   setLocale?: (locale: "zh-CN" | "en-US") => void;
   workspace: {
+    getDroppedFilePath?: (file: File) => string;
     getDefault: () => Promise<WorkspaceInfo>;
+    resolveFolder: (folder: string) => Promise<WorkspaceInfo>;
+    confirmRemoval: (message: string, detail: string, zh: boolean) => Promise<boolean>;
     pickFolder: (defaultPath?: string, title?: string) => Promise<WorkspaceInfo | null>;
     pickFiles: (defaultPath?: string, title?: string) => Promise<string[]>;
     listDir: (root: string, relPath?: string | null) => Promise<FileEntry[]>;
@@ -96,6 +99,7 @@ export interface ZeroDesktopAPI {
     } | null>;
     listSessions: (limit?: number) => Promise<SessionSummaryRecord[]>;
     listSubagentSessions: (parentConversationId?: string) => Promise<SubagentSessionRecord[]>;
+    renameSession: (id: string, title: string) => Promise<void>;
     deleteSession: (conversationId: string) => Promise<{ deletedIds: string[] }>;
     attachRenderer: () => Promise<{
       activeRuns: Array<{ conversationId: string; runId: string }>;
@@ -134,6 +138,7 @@ export interface ZeroDesktopAPI {
       payload: {
         id: string;
         prompt: string;
+        mode?: "planning" | "auto" | "fast";
         attachments?: Array<{ id?: string; name: string; path: string; kind: string; mimeType?: string }>;
       }
     ) => Promise<{ ok: boolean; mode: "interjected" | "run_now" }>;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { button, configure, desktop, draft, send, shortcut, untilIdle } from "./helpers.mjs";
+import { button, configure, desktop, draft, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
 import { eventually, withRelay } from "./relay.mjs";
 
 // Keep the OS clipboard untouched. Generate two distinguishable, decodable PNGs.
@@ -30,6 +30,7 @@ async function paste(target, files, text = "", options = {}) {
       }
       if (input.text) data.setData("text/plain", input.text);
       if (input.html) data.setData("text/html", input.html);
+      if (input.afterIME) element.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
       const event = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data });
       // A synthetic paste has no native text insertion. Reproduce the default
       // edit only when the app leaves it to Chromium.
@@ -104,6 +105,19 @@ await withRelay(async ({ url, script, received, request }) => {
         assert.ok(box.y + box.height <= area.y + 1, "Image is not above the input");
       }
     };
+
+    // Release a native decode at a chosen point in the session lifecycle.
+    const holdDecode = () => p.evaluate(() => {
+      const decode = HTMLImageElement.prototype.decode;
+      const gate = new Promise((resume) => {
+        window.finishImage = resume;
+      });
+      HTMLImageElement.prototype.decode = async function () {
+        HTMLImageElement.prototype.decode = decode;
+        await decode.call(this);
+        await gate;
+      };
+    });
 
     await p.keyboard.press(shortcut + "+k");
     const search = p.getByPlaceholder("搜索对话、项目或命令...");
@@ -240,19 +254,7 @@ await withRelay(async ({ url, script, received, request }) => {
     assert.equal(received.length, 9, "A changed or inactive draft was sent");
     console.log("PASS editing or switching chats cancels a pending send and keeps the correct draft");
 
-    // Hold completion of one native decode to exercise the provisional thumbnail
-    // and remove button independently of machine speed and IPC latency.
-    await p.evaluate(() => {
-      const decode = HTMLImageElement.prototype.decode;
-      const gate = new Promise((resume) => {
-        window.finishImage = resume;
-      });
-      HTMLImageElement.prototype.decode = async function () {
-        HTMLImageElement.prototype.decode = decode;
-        await decode.call(this);
-        await gate;
-      };
-    });
+    await holdDecode();
     await paste(draft(p), [green], "", { enter: true });
     await strip().getByText("图片处理完成后发送").waitFor();
     await loaded(thumbnails(), 1);
@@ -320,9 +322,128 @@ await withRelay(async ({ url, script, received, request }) => {
     await p.getByTitle("附加文件或 @ 引用").click();
     await aboveDraft(1);
     script.push("selected-image-received");
-    await draft(p).press("Enter");
+    assert.ok(await draft(p).evaluate((el) => el === document.activeElement), "Focus stayed on the paperclip");
+    await p.keyboard.press("Enter");
     await reply("selected-image-received");
     checkRequest(await request(12), [orange]);
     console.log("PASS explicitly selected external image submitted in manual approval mode");
+
+    await fresh();
+    await p.keyboard.insertText("说明中文图片");
+    assert.equal(await draft(p).inputValue(), "说明中文图片");
+    await draft(p).evaluate((el) => {
+      el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+      const enter = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter" });
+      el.dispatchEvent(enter);
+      el.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, key: "Enter" }));
+    });
+    assert.equal(await draft(p).inputValue(), "说明中文图片", "IME confirmation submitted the draft");
+    script.push("ime-image");
+    await paste(draft(p), [green], "", { afterIME: true, enter: true });
+    await reply("ime-image");
+    checkRequest(await request(13), [green], "说明中文图片");
+    console.log("PASS new chat accepts typing and immediate paste after IME confirmation sends the image once");
+
+    await fresh();
+    // Simulate a Finder drop with an actual OS-backed File, not a file with
+    // a test-only .path property that modern Electron does not supply.
+    await p.evaluate(() => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.hidden = true;
+      input.id = "desktop-drop-fixture";
+      document.body.append(input);
+    });
+    await p.locator("#desktop-drop-fixture").setInputFiles(join(workspace, "sample.txt"));
+    await draft(p).evaluate((el) => {
+      const input = document.querySelector("#desktop-drop-fixture");
+      const data = new DataTransfer();
+      data.items.add(input.files[0]);
+      input.remove();
+      el.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: data }));
+    });
+    await p.locator("main").getByText("sample.txt", { exact: true }).first().waitFor();
+    script.push("dropped-file");
+    await p.keyboard.press("Enter");
+    await reply("dropped-file");
+    assert.match(JSON.stringify((await request(14)).body), /Attached files: sample\.txt/);
+    console.log("PASS desktop drop attaches a real project file with a relative path and returns keyboard focus");
+
+    await fresh();
+    await send(p, "background while uploading");
+    const background = await request(15);
+    await fresh();
+    await send(p, "foreground while uploading");
+    const foreground = await request(16);
+    await draft(p).fill("after-stop");
+    await holdDecode();
+    await paste(draft(p), [orange], "", { enter: true });
+    await strip().getByText("图片处理完成后发送").waitFor();
+    await topStop(p).click();
+    await button(p, "继续执行").waitFor();
+    await eventually(() => foreground.closed, "Stop did not release the foreground request");
+    await p.evaluate(() => window.finishImage());
+    await aboveDraft(1);
+    assert.equal(await draft(p).inputValue(), "after-stop");
+    assert.equal(received.length, 16, "Stopping this chat released the pending image send");
+    await remove().click();
+    console.log("PASS Stop while decoding cancels deferred delivery and keeps the image and text editable");
+
+    await holdDecode();
+    await paste(draft(p), [green], "", { enter: true });
+    await strip().getByText("图片处理完成后发送").waitFor();
+    await p.evaluate(() => {
+      window.pausedRefreshed = false;
+      const unsubscribe = window.zeroDesktop.agent.onResumableChanged((sessions) => {
+        if (!sessions.some((s) => s.title === "foreground while uploading")) return;
+        window.pausedRefreshed = true;
+        unsubscribe();
+      });
+    });
+    background.finish(" background complete");
+    await p.waitForFunction(() => window.pausedRefreshed);
+    await strip().getByText("图片处理完成后发送").waitFor();
+    script.push("after-stop-sent");
+    await p.evaluate(() => window.finishImage());
+    await reply("after-stop-sent");
+    checkRequest(await request(17), [green], "after-stop");
+    assert.equal(received.length, 17);
+    console.log("PASS another chat finishing cannot cancel a paused conversation's new image submission");
+
+    await fresh();
+    writeFileSync(join(workspace, "drawing.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="44" height="36"><circle cx="12" cy="15" r="9"/></svg>');
+    await draft(p).fill("compare @drawing.svg");
+    await p.getByRole("button", { name: /drawing\.svg/ }).first().click();
+    await aboveDraft(1);
+    script.push("compared-images");
+    await paste(draft(p), [orange], "", { enter: true });
+    await reply("compared-images");
+    const compared = (await request(18)).body.messages.findLast((m) => m.role === "user").content;
+    const pictures = compared.filter((part) => part.type === "image_url");
+    assert.equal(pictures.length, 2);
+    assert.match(pictures[0].image_url.url, /^data:image\/png;base64,iVBOR/);
+    assert.equal(pictures[1].image_url.url, orange.url);
+    console.log("PASS an SVG file mention and a pasted PNG send together in the displayed order");
+
+    await fresh();
+    const missing = join(workspace, "removed.png");
+    writeFileSync(missing, Buffer.from(green.url.split(",")[1], "base64"));
+    await draft(p).fill("keep my draft @removed.png");
+    await p.getByRole("button", { name: /removed\.png/ }).first().click();
+    await aboveDraft(1);
+    unlinkSync(missing);
+    await draft(p).press("Enter");
+    const warning = p.getByRole("alert").filter({ hasText: "removed.png" });
+    await warning.waitFor();
+    assert.equal(received.length, 18);
+    assert.equal((await draft(p).inputValue()).trim(), "keep my draft");
+    await remove().click();
+    await warning.waitFor({ state: "hidden" });
+    script.push("sent-replacement");
+    await paste(draft(p), [orange], "", { enter: true });
+    await reply("sent-replacement");
+    checkRequest(await request(19), [orange], "keep my draft");
+    console.log("PASS deleted selected image preserves the draft, shows a warning and accepts a replacement");
   });
 });

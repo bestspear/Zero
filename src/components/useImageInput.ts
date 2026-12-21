@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../store/useAppStore";
-import { composerFor } from "../store/conversationInput";
+import { changeComposer, composerFor } from "../store/conversationInput";
 import type { AttachmentRef } from "../types/agent";
 import {
   imageCountError,
@@ -9,6 +9,7 @@ import {
   MAX_BYTES,
   MAX_IMAGES,
   prepareImage,
+  prepareSelectedImage,
 } from "./imageInput";
 
 type Upload = {
@@ -23,7 +24,7 @@ type Upload = {
 export function useImageInput(owner: string, root: string, zh: boolean) {
   const tasks = useRef<Upload[]>([]);
   const [uploads, setUploads] = useState<Upload[]>([]);
-  const errors = useRef(new Map<string, string>());
+  const errors = useRef(new Map<string, { message: string; attachmentId?: string }>());
   const [, updateErrors] = useState(0);
   const waiting = useRef<symbol | null>(null);
   const [waitingOwner, setWaitingOwner] = useState<string | null>(null);
@@ -32,8 +33,8 @@ export function useImageInput(owner: string, root: string, zh: boolean) {
     waiting.current = null;
     setWaitingOwner(null);
   };
-  const setError = (message: string | null, id = owner) => {
-    if (message) errors.current.set(id, message);
+  const setError = (message: string | null, id = owner, attachmentId?: string) => {
+    if (message) errors.current.set(id, { message, attachmentId });
     else errors.current.delete(id);
     updateErrors((n) => n + 1);
   };
@@ -93,7 +94,8 @@ export function useImageInput(owner: string, root: string, zh: boolean) {
 
   const remove = (id: string) => {
     cancelSubmit();
-    if (errors.current.get(owner) === imageCountError(zh)) setError(null);
+    const error = errors.current.get(owner);
+    if (error?.message === imageCountError(zh) || error?.attachmentId === id) setError(null);
     const task = tasks.current.find((t) => t.preview.id === id && t.owner === owner);
     if (task) retire(task);
     else useAppStore.getState().removeAttachment(id);
@@ -111,41 +113,70 @@ export function useImageInput(owner: string, root: string, zh: boolean) {
   const submit = async (steer: boolean) => {
     if (errors.current.has(owner) || waiting.current) return;
     const pending = tasks.current.filter((t) => t.owner === owner);
-    if (pending.length) {
+    const original = composerFor(useAppStore.getState(), owner);
+    const selected = original.attachments.filter(isImageAttachment);
+    if (selected.length + pending.length > MAX_IMAGES) return setError(imageCountError(zh));
+    const diskImages = selected.filter((a) => !a.id.startsWith("img-"));
+    if (pending.length || diskImages.length) {
       const token = Symbol();
       waiting.current = token;
       setWaitingOwner(owner);
-      const before = useAppStore.getState();
-      const original = composerFor(before, owner);
       const allowedIds = new Set([
         ...original.attachments.map((a) => a.id),
         ...pending.map((t) => t.preview.id),
       ]);
       // Only send the draft the user actually submitted. Switching conversations,
       // editing, removing attachments or stopping a run cancels deferred delivery.
-      const unsubscribe = useAppStore.subscribe((state) => {
+      const unsubscribe = useAppStore.subscribe((state, previous) => {
+        if (waiting.current !== token) return;
         const next = composerFor(state, owner);
+        // A different chat finishing refreshes every paused-session object.
+        // Cancel only for a new stop/failure of the owning run, including
+        // immediate Stop before the main process has saved its checkpoint.
+        const event = state.eventTrace[0];
+        const stopped = event && event !== previous.eventTrace[0] &&
+          event.conversationId === owner && !event.isSubagentEvent &&
+          (event.type === "run_cancelled" || event.type === "run_error") &&
+          (event.runId === "__manual_stop__" ||
+            event.runId === previous.conversations.find((c) => c.id === owner)?.activeRunId);
         if (
-          waiting.current === token &&
-          (state.activeConversationId !== owner ||
-            next.text !== original.text ||
-            next.mode !== original.mode ||
-            next.attachments.some((a) => !allowedIds.has(a.id)) ||
-            original.attachments.some((a) => !next.attachments.includes(a)) ||
-            state.resumableSessions[owner] !== before.resumableSessions[owner])
+          stopped ||
+          state.activeConversationId !== owner ||
+          next.text !== original.text ||
+          next.mode !== original.mode ||
+          next.attachments.some((a) => !allowedIds.has(a.id)) ||
+          original.attachments.some((a) => !next.attachments.includes(a))
         )
           cancelSubmit();
       });
-      const results = await Promise.all(pending.map((t) => t.done));
-      unsubscribe();
-      if (waiting.current !== token) return;
-      cancelSubmit();
-      if (!results.every(Boolean) || errors.current.has(owner)) return;
+      const converted = new Map<string, AttachmentRef>();
+      try {
+        const results = await Promise.all(pending.map((t) => t.done));
+        if (!results.every(Boolean) || errors.current.has(owner)) return;
+        for (const source of diskImages) {
+          if (waiting.current !== token) return;
+          try {
+            const prepared = await prepareSelectedImage(source, root, zh);
+            if (prepared !== source) converted.set(source.id, prepared);
+          } catch (error) {
+            if (waiting.current === token)
+              setError(source.name + " " + (error instanceof Error ? error.message : String(error)), owner, source.id);
+            return;
+          }
+        }
+        if (waiting.current !== token || errors.current.has(owner)) return;
+      } finally {
+        unsubscribe();
+        if (waiting.current === token) cancelSubmit();
+      }
+      if (converted.size) {
+        useAppStore.setState((state) => changeComposer(state, {
+          attachments: composerFor(state, owner).attachments.map((a) => converted.get(a.id) ?? a),
+        }, owner));
+      }
     }
     const state = useAppStore.getState();
     if (state.activeConversationId !== owner) return;
-    const { attachments } = composerFor(state, owner);
-    if (attachments.filter(isImageAttachment).length > MAX_IMAGES) return setError(imageCountError(zh));
     if (steer) await state.interjectPrompt();
     else await state.sendPrompt();
   };
@@ -158,6 +189,6 @@ export function useImageInput(owner: string, root: string, zh: boolean) {
     setError,
     pending: uploads.filter((t) => t.owner === owner).map((t) => t.preview),
     waiting: waitingOwner === owner,
-    error: errors.current.get(owner),
+    error: errors.current.get(owner)?.message,
   };
 }

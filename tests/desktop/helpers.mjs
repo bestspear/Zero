@@ -8,7 +8,7 @@ import electron from "electron";
 
 export async function desktop(test) {
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), "zero-e2e-"));
-  const workspace = path.join(root, "workspace");
+  let workspace = path.join(root, "workspace");
   mkdirSync(path.join(root, "Zero"));
   mkdirSync(workspace);
   writeFileSync(path.join(root, ".test-profile"), "");
@@ -16,7 +16,7 @@ export async function desktop(test) {
   const errors = [];
   let app;
   async function launch() {
-    const env = { ...process.env, ZERO_E2E_ROOT: root, HOME: root };
+    const env = { ...process.env, ZERO_E2E_ROOT: root, ZERO_E2E_WORKSPACE: path.basename(workspace), HOME: root };
     delete env.ELECTRON_RUN_AS_NODE;
     delete env.VITE_DEV_SERVER_URL;
     app = await _electron.launch({
@@ -40,8 +40,12 @@ export async function desktop(test) {
     return { app, page, workspace };
   }
   try {
-    await test(await launch(), async () => {
+    await test(await launch(), async ({ changeWorkspace = false } = {}) => {
       await app.close();
+      if (changeWorkspace) {
+        workspace = path.join(root, "workspace-next");
+        mkdirSync(workspace);
+      }
       return launch();
     });
     assert.deepEqual(errors, []);
@@ -65,6 +69,25 @@ export const button = (p, name) => p.getByRole("button", { name, exact: true });
 export const topStop = (p) => button(p.locator("header"), "停止");
 export const draft = (p) => p.locator("main textarea").first();
 export const shortcut = process.platform === "darwin" ? "Meta" : "Control";
+
+// Exercise the real IPC and dialog options while keeping the OS prompt unattended.
+export async function answerRemoval(app, action, accept) {
+  await app.evaluate(({ dialog }, accept) => {
+    const original = dialog.showMessageBox;
+    globalThis.removal = null;
+    dialog.showMessageBox = async (owner, options) => {
+      dialog.showMessageBox = original;
+      globalThis.removal = options;
+      return { response: accept ? 1 : options.cancelId };
+    };
+  }, accept);
+  await action();
+  const options = await app.evaluate(() => globalThis.removal);
+  assert.equal(options?.type, "warning", "missing deletion confirmation");
+  assert.equal(options.cancelId, 0);
+  assert.equal(options.defaultId, 0);
+  return options;
+}
 
 export async function send(p, prompt, key = "Enter") {
   await draft(p).fill(prompt);

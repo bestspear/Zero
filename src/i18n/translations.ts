@@ -5,6 +5,7 @@ export interface Messages {
   common: {
     copy: string;
     copied: string;
+    copyFailed: string;
     open: string;
     clear: string;
     close: string;
@@ -303,6 +304,7 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
     common: {
       copy: "复制",
       copied: "已复制",
+      copyFailed: "复制失败，请重试",
       open: "打开",
       clear: "清空",
       close: "关闭",
@@ -638,6 +640,7 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
     common: {
       copy: "Copy",
       copied: "Copied",
+      copyFailed: "Copy failed. Try again",
       open: "Open",
       clear: "Clear",
       close: "Close",

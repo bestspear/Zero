@@ -1225,6 +1225,32 @@ export async function executeCoreTool(
           };
         }
 
+        if (isMac && !ctx.autoApprove) {
+          const zh = ctx.session.lastRunConfig?.locale !== "en-US";
+          const desktopOperations: Record<string, [string, string]> = {
+            clipboard_read: ["读取剪贴板并将文本发送给模型", "Read clipboard text and share it with the model"],
+            clipboard_write: ["替换剪贴板内容", "Replace clipboard contents"],
+            active_app: ["读取前台应用名称", "Read the frontmost app name"],
+            notify: ["发送系统通知", "Display a notification"],
+            screenshot: ["截取桌面屏幕", "Capture the desktop"],
+          };
+          if (Object.hasOwn(desktopOperations, action)) {
+            const summary = desktopOperations[action][zh ? 0 : 1];
+            const decision = await ctx.requestApproval({
+              title: summary,
+              description: zh ? "此操作会访问当前项目之外的系统功能。是否允许？"
+                : "This action accesses your desktop outside the project. Allow it?",
+              command: action === "clipboard_write" || action === "notify"
+                ? String(args.text ?? "").slice(0, 240) : undefined,
+              risk: action === "screenshot" || action === "clipboard_read" ? "high" : "medium",
+            });
+            if (decision !== "approved") {
+              return { ok: false, category: "terminal", summary, output: "Rejected by user" };
+            }
+            ensureCurrent();
+          }
+        }
+
         if (action === "clipboard_read" && isMac) {
           const { stdout } = await execFileAsync("pbpaste", [], {
             timeout: 5000,
@@ -1266,7 +1292,7 @@ export async function executeCoreTool(
             });
             p.on("close", (code) => {
               cleanup();
-              if (code === 0 || code === null) resolve();
+              if (code === 0) resolve();
               else reject(new Error(`pbcopy exited with code ${code}`));
             });
             p.stdin.on("error", () => {
@@ -1320,6 +1346,7 @@ export async function executeCoreTool(
               return { ok: false, category: "terminal", summary: `打开 ${target}`, output: "Rejected by user" };
             }
           }
+          ensureCurrent();
           await execFileAsync("open", ["-a", target], { timeout: 10_000, signal: ctx.signal });
           return { ok: true, category: "terminal", summary: `打开应用 ${target}`, output: `Opened ${target}` };
         }
@@ -1352,6 +1379,7 @@ export async function executeCoreTool(
               return { ok: false, category: "terminal", summary: "模拟按键", output: "Rejected by user" };
             }
           }
+          ensureCurrent();
           await execFileAsync(
             "osascript",
             [

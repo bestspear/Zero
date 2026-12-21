@@ -1,5 +1,5 @@
 import { MAX_VISION_IMAGES_PER_REQUEST } from "../../shared/modelInput";
-import { isDesktopRuntime, savePastedImage } from "../services/desktopBridge";
+import { isDesktopRuntime, previewWorkspaceFile, savePastedImage } from "../services/desktopBridge";
 import type { AttachmentRef } from "../types/agent";
 import {
   cacheImageThumbUrl,
@@ -81,13 +81,7 @@ function raster(image: HTMLImageElement, edge: number) {
   return canvas;
 }
 
-export async function prepareImage(
-  file: File,
-  src: string,
-  root: string,
-  id: string,
-  zh: boolean
-): Promise<AttachmentRef> {
+async function decodeImage(src: string, zh: boolean) {
   const image = new Image();
   image.src = src;
   try {
@@ -100,7 +94,41 @@ export async function prepareImage(
         : "Cannot decode this image. Use PNG, JPEG, GIF or WebP."
     );
   }
+  return image;
+}
 
+// File mentions, the paperclip and the file tree provide paths, unlike a
+// pasted File. Re-read the selected source so a deleted file or stale cached
+// thumbnail cannot silently submit an incomplete turn. Preserve the original
+// path for native vision formats and apply the same conversion as a paste
+// for browser-decodable formats such as SVG and AVIF.
+export async function prepareSelectedImage(attachment: AttachmentRef, root: string, zh: boolean) {
+  const file = await previewWorkspaceFile(root, attachment.path).catch(() => null);
+  if (file && file.size > MAX_BYTES) throw new Error(imageSizeError(zh));
+  if (!file?.base64 || (file.kind !== "image" && file.kind !== "svg")) {
+    throw new Error(zh
+      ? "图片不存在或无法读取，请重新选择。"
+      : "Image missing or unreadable. Select it again.");
+  }
+  const src = "data:" + file.mimeType + ";base64," + file.base64;
+  if (supported.test(file.mimeType)) {
+    await decodeImage(src, zh);
+    return attachment;
+  }
+  const data = dataImage(src, zh);
+  if (!data) throw new Error(zh ? "图片格式不支持。" : "Unsupported image format.");
+  const source = new File([data], attachment.name, { type: file.mimeType });
+  return prepareImage(source, src, root, "img-" + crypto.randomUUID(), zh);
+}
+
+export async function prepareImage(
+  file: File,
+  src: string,
+  root: string,
+  id: string,
+  zh: boolean
+): Promise<AttachmentRef> {
+  const image = await decodeImage(src, zh);
   let mimeType = file.type.startsWith("image/") ? file.type : guessImageMimeFromPath(file.name);
   // Preserve native bytes for vision models. Rasterize other formats that
   // Chromium decodes (e.g. SVG, BMP or AVIF) before the request is built.

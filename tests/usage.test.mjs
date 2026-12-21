@@ -328,3 +328,71 @@ test("AgentBridge tracks real primary, subagent, and compaction tokens, cached h
   // Live IPC updates were pushed on every call
   assert.ok(usageUpdates.length >= 4);
 });
+
+test("prompt token totals already include both cache reads and writes", () => {
+  const pricing = { inputPerMillionUsd: 10, cachedInputPerMillionUsd: 1, outputPerMillionUsd: 20 };
+  const cost = computeRecordCostUsd({
+    promptTokens: 1_000_000, cachedPromptTokens: 300_000, cacheWriteTokens: 500_000, completionTokens: 100_000
+  }, pricing);
+  // 0.2M direct, 0.3M read, 0.5M write and 0.1M output
+  assert.equal(cost, 2 + 0.3 + 6.25 + 2);
+});
+
+test("exports retain details beyond 60 rows and follow the selected date and price", () => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-usage-report-"));
+  try {
+    const store = new UsageStore(dir);
+    for (let i = 0; i < 82; i++) {
+      store.record({
+        conversationId: "conversation", sessionId: "conversation", role: "primary",
+        provider: "openai", model: "custom-test", promptTokens: 100_000, cachedPromptTokens: 0,
+        completionTokens: 0, requestBytes: 1, responseBytes: 1, latencyMs: 5, status: "ok",
+        timestamp: Date.now() - (i === 0 ? 45 * 86400000 : 0),
+      });
+    }
+    store.upsertModelPricing({ modelPattern: "custom-test", inputPerMillionUsd: 1, outputPerMillionUsd: 0 });
+    assert.equal(store.getSnapshot("7d").recentRecords.length, 60);
+    for (const [range, count] of [["7d", 81], ["all", 82]]) {
+      const json = JSON.parse(store.exportReport("json", range));
+      assert.equal(json.recentRecords.length, count);
+      assert.equal(json.summary.requests, count);
+      assert.equal(new Set(json.recentRecords.map(rec => rec.id)).size, count);
+      assert.ok(json.recentRecords.every(rec => rec.costUsd === 0.1 && rec.pricingSource === "custom"));
+      assert.equal(store.exportReport("csv", range).split("\n").length, count + 1);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("local day filters and 14-day charts span daylight saving changes without gaps", () => {
+  const savedTZ = process.env.TZ;
+  const dir = mkdtempSync(join(tmpdir(), "zero-usage-range-"));
+  try {
+    process.env.TZ = "America/New_York";
+    const store = new UsageStore(dir);
+    for (const month of [2, 10]) {
+      const now = new Date(2025, month, month === 2 ? 12 : 5, 14);
+      const firstDay = new Date(now);
+      firstDay.setDate(firstDay.getDate() - 6);
+      firstDay.setHours(0, 0, 0, 0);
+      for (const offset of [-1, 0]) {
+        store.record({
+          conversationId: "calendar", sessionId: "calendar", role: "primary", provider: "openai", model: "test",
+          promptTokens: 10, completionTokens: 1, requestBytes: 1, responseBytes: 1, latencyMs: 1,
+          timestamp: firstDay.getTime() + offset, status: "ok",
+        });
+      }
+      const snap = store.getSnapshot("7d", now.getTime());
+      assert.equal(snap.summary.requests, 1);
+      assert.equal(new Set(snap.dailySeries.map(p => p.date)).size, 14);
+      assert.equal(snap.dailySeries.at(-7).requests, 1);
+      assert.equal(snap.dailySeries.at(-8).requests, 1);
+    }
+    store.flushSync();
+  } finally {
+    if (savedTZ === undefined) delete process.env.TZ;
+    else process.env.TZ = savedTZ;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -87,6 +87,9 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
 
   const [addressDraft, setAddressDraft] = useState("https://example.com");
   const [addressFocused, setAddressFocused] = useState(false);
+  const [invalidAddress, setInvalidAddress] = useState(false);
+  const navigationAttempt = useRef(0);
+  const selectedTab = useRef<HTMLDivElement>(null);
   const [sessionPanelOpen, setSessionPanelOpen] = useState(false);
   const [toolsPanelOpen, setToolsPanelOpen] = useState(false);
   const [selectedTool, setSelectedTool] = useState("browser_snapshot");
@@ -100,15 +103,22 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
   const boundsRafRef = useRef<number | null>(null);
   const didAutoInitTabRef = useRef(false);
 
+  useEffect(() => {
+    navigationAttempt.current++;
+    setInvalidAddress(false);
+    setAddressFocused(false);
+    selectedTab.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeTab?.id]);
+
   // Sync address bar when active tab navigates or when last tab closes (unless user is typing)
   useEffect(() => {
-    if (addressFocused) return;
+    if (addressFocused || invalidAddress) return;
     if (!activeTab) {
       setAddressDraft("");
       return;
     }
     setAddressDraft(activeTab.url === "about:blank" ? "" : activeTab.url);
-  }, [activeTab?.id, activeTab?.url, addressFocused]);
+  }, [activeTab?.id, activeTab?.url, addressFocused, invalidAddress]);
 
   // Any modal overlay, layout resize drag, or non-webview tab must cleanly detach the native Chromium WebContentsView
   const hasOverlay =
@@ -218,13 +228,29 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
     e.preventDefault();
     const target = addressDraft.trim();
     if (!target) return;
-    setAddressFocused(false);
-    if (!activeTab) {
-      await browserBridge.createTab("webview", target);
-    } else {
-      await browserBridge.navigate(target, activeTab.id, activeTab.mode);
+    const attempt = ++navigationAttempt.current;
+    setInvalidAddress(false);
+    try {
+      await browserBridge.navigate(target, activeTab?.id, activeTab?.mode ?? "webview");
+      if (attempt === navigationAttempt.current) setAddressFocused(false);
+    } catch (error) {
+      // Keep an invalid address editable. Load errors are tracked per tab by Chromium.
+      if (attempt !== navigationAttempt.current) return;
+      const state = useAppStore.getState().browserState;
+      if (!String(error).includes("Invalid browser URL") &&
+          state.tabs.find((tab) => tab.id === activeTab?.id)?.navigationError) {
+        setAddressFocused(false);
+      } else {
+        setAddressDraft(target);
+        setInvalidAddress(true);
+      }
     }
-    await refreshBrowserSession();
+  };
+
+  const createHeadlessTab = async () => {
+    // Only a user-created background tab should take focus. An agent-created one stays in the background.
+    const created = await browserBridge.createTab("headless", "about:blank");
+    if (created) await browserBridge.switchTab(created.id);
   };
 
   const handleCaptureHeadless = async () => {
@@ -347,12 +373,22 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
 
       {/* Tab Strip (WebView + Headless Tabs) */}
       <div className="flex items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2 py-1.5">
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+        <div role="tablist" aria-label={isZh ? "浏览器标签" : "Browser tabs"} className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
           {browserState.tabs.map((tab) => {
             const isActive = tab.id === browserState.activeTabId;
             return (
               <div
                 key={tab.id}
+                ref={isActive ? selectedTab : undefined}
+                role="tab"
+                aria-label={tab.title || tab.url}
+                aria-selected={isActive}
+                tabIndex={0}
+                onKeyDown={(event) => {
+                  if (event.target !== event.currentTarget || ![" ", "Enter"].includes(event.key)) return;
+                  event.preventDefault();
+                  void browserBridge.switchTab(tab.id);
+                }}
                 onClick={() => void browserBridge.switchTab(tab.id)}
                 className={`group flex max-w-[165px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] transition ${
                   isActive
@@ -379,7 +415,8 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
                     e.stopPropagation();
                     void browserBridge.closeTab(tab.id);
                   }}
-                  className="rounded p-0.5 text-[var(--text-muted)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                  aria-label={isZh ? "关闭浏览器标签" : "Close browser tab"}
+                  className="rounded p-0.5 text-[var(--text-muted)] opacity-0 focus:opacity-100 transition group-hover:opacity-100 hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-2.5 w-2.5" />
                 </button>
@@ -401,7 +438,7 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
           <button
             type="button"
             disabled={!inDesktop}
-            onClick={() => void browserBridge.createTab("headless", "https://example.com")}
+            onClick={() => void createHeadlessTab()}
             title={t.sidePane.browser.newHeadlessTab}
             className="flex h-6 items-center gap-1 rounded-md px-1.5 text-[10.5px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
           >
@@ -444,7 +481,13 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
         <form onSubmit={(e) => void handleNavigateSubmit(e)} className="min-w-0 flex-1">
           <input
             value={addressDraft}
-            onChange={(e) => setAddressDraft(e.target.value)}
+            aria-invalid={invalidAddress}
+            onChange={(e) => {
+              navigationAttempt.current++;
+              setAddressFocused(true);
+              setInvalidAddress(false);
+              setAddressDraft(e.target.value);
+            }}
             onFocus={(e) => {
               setAddressFocused(true);
               e.currentTarget.select();
@@ -505,6 +548,15 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
           </button>
         )}
       </div>
+
+      {(invalidAddress || activeTab?.navigationError) && (
+        <p role="alert" className="shrink-0 break-words border-b border-[var(--border-subtle)] px-3 py-1.5 text-xs text-rose-600 dark:text-rose-400">
+          {invalidAddress
+            ? isZh ? "无法打开这个地址。请检查网址和端口，仅支持 HTTP、HTTPS 和 about:blank。"
+              : "Check the address and port. Only HTTP, HTTPS and about:blank are supported."
+            : (isZh ? "网页加载失败，请重试。" : "Page failed to load. Try again. ") + activeTab?.navigationError}
+        </p>
+      )}
 
       {/* Collapsible Shared Session (Cache + Cookie) Panel */}
       {sessionPanelOpen && (
@@ -603,7 +655,7 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
               </button>
               <button
                 type="button"
-                onClick={() => void browserBridge.createTab("headless", "https://example.com")}
+                onClick={() => void createHeadlessTab()}
                 className="rounded-lg border border-[var(--border-strong)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 {t.sidePane.browser.openHeadlessBtn}
@@ -630,7 +682,7 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
             <div className="mb-3 flex items-center gap-2">
               <button
                 type="button"
-                disabled={capturingHeadless}
+                disabled={capturingHeadless || activeTab.loading}
                 onClick={() => void handleCaptureHeadless()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-50"
               >
@@ -678,17 +730,17 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
       {/* Collapsible CDP Model Browser Tools Console */}
       {toolsPanelOpen && (
         <div className="flex h-[240px] shrink-0 flex-col border-t border-[var(--border-strong)] bg-[var(--bg-surface)]">
-          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-1.5">
             <span className="text-[11.5px] font-medium text-[var(--text-primary)]">
               {t.sidePane.browser.toolsDrawerTitle(browserTools.length)}
             </span>
-            <div className="flex items-center gap-1.5">
+            <div className="flex min-w-0 flex-1 basis-[325px] items-center justify-end gap-1.5">
               <select
                 value={toolTargetMode}
                 onChange={(e) =>
                   setToolTargetMode(e.target.value as "active" | "headless" | "webview")
                 }
-                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] focus:outline-none"
+                className="min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] focus:outline-none"
               >
                 <option value="active">{t.sidePane.browser.toolTargetActive}</option>
                 <option value="headless">{t.sidePane.browser.toolTargetHeadless}</option>
@@ -698,7 +750,7 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
               <select
                 value={selectedTool}
                 onChange={(e) => handleToolSelect(e.target.value)}
-                className="max-w-[170px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)] focus:outline-none"
+                className="min-w-0 max-w-[170px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)] focus:outline-none"
               >
                 {browserTools.map((tool) => (
                   <option key={tool.name} value={tool.name}>
@@ -711,7 +763,7 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
                 type="button"
                 disabled={runningTool}
                 onClick={() => void handleExecuteTool()}
-                className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-50"
+                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-50"
               >
                 {runningTool ? (
                   <Loader2 className="h-3 w-3 animate-spin" />

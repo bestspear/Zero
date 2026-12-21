@@ -22,31 +22,35 @@ export async function fetchProviderModels(params: {
     (params.existingModels || []).map((m) => [m.id, m])
   );
 
-  const mergeModel = (
-    id: string,
-    name?: string,
-    defaultEnabled = false
-  ): ConfiguredModel => {
-    const prev = existingById.get(id);
-    // Only preserve explicit user-configured per-model context overrides; never auto-stamp
-    // remote/hardcoded 200K limits onto fetched models so Settings' default context window stays authoritative.
-    return {
-      id,
-      name: prev?.name || name || id,
-      ...(typeof prev?.contextWindowTokens === "number"
-        ? { contextWindowTokens: prev.contextWindowTokens }
-        : {}),
-      enabled: prev ? prev.enabled : defaultEnabled,
-    };
-  };
-
-  const appendManualModels = (models: ConfiguredModel[]): ConfiguredModel[] => {
-    const seen = new Set(models.map((m) => m.id));
-    for (const prev of params.existingModels || []) {
-      if (prev.id && !seen.has(prev.id)) {
-        seen.add(prev.id);
-        models.push(prev);
-      }
+  // Catalogs come from third-party gateways. Invalid display names must not
+  // reach the renderer's model search, and duplicate IDs are a single choice.
+  const mergeCatalog = (
+    raw: unknown,
+    extract: (entry: Record<string, unknown>) => { id: unknown; name?: unknown } | null,
+    autoEnable: number,
+    sort = false
+  ): ConfiguredModel[] => {
+    if (!Array.isArray(raw)) throw new Error("Invalid models response: expected a model list");
+    const catalog = new Map<string, string>();
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const model = extract(item);
+      if (!model || typeof model.id !== "string") continue;
+      const id = model.id.trim();
+      if (!id || catalog.has(id)) continue;
+      catalog.set(id, typeof model.name === "string" && model.name.trim() ? model.name.trim() : id);
+    }
+    if (raw.length && !catalog.size) throw new Error("No valid chat models found in model list");
+    const entries = [...catalog.entries()];
+    if (sort) entries.sort(([a], [b]) => a.localeCompare(b));
+    const models = entries.map(([id, name], index): ConfiguredModel => {
+      // Preserve user choices and explicit context overrides. Remote default
+      // limits must never replace the window configured in settings.
+      const prev = existingById.get(id);
+      return prev ?? { id, name, enabled: index < autoEnable };
+    });
+    for (const prev of existingById.values()) {
+      if (!catalog.has(prev.id)) models.push(prev);
     }
     return models;
   };
@@ -60,15 +64,10 @@ export async function fetchProviderModels(params: {
       if (!res.ok) {
         throw new Error(`Ollama API ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
       }
-      const json = (await res.json()) as {
-        models?: Array<{ name: string; model?: string }>;
-      };
-      const raw = json.models || [];
-      const models = appendManualModels(
-        raw
-          .map((m, idx) => mergeModel(m.name || m.model || "", m.name, idx < 5))
-          .filter((m) => Boolean(m.id))
-      );
+      const json = (await res.json()) as Record<string, unknown>;
+      const models = mergeCatalog(json.models, (m) => ({
+        id: typeof m.name === "string" && m.name.trim() ? m.name : m.model,
+      }), 5);
       return { ok: true, models, latencyMs: Date.now() - start };
     }
 
@@ -93,19 +92,14 @@ export async function fetchProviderModels(params: {
       if (!res.ok) {
         throw new Error(`Anthropic API ${res.status}: ${(await res.text().catch(() => "")).slice(0, 240)}`);
       }
-      const json = (await res.json()) as {
-        data?: Array<{ id: string; display_name?: string }>;
-      };
-      const raw = json.data || [];
-      const models = appendManualModels(
-        raw.map((m, idx) => mergeModel(m.id, m.display_name || m.id, idx < 4))
-      );
+      const json = (await res.json()) as Record<string, unknown>;
+      const models = mergeCatalog(json.data, (m) => ({ id: m.id, name: m.display_name }), 4);
       return { ok: true, models, latencyMs: Date.now() - start };
     }
 
     if (params.protocol === "gemini") {
       const base = cleanUrl(params.baseUrl || "https://generativelanguage.googleapis.com");
-      const modelsBase = base.endsWith("/v1beta/models")
+      const modelsBase = /\/v1(beta)?\/models$/i.test(base)
         ? base
         : /\/v1(beta)?$/i.test(base)
           ? `${base}/models`
@@ -117,25 +111,14 @@ export async function fetchProviderModels(params: {
       if (!res.ok) {
         throw new Error(`Gemini API ${res.status}: ${(await res.text().catch(() => "")).slice(0, 240)}`);
       }
-      const json = (await res.json()) as {
-        models?: Array<{
-          name: string;
-          displayName?: string;
-          inputTokenLimit?: number;
-          supportedGenerationMethods?: string[];
-        }>;
-      };
-      const raw = (json.models || []).filter(
-        (m) =>
-          !m.supportedGenerationMethods ||
-          m.supportedGenerationMethods.includes("generateContent")
-      );
-      const models = appendManualModels(
-        raw.map((m, idx) => {
-          const cleanId = m.name.replace(/^models\//, "");
-          return mergeModel(cleanId, m.displayName || cleanId, idx < 4);
-        })
-      );
+      const json = (await res.json()) as Record<string, unknown>;
+      const models = mergeCatalog(json.models, (m) => {
+        const methods = m.supportedGenerationMethods;
+        if (typeof m.name !== "string" || (methods && (!Array.isArray(methods) || !methods.includes("generateContent")))) {
+          return null;
+        }
+        return { id: m.name.trim().replace(/^models\//, ""), name: m.displayName };
+      }, 4);
       return { ok: true, models, latencyMs: Date.now() - start };
     }
 
@@ -182,40 +165,13 @@ export async function fetchProviderModels(params: {
       throw new Error("Invalid models response: expected a data or models array");
     }
 
-    const rawList = Array.isArray(json.data)
-      ? json.data
-      : Array.isArray(json.models)
-        ? json.models.map((m) => ({
-            id: m.id || m.name || "",
-            name: m.name,
-            context_length: m.context_length,
-            max_model_len: undefined,
-          }))
-        : [];
-
-    const seen = new Set<string>();
-    const models: ConfiguredModel[] = [];
-    const sorted = rawList
-      .filter((m) => typeof m?.id === "string" && m.id.trim())
-      .map((m) => ({ ...m, id: m.id.trim() }))
-      .sort((a, b) => a.id.localeCompare(b.id));
-
-    for (const item of sorted) {
-      if (seen.has(item.id)) continue;
-      seen.add(item.id);
-      // Enable up to first 6 models automatically if none were enabled previously
-      const shouldEnableDefault =
-        existingById.size === 0 && models.length < 6;
-      models.push(mergeModel(item.id, item.name || item.id, shouldEnableDefault));
-    }
-
-    // Preserve any user-manually-added models that weren't in the remote response
-    for (const prev of params.existingModels || []) {
-      if (!seen.has(prev.id)) {
-        models.push(prev);
-      }
-    }
-
+    const hasData = Array.isArray(json.data);
+    const models = mergeCatalog(
+      hasData ? json.data : json.models,
+      (m) => ({ id: hasData ? m.id : m.id || m.name, name: m.name }),
+      existingById.size === 0 ? 6 : 0,
+      true
+    );
     return { ok: true, models, latencyMs: Date.now() - start };
   } catch (err) {
     return {

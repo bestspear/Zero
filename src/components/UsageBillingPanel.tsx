@@ -76,6 +76,19 @@ export const UsageBillingPanel: React.FC = () => {
   const [hoveredDate, setHoveredDate] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
 
+  const [error, setError] = useState("");
+  const saveChange = async (operation: () => Promise<void>) => {
+    setError("");
+    try {
+      await operation();
+      return true;
+    } catch {
+      setError(isZh ? "保存失败，之前的设置和记录已保留。请检查磁盘空间和写入权限后重试。" :
+        "Could not save changes. Previous settings and records were kept. Check free space and write access.");
+      return false;
+    }
+  };
+
   // Pricing & budget form state
   const [rateDraft, setRateDraft] = useState("7.25");
   const [dailyBudgetDraft, setDailyBudgetDraft] = useState("");
@@ -125,8 +138,12 @@ export const UsageBillingPanel: React.FC = () => {
   );
 
   const handleExport = async (format: "csv" | "json") => {
-    const content = await exportUsageReport(format, range);
-    if (!content) return;
+    setError("");
+    const content = await exportUsageReport(format, range).catch(() => "");
+    if (!content) {
+      setError(isZh ? "导出失败，请重试。" : "Could not export the report. Try again.");
+      return;
+    }
     const blob = new Blob([content], {
       type: format === "json" ? "application/json;charset=utf-8" : "text/csv;charset=utf-8",
     });
@@ -137,38 +154,44 @@ export const UsageBillingPanel: React.FC = () => {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleSaveBudget = async () => {
     const curCurrency = billing?.currency ?? "CNY";
-    const parsedRate = Number(rateDraft);
-    const rate = Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : 7.25;
+    setBudgetSaved(false);
+    const rate = Number(Number(rateDraft).toFixed(4));
+    if (!Number.isFinite(rate) || rate <= 0) {
+      setError(isZh ? "请输入有效的正数汇率。" : "Enter a valid positive exchange rate.");
+      return;
+    }
     const div = curCurrency === "CNY" ? rate : 1;
-    const dNum = Number(dailyBudgetDraft.trim());
-    const mNum = Number(monthlyBudgetDraft.trim());
-    await updateBillingSettings({
-      usdToCnyRate: rate,
-      dailyBudgetUsd: dailyBudgetDraft.trim() && Number.isFinite(dNum) && dNum > 0 ? dNum / div : null,
-      monthlyBudgetUsd: monthlyBudgetDraft.trim() && Number.isFinite(mNum) && mNum > 0 ? mNum / div : null,
-    });
+    const budget = (value: string) => value.trim() ? Number((Number(value) / div).toFixed(4)) : null;
+    const dailyBudgetUsd = budget(dailyBudgetDraft);
+    const monthlyBudgetUsd = budget(monthlyBudgetDraft);
+    if ([dailyBudgetUsd, monthlyBudgetUsd].some(v => v !== null && (!Number.isFinite(v) || v <= 0))) {
+      setError(isZh ? "预算须为正数，留空表示不限。" : "Use positive budgets or leave blank for unlimited.");
+      return;
+    }
+    if (!await saveChange(() => updateBillingSettings({ usdToCnyRate: rate, dailyBudgetUsd, monthlyBudgetUsd }))) return;
     setBudgetSaved(true);
     setTimeout(() => setBudgetSaved(false), 1500);
   };
 
   const handleAddPricingRule = async () => {
     const pat = rulePattern.trim();
-    if (!pat) return;
-    const inp = Math.max(0, Number(ruleInput) || 0);
-    const out = Math.max(0, Number(ruleOutput) || 0);
-    const cachedRaw = ruleCached.trim();
-    const cached = cachedRaw !== "" && Number.isFinite(Number(cachedRaw)) ? Math.max(0, Number(cachedRaw)) : undefined;
-    await upsertModelPricing({
+    const valid = (v: string) => v.trim() && Number.isFinite(Number(v)) && Number(v) >= 0;
+    if (!pat || !valid(ruleInput) || !valid(ruleOutput) || (ruleCached.trim() && !valid(ruleCached))) {
+      setError(isZh ? "请填写模型、输入和输出单价。单价不能为负数，缓存单价可留空。" :
+        "Enter a model and non-negative input and output rates. The cache rate is optional.");
+      return;
+    }
+    if (!await saveChange(() => upsertModelPricing({
       modelPattern: pat,
-      inputPerMillionUsd: inp,
-      ...(cached !== undefined ? { cachedInputPerMillionUsd: cached } : {}),
-      outputPerMillionUsd: out,
-    });
+      inputPerMillionUsd: Number(ruleInput),
+      ...(ruleCached.trim() ? { cachedInputPerMillionUsd: Number(ruleCached) } : {}),
+      outputPerMillionUsd: Number(ruleOutput),
+    }))) return;
     setRulePattern("");
     setRuleInput("");
     setRuleCached("");
@@ -214,6 +237,11 @@ export const UsageBillingPanel: React.FC = () => {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-5 py-4 space-y-4">
+      {error && (
+        <div role="alert" className="sticky top-0 z-10 rounded-lg border border-rose-500/40 bg-[var(--bg-elevated)] p-2 text-xs text-rose-500">
+          {error}
+        </div>
+      )}
       {/* Top Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
@@ -240,7 +268,7 @@ export const UsageBillingPanel: React.FC = () => {
               <button
                 key={cur}
                 type="button"
-                onClick={() => void updateBillingSettings({ currency: cur })}
+                onClick={() => void saveChange(() => updateBillingSettings({ currency: cur }))}
                 className={`rounded-md px-2 py-0.5 font-mono transition ${
                   (billing?.currency ?? "CNY") === cur
                     ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
@@ -283,8 +311,7 @@ export const UsageBillingPanel: React.FC = () => {
               <button
                 type="button"
                 onClick={async () => {
-                  await clearUsageHistory();
-                  setConfirmClear(false);
+                  if (await saveChange(() => clearUsageHistory())) setConfirmClear(false);
                 }}
                 className="h-7 rounded-lg bg-rose-500/20 px-2 text-[11px] font-medium text-rose-400 transition hover:bg-rose-500/30"
               >
@@ -565,7 +592,7 @@ export const UsageBillingPanel: React.FC = () => {
           <button
             key={st.id}
             type="button"
-            onClick={() => setSubView(st.id)}
+            onClick={() => { setSubView(st.id); setError(""); }}
             className={`rounded-md px-2.5 py-1 text-[11.5px] font-medium transition ${
               subView === st.id
                 ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
@@ -787,14 +814,15 @@ export const UsageBillingPanel: React.FC = () => {
             <div className="text-[12px] font-semibold text-[var(--text-primary)]">
               {isZh ? "币种、汇率与预算上限" : "Currency, Exchange Rate & Budgets"}
             </div>
-            <div className="grid grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-3 gap-2.5" onChange={() => { setError(""); setBudgetSaved(false); }}>
               <div>
                 <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
                   USD → CNY
                 </label>
                 <input
-                  type="number"
-                  step="0.05"
+                  type="text"
+                  inputMode="decimal"
+                  aria-label="USD → CNY"
                   value={rateDraft}
                   onChange={(e) => setRateDraft(e.target.value)}
                   className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
@@ -807,9 +835,10 @@ export const UsageBillingPanel: React.FC = () => {
                     : `Daily Budget (${billing?.currency ?? "CNY"})`}
                 </label>
                 <input
-                  type="number"
-                  step="1"
+                  type="text"
+                  inputMode="decimal"
                   placeholder={isZh ? "不限" : "Unlimited"}
+                  aria-label={isZh ? "每日预算" : "Daily Budget"}
                   value={dailyBudgetDraft}
                   onChange={(e) => setDailyBudgetDraft(e.target.value)}
                   className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
@@ -822,9 +851,10 @@ export const UsageBillingPanel: React.FC = () => {
                     : `Monthly Budget (${billing?.currency ?? "CNY"})`}
                 </label>
                 <input
-                  type="number"
-                  step="5"
+                  type="text"
+                  inputMode="decimal"
                   placeholder={isZh ? "不限" : "Unlimited"}
+                  aria-label={isZh ? "每月预算" : "Monthly Budget"}
                   value={monthlyBudgetDraft}
                   onChange={(e) => setMonthlyBudgetDraft(e.target.value)}
                   className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
@@ -861,24 +891,24 @@ export const UsageBillingPanel: React.FC = () => {
                 className="col-span-4 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
               />
               <input
-                type="number"
-                step="0.01"
+                type="text"
+                inputMode="decimal"
                 placeholder={isZh ? "输入 $/1M" : "Input $/1M"}
                 value={ruleInput}
                 onChange={(e) => setRuleInput(e.target.value)}
                 className="col-span-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
               />
               <input
-                type="number"
-                step="0.01"
+                type="text"
+                inputMode="decimal"
                 placeholder={isZh ? "缓存 $/1M" : "Cache $/1M"}
                 value={ruleCached}
                 onChange={(e) => setRuleCached(e.target.value)}
                 className="col-span-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
               />
               <input
-                type="number"
-                step="0.01"
+                type="text"
+                inputMode="decimal"
                 placeholder={isZh ? "输出 $/1M" : "Output $/1M"}
                 value={ruleOutput}
                 onChange={(e) => setRuleOutput(e.target.value)}
@@ -912,7 +942,7 @@ export const UsageBillingPanel: React.FC = () => {
                       <span>Out ${rule.outputPerMillionUsd}</span>
                       <button
                         type="button"
-                        onClick={() => void deleteModelPricing(rule.modelPattern)}
+                        onClick={() => void saveChange(() => deleteModelPricing(rule.modelPattern))}
                         className="text-[var(--text-muted)] transition hover:text-rose-400"
                         title={isZh ? "删除自定义单价" : "Delete custom rate"}
                       >

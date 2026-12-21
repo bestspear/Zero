@@ -1,3 +1,4 @@
+import { useCopyText } from "./useCopyText";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -25,7 +26,6 @@ const UserTurn: React.FC<{ msg: UserMessage; workspacePath: string }> = React.me
   const t = useI18n();
   const locale = useAppStore((s) => s.locale);
   const isZh = locale === "zh-CN";
-  const [copied, setCopied] = useState(false);
   const openFilePreview = useAppStore((s) => s.openFilePreview);
   const setSidePaneTab = useAppStore((s) => s.setSidePaneTab);
   const toggleDir = useAppStore((s) => s.toggleDir);
@@ -41,16 +41,7 @@ const UserTurn: React.FC<{ msg: UserMessage; workspacePath: string }> = React.me
   }, [msg.attachments]);
   const hasText = msg.content.trim().length > 0;
 
-  const handleCopy = async () => {
-    if (!hasText) return;
-    try {
-      await navigator.clipboard.writeText(msg.content);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1400);
-    } catch {
-      // Clipboard unavailable; do not show false "Copied" badge
-    }
-  };
+  const { copy: handleCopy, copied, failed } = useCopyText(msg.content);
 
   return (
     <div className="group flex min-w-0 flex-col items-end">
@@ -106,14 +97,14 @@ const UserTurn: React.FC<{ msg: UserMessage; workspacePath: string }> = React.me
         )}
       </div>
       {hasText && (
-        <div className="mt-1 flex items-center gap-1 pr-1 opacity-0 transition group-hover:opacity-100">
+        <div className="mt-1 flex items-center gap-1 pr-1 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
           <button
             type="button"
             onClick={handleCopy}
             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-            <span>{copied ? t.common.copied : t.common.copy}</span>
+            <span aria-live="polite">{failed ? t.common.copyFailed : copied ? t.common.copied : t.common.copy}</span>
           </button>
         </div>
       )}
@@ -127,23 +118,13 @@ const AssistantTurn: React.FC<{
   conversationRunning: boolean;
 }> = React.memo(({ msg, conversationId, conversationRunning }) => {
   const t = useI18n();
-  const [copied, setCopied] = useState(false);
 
   const fullText = responseText(msg);
   const zh = useAppStore((s) => s.locale === "zh-CN");
   const saveResponse = useAppStore((s) => s.saveResponseArtifact);
   const saved = useAppStore((s) => Boolean(s.artifacts[replyArtifactId(conversationId, msg.id)]));
 
-  const handleCopy = async () => {
-    if (!fullText) return;
-    try {
-      await navigator.clipboard.writeText(fullText);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1400);
-    } catch {
-      // Clipboard unavailable
-    }
-  };
+  const { copy: handleCopy, copied, failed } = useCopyText(fullText);
 
   const isMsgActivelyStreaming = conversationRunning && msg.status === "streaming";
 
@@ -194,7 +175,7 @@ const AssistantTurn: React.FC<{
               ) : (
                 <Copy className="h-3 w-3" />
               )}
-              <span>{copied ? t.common.copied : t.chat.copyResponse}</span>
+              <span aria-live="polite">{failed ? t.common.copyFailed : copied ? t.common.copied : t.chat.copyResponse}</span>
             </button>
             <button
               type="button"
@@ -220,7 +201,7 @@ export const ChatStage: React.FC = () => {
   );
   const workspace = useAppStore((s) => s.workspace);
   const agentConfig = useAppStore((s) => s.agentConfig);
-  const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
+  const openSettingsTab = useAppStore((s) => s.openSettingsTab);
   const density = useAppStore((s) => s.density);
   const activeConversationId = activeConv?.id ?? "";
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -449,7 +430,7 @@ export const ChatStage: React.FC = () => {
               <div className="mt-6">
                 <button
                   type="button"
-                  onClick={() => setSettingsOpen(true)}
+                  onClick={() => openSettingsTab("providers")}
                   className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-4 py-2.5 text-[12.5px] text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
                 >
                   <Server className="h-3.5 w-3.5 text-[var(--text-muted)]" />

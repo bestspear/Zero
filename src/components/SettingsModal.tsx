@@ -176,6 +176,7 @@ export const SettingsModal: React.FC = () => {
   const [fetchingModels, setFetchingModels] = useState(false);
   const [fetchStatus, setFetchStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const [provSaved, setProvSaved] = useState(false);
+  const [providerWriteFailed, setProviderWriteFailed] = useState(false);
 
   // Context & Constraints tab state
   const context = useContextSettings();
@@ -183,6 +184,7 @@ export const SettingsModal: React.FC = () => {
   const [constraintsText, setConstraintsText] = useState("");
   const [overrideFailed, setOverrideFailed] = useState(false);
 
+  const [failedSkillId, setFailedSkillId] = useState<string | null>(null);
   const [expandedSkillId, setExpandedSkillId] = useState<string | null>(null);
   const fetchSeqRef = useRef(0);
   const selectedProviderIdRef = useRef<string | null>(null);
@@ -193,7 +195,8 @@ export const SettingsModal: React.FC = () => {
 
   // Initialize Context & Rules fields ONLY when the modal opens (or when agentConfig first hydrates while open),
   // so toggling models / saving providers never wipes unsaved Context edits or hides the visible API key.
-  useEffect(() => {
+  // Hydrate before paint to avoid clobbering an immediate edit on reopen.
+  useLayoutEffect(() => {
     if (!open) {
       initializedForOpenRef.current = false;
       return;
@@ -230,6 +233,7 @@ export const SettingsModal: React.FC = () => {
   // for a frame after selecting a different provider.
   useLayoutEffect(() => {
     fetchSeqRef.current += 1;
+    setProviderWriteFailed(false);
     if (!open || !selectedProvider) return;
     setProvName(selectedProvider.name);
     setProvProtocol(selectedProvider.protocol);
@@ -305,6 +309,18 @@ export const SettingsModal: React.FC = () => {
   const isZh = locale === "zh-CN";
   const inDesktop = isDesktopRuntime();
 
+  const commitProviderChange = async (write: () => Promise<void>) => {
+    setProviderWriteFailed(false);
+    setProvSaved(false);
+    try {
+      await write();
+      return true;
+    } catch {
+      setProviderWriteFailed(true);
+      return false;
+    }
+  };
+
   const handleAddPreset = async (preset: (typeof PROVIDER_PRESETS)[number]) => {
     const id = `prov-${preset.key}-${Date.now().toString(36).slice(-4)}`;
     const created: ProviderConfig = {
@@ -316,8 +332,7 @@ export const SettingsModal: React.FC = () => {
       enabled: true,
       models: [],
     };
-    await upsertProvider(created);
-    setSelectedProviderId(id);
+    if (await commitProviderChange(() => upsertProvider(created))) setSelectedProviderId(id);
     setAddingPresetOpen(false);
   };
 
@@ -334,6 +349,7 @@ export const SettingsModal: React.FC = () => {
   const persistCurrentProvider = async (nextModels?: ConfiguredModel[]) => {
     if (!providerDraft) return;
     const seq = ++fetchSeqRef.current;
+    setProviderWriteFailed(false);
     setFetchingModels(false);
     setFetchStatus(null);
     setProvSaved(false);
@@ -353,6 +369,7 @@ export const SettingsModal: React.FC = () => {
 
   const handleFetchModels = async () => {
     if (!providerDraft) return;
+    setProviderWriteFailed(false);
     const targetProvId = providerDraft.id;
     const seq = ++fetchSeqRef.current;
     setProvSaved(false);
@@ -403,18 +420,28 @@ export const SettingsModal: React.FC = () => {
     const id = manualModelId.trim();
     if (!id || !selectedProvider) return;
     if (provModels.some((m) => m.id === id)) {
-      setManualModelId("");
+      setModelSearch(id);
+      setFetchStatus({ ok: false, msg: isZh ? "此模型已存在，可在下方启用。" : "Model already exists. Enable it below." });
       return;
     }
     const ctxNum = Number(manualModelCtx);
+    if (manualModelCtx.trim() && (!Number.isInteger(ctxNum) || ctxNum < 4096 || ctxNum > MAX_CONTEXT_WINDOW_TOKENS)) {
+      setFetchStatus({
+        ok: false,
+        msg: isZh
+          ? `上下文大小需为 4096 到 ${MAX_CONTEXT_WINDOW_TOKENS} 之间的整数。`
+          : `Context size must be an integer from 4096 to ${MAX_CONTEXT_WINDOW_TOKENS}.`,
+      });
+      return;
+    }
     const nextModel: ConfiguredModel = {
       id,
       name: id,
-      contextWindowTokens:
-        ctxNum >= 4096 ? Math.min(MAX_CONTEXT_WINDOW_TOKENS, ctxNum) : undefined,
+      contextWindowTokens: ctxNum || undefined,
       enabled: true,
     };
     const nextModels = [nextModel, ...provModels];
+    setModelSearch("");
     setProvModels(nextModels);
     setManualModelId("");
     setManualModelCtx("");
@@ -446,8 +473,7 @@ export const SettingsModal: React.FC = () => {
   };
 
   const handleDeleteProvider = async (id: string) => {
-    await deleteProvider(id);
-    if (selectedProviderId === id) {
+    if (await commitProviderChange(() => deleteProvider(id)) && selectedProviderIdRef.current === id) {
       setSelectedProviderId(null);
     }
   };
@@ -477,6 +503,7 @@ export const SettingsModal: React.FC = () => {
     try {
       const res = await importMcpJson(mcpJsonInput.trim());
       setMcpJsonInput("");
+      const connected = res.servers.filter((s) => res.imported.includes(s.name) && s.status === "connected").length;
       if (res.errors.length > 0) {
         setMcpStatusMsg({
           ok: false,
@@ -488,8 +515,8 @@ export const SettingsModal: React.FC = () => {
         setMcpStatusMsg({
           ok: true,
           msg: isZh
-            ? `已导入并连接 ${res.imported.length} 个 MCP 服务`
-            : `Imported and connected ${res.imported.length} MCP server(s)`,
+            ? `已导入 ${res.imported.length} 个 MCP 服务，已连接 ${connected} 个`
+            : `Imported ${res.imported.length} MCP server(s), connected ${connected}`,
         });
       }
     } catch (err) {
@@ -678,6 +705,12 @@ export const SettingsModal: React.FC = () => {
             </div>
           )}
 
+          {tab === "providers" && providerWriteFailed && (
+            <div role="alert" className="mx-5 mt-3 rounded-lg bg-rose-500/10 px-3 py-2 text-[12px] text-rose-500">
+              {isZh ? "供应商配置保存失败，请重试。" : "Failed to save provider settings. Please try again."}
+            </div>
+          )}
+
           {/* TAB 1: Multi-Provider & Live Model Loader */}
           {tab === "providers" && (
             <div className="flex min-h-0 flex-1">
@@ -854,6 +887,12 @@ export const SettingsModal: React.FC = () => {
                       </div>
                     </div>
 
+                    {provEnabled && provProtocol !== "ollama" && !provApiKey.trim() && provModels.some((m) => m.enabled) && (
+                      <div role="alert" className="rounded-lg bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-700 dark:text-amber-300">
+                        {isZh ? "发送消息前，请填写 API Key 并保存配置。" : "Enter and save an API key before sending a message."}
+                      </div>
+                    )}
+
                     {/* Provider Action Bar */}
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
                       <label className="flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-secondary)]">
@@ -983,6 +1022,12 @@ export const SettingsModal: React.FC = () => {
                         <input
                           value={manualModelCtx}
                           onChange={(e) => setManualModelCtx(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                              e.preventDefault();
+                              void handleAddManualModel();
+                            }
+                          }}
                           placeholder={isZh ? "上下文(可选)" : "Ctx (opt)"}
                           className="w-24 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-1 font-mono text-[11.5px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
                         />
@@ -1044,7 +1089,7 @@ export const SettingsModal: React.FC = () => {
                                       <button
                                         type="button"
                                         onClick={() =>
-                                          void setActiveModel(selectedProvider.id, m.id)
+                                          void commitProviderChange(() => setActiveModel(selectedProvider.id, m.id))
                                         }
                                         className="rounded px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                                       >
@@ -1406,7 +1451,8 @@ export const SettingsModal: React.FC = () => {
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              void deleteSkill(skill.id);
+                              setFailedSkillId(null);
+                              void deleteSkill(skill.id).catch(() => setFailedSkillId(skill.id));
                             }}
                             title={isZh ? "删除 Skill" : "Delete skill"}
                             className="rounded p-1.5 text-[var(--text-muted)] transition hover:bg-rose-500/15 hover:text-rose-400"
@@ -1415,6 +1461,11 @@ export const SettingsModal: React.FC = () => {
                           </button>
                         </div>
 
+                        {failedSkillId === skill.id && (
+                          <div role="alert" className="px-3 pb-2 text-[12px] text-rose-500">
+                            {isZh ? "删除 Skill 失败，请重试。" : "Failed to delete skill. Please try again."}
+                          </div>
+                        )}
                         {expanded && (
                           <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-app)] p-3">
                             <div className="mb-1 text-[10.5px] font-medium text-[var(--text-muted)]">
@@ -1516,6 +1567,7 @@ export const SettingsModal: React.FC = () => {
                       className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
                     />
                     <input
+                      type="password"
                       value={mcpManualAuth}
                       onChange={(e) => setMcpManualAuth(e.target.value)}
                       placeholder={isZh ? "Bearer Token（可选）" : "Bearer Token (optional)"}
@@ -1638,7 +1690,10 @@ export const SettingsModal: React.FC = () => {
                             {srv.status === "connected" ? (
                               <button
                                 type="button"
-                                onClick={() => void disconnectMcpServer(srv.id)}
+                                onClick={() => {
+                                  setMcpStatusMsg(null);
+                                  void disconnectMcpServer(srv.id);
+                                }}
                                 className="rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                               >
                                 {isZh ? "断开" : "Disconnect"}
@@ -1671,7 +1726,15 @@ export const SettingsModal: React.FC = () => {
                             )}
                             <button
                               type="button"
-                              onClick={() => void removeMcpServer(srv.id)}
+                              onClick={() => {
+                                setMcpStatusMsg(null);
+                                void removeMcpServer(srv.id).catch(() => {
+                                  setMcpStatusMsg({
+                                    ok: false,
+                                    msg: isZh ? "移除 MCP 服务失败，请重试。" : "Failed to remove MCP server. Please try again.",
+                                  });
+                                });
+                              }}
                               className="rounded-md p-1 text-[var(--text-muted)] hover:bg-rose-500/10 hover:text-rose-400"
                               title={isZh ? "移除" : "Remove"}
                             >

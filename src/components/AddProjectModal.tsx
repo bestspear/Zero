@@ -11,6 +11,8 @@ export const AddProjectModal: React.FC = () => {
   const pickFolderForNewProject = useAppStore((s) => s.pickFolderForNewProject);
   const addProject = useAppStore((s) => s.addProject);
 
+  const zh = useAppStore((s) => s.locale === "zh-CN");
+  const [error, setError] = useState("");
   const [name, setName] = useState("");
   const [folderPath, setFolderPath] = useState("");
   const [useDefault, setUseDefault] = useState(true);
@@ -26,7 +28,7 @@ export const AddProjectModal: React.FC = () => {
   }, [open]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || submitting) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -35,14 +37,18 @@ export const AddProjectModal: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, setOpen]);
+  }, [open, setOpen, submitting]);
 
   if (!open) return null;
 
   const handleChooseFolder = async () => {
     if (isDesktopRuntime()) {
-      const picked = await pickFolderForNewProject();
+      const picked = await pickFolderForNewProject().catch(() => {
+        setError(zh ? "打开文件夹选择器失败，请直接输入路径。" : "Could not open the folder picker. Enter the path manually.");
+        return null;
+      });
       if (picked) {
+        setError("");
         setFolderPath(picked.path);
         setUseDefault(false);
         if (!name.trim()) {
@@ -60,13 +66,24 @@ export const AddProjectModal: React.FC = () => {
     e.preventDefault();
     if (!canSubmit) return;
     setSubmitting(true);
+    setError("");
     try {
+      const entered = useDefault ? defaultWorkspacePath : folderPath.trim();
+      const resolved = await window.zeroDesktop?.workspace.resolveFolder(entered);
       await addProject({
-        name: name.trim() || undefined,
-        path: useDefault ? undefined : folderPath.trim(),
-        useDefault,
+        name: name.trim() || resolved?.name,
+        path: resolved?.path ?? entered,
       });
       setOpen(false);
+    } catch (err) {
+      const reason = String(err);
+      setError(/ENOENT/.test(reason)
+        ? zh ? "文件夹不存在，请检查路径或重新选择。" : "Folder not found. Check the path or choose another folder."
+        : /ENOTDIR/.test(reason)
+          ? zh ? "该路径不是文件夹，请选择目录。" : "Select a folder instead of a file."
+          : /INVALID_PROJECT_PATH/.test(reason)
+            ? zh ? "请输入项目文件夹的完整路径，避开磁盘根目录和应用安装目录。" : "Use an absolute project folder path outside the drive root and app bundle."
+            : zh ? "无法打开文件夹，请检查访问权限后重试。" : "Cannot open this folder. Check permissions and retry.");
     } finally {
       setSubmitting(false);
     }
@@ -74,13 +91,14 @@ export const AddProjectModal: React.FC = () => {
 
   return (
     <div
-      onClick={() => setOpen(false)}
+      onClick={() => !submitting && setOpen(false)}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
     >
       <form
         role="dialog"
         aria-modal="true"
         aria-label={t.addProject.title}
+        onChange={() => setError("")}
         onSubmit={(e) => void handleSubmit(e)}
         onClick={(e) => e.stopPropagation()}
         style={{ boxShadow: "var(--shadow-popover)" }}
@@ -92,6 +110,7 @@ export const AddProjectModal: React.FC = () => {
           </h2>
           <button
             type="button"
+            disabled={submitting}
             onClick={() => setOpen(false)}
             aria-label={t.common.close}
             className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -100,7 +119,7 @@ export const AddProjectModal: React.FC = () => {
           </button>
         </div>
 
-        <div className="space-y-4 p-5 text-[13px]">
+        <fieldset disabled={submitting} className="space-y-4 p-5 text-[13px]">
           <div>
             <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
               {t.addProject.nameLabel}
@@ -155,11 +174,13 @@ export const AddProjectModal: React.FC = () => {
               <span>{t.addProject.useDefaultFolder}</span>
             </label>
           </div>
-        </div>
+          {error && <p role="alert" className="text-xs text-rose-500">{error}</p>}
+        </fieldset>
 
         <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] px-5 py-3">
           <button
             type="button"
+            disabled={submitting}
             onClick={() => setOpen(false)}
             className="rounded-lg px-3 py-1.5 text-[12.5px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >

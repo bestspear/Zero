@@ -325,3 +325,58 @@ test("late config acknowledgements and old context events cannot roll back the a
   assert.equal(state().contextByConversation[id].totalTokens, 210000);
   assert.equal(state().contextByConversation[id].compactionTriggerTokens, 460800);
 });
+
+test("rapid model changes, late acknowledgements and immediate Enter use only the latest choice", async () => {
+  event("run_completed");
+  await tick();
+  const old = deferred();
+  const latest = deferred();
+  const pins = [];
+  agent.setActiveModel = (_, model) => model === "first" ? old.promise : latest.promise;
+  agent.setSessionModel = async (...args) => pins.push(args);
+  const select = (activeModelId) => ({
+    providers: [{ ...config.providers[0], models: [{ id: activeModelId, enabled: true }] }],
+    activeProviderId: "p",
+    activeModelId,
+  });
+  const first = state().setConversationModel(id, "p", "first");
+  const second = state().setConversationModel(id, "p", "second");
+  state().setComposerDraft("exactly once");
+  const a = state().sendPrompt();
+  const b = state().sendPrompt();
+  assert.equal(sent.length, 1);
+  latest.resolve(select("second"));
+  await Promise.all([second, a, b]);
+  old.resolve(select("first"));
+  await first;
+  assert.deepEqual(pins, [[id, "p", "second"]]);
+  assert.equal(current().modelId, "second");
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].model, "second");
+  assert.equal(sent[1].prompt, "exactly once");
+});
+
+test("a failed model write, an edit or a chat switch cancels a deferred send", async () => {
+  event("run_completed");
+  await tick();
+  agent.setSessionModel = async () => true;
+  for (const operation of ["fail", "edit", "navigate"]) {
+    const choice = deferred();
+    agent.setActiveModel = () => choice.promise;
+    const saving = state().setConversationModel(id, "p", "m");
+    state().setComposerDraft("original");
+    const sending = state().sendPrompt();
+    if (operation === "fail") {
+      choice.resolve(Promise.reject(new Error("disk full")));
+      await assert.rejects(saving, /disk full/);
+    } else {
+      if (operation === "edit") state().setComposerDraft("updated");
+      else state().createConversation();
+      choice.resolve({ ...config, activeProviderId: "p", activeModelId: "m" });
+      await saving;
+    }
+    await sending;
+    assert.equal(sent.length, 1);
+    assert.equal(composerFor(state(), id).text, operation === "edit" ? "updated" : "original");
+  }
+});

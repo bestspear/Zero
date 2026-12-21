@@ -294,6 +294,7 @@ export interface Conversation {
   id: string;
   projectId: string;
   title: string;
+  titleIsCustom?: boolean;
   workspacePath: string;
   pinned: boolean;
   createdAt: number;
@@ -331,6 +332,7 @@ export interface SessionSummaryRecord {
 }
 
 export interface AgentRunRequest {
+  sessionTitle?: string;
   runId: string;
   conversationId: string;
   workspacePath: string;

@@ -1211,6 +1211,11 @@ async function connectStdio(
     });
   };
 
+  // Abort the process synchronously during handshake. On app shutdown
+  // the rejected RPC may not reach its catch before Electron exits.
+  const abortStartup = () => killProcessTree(child);
+  signal.addEventListener("abort", abortStartup, { once: true });
+  if (signal.aborted) abortStartup();
   try {
     const initRes = await callRpc(
       "initialize",
@@ -1248,9 +1253,11 @@ async function connectStdio(
       },
     };
   } catch (err) {
-    killProcessTree(child);
+    if (!signal.aborted) killProcessTree(child);
     failAll("MCP stdio initialize failed");
     throw err;
+  } finally {
+    signal.removeEventListener("abort", abortStartup);
   }
 }
 
@@ -1333,18 +1340,20 @@ export class McpManager {
     }
   }
 
-  private persist() {
-    const arr = Array.from(this.servers.values());
+  private persist(next: Map<string, McpServerRecord>) {
+    const arr = Array.from(next.values());
     const tmpPath = `${this.filePath}.tmp.${process.pid}`;
     try {
       fs.writeFileSync(tmpPath, JSON.stringify(arr, null, 2), "utf8");
       fs.renameSync(tmpPath, this.filePath);
-    } catch {
+      this.servers = next;
+    } catch (err) {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
       } catch {
-        // ignore
+        // Report the original write error.
       }
+      throw err;
     }
   }
 
@@ -1395,6 +1404,8 @@ export class McpManager {
       enabled: input.enabled !== false,
     };
 
+    // A failed edit must leave the previous connection and its tools usable.
+    this.persist(new Map(this.servers).set(id, record));
     // Close old live connection & invalidate any in-flight connect if server config changed
     this.bumpEpoch(id);
     const existingConn = this.connections.get(id);
@@ -1403,9 +1414,7 @@ export class McpManager {
       this.connections.delete(id);
     }
     this.errors.delete(id);
-    this.servers.set(id, record);
     this.rebuildNativeToolMap();
-    this.persist();
     this.notify();
     return record;
   }
@@ -1506,6 +1515,9 @@ export class McpManager {
   removeServer(idOrName: string): boolean {
     const s = this.findServer(idOrName);
     if (!s) return false;
+    const next = new Map(this.servers);
+    next.delete(s.id);
+    this.persist(next);
     this.bumpEpoch(s.id);
     const conn = this.connections.get(s.id);
     if (conn) {
@@ -1513,9 +1525,7 @@ export class McpManager {
       this.connections.delete(s.id);
     }
     this.errors.delete(s.id);
-    this.servers.delete(s.id);
     this.rebuildNativeToolMap();
-    this.persist();
     this.notify();
     return true;
   }
@@ -1647,9 +1657,12 @@ export class McpManager {
         this.errors.delete(s.id);
         // Auto-populate brief 1-line description on first connect if user did not supply one
         if (!s.description?.trim()) {
-          s.description = summarizeServerBriefly(s, conn.serverDescription, conn.tools);
-          this.servers.set(s.id, s);
-          this.persist();
+          const description = summarizeServerBriefly(s, conn.serverDescription, conn.tools);
+          try {
+            this.persist(new Map(this.servers).set(s.id, { ...s, description }));
+          } catch {
+            // The live connection remains usable without this optional cache.
+          }
         }
         this.rebuildNativeToolMap();
       } catch (err) {

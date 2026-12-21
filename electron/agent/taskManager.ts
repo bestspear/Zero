@@ -377,6 +377,14 @@ export class TaskManager {
       .map((t) => this.toSnapshot(t));
   }
 
+  // Active waits and workers have their own recovery notes. Detached work
+  // has no outstanding tool call left in history to mark as interrupted.
+  listDetachedWork() {
+    return Array.from(this.tasks.values())
+      .filter(t => t.status === "running" && t.kind !== "subagent" && t.activeWaiters === 0 && t.autoCallback)
+      .map(t => this.toSnapshot(t));
+  }
+
   listRunningTasks(callbackSessionId?: string): TrackedTaskSnapshot[] {
     return Array.from(this.tasks.values())
       .filter(

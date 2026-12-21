@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { desktop, button, draft, shortcut } from "./helpers.mjs";
+import { answerRemoval, desktop, button, draft, shortcut } from "./helpers.mjs";
 import { withRelay, eventually } from "./relay.mjs";
 
 await withRelay(async ({ url }) => {
-  await desktop(async ({ page: p }) => {
+  await desktop(async ({ page: p, app }) => {
     const clickTitle = (name) =>
       p.getByTitle(name, { exact: true }).filter({ visible: true }).first().click();
     const palette = async (name) => {
@@ -51,7 +51,7 @@ await withRelay(async ({ url }) => {
     await p.getByText("暂无文档产物").waitFor();
     await p.keyboard.press(shortcut + "+\\");
     await sidebar.getByText("Second project").hover();
-    await p.getByTitle("从列表移除项目").dispatchEvent("click");
+    await answerRemoval(app, () => p.getByTitle("从列表移除项目").dispatchEvent("click"), true);
     await sidebar.getByText("Second project").waitFor({ state: "hidden" });
     assert.equal(await draft(p).inputValue(), "");
     console.log(
@@ -118,5 +118,132 @@ await withRelay(async ({ url }) => {
       used.size,
       "browser tools, WebView visibility, full view, shared headless state"
     );
+  });
+});
+
+await desktop(async ({ page: p, workspace }) => {
+  const { mkdirSync, symlinkSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const folders = ["constructor", "toString", "__proto__"];
+  for (const name of folders) {
+    mkdirSync(join(workspace, name));
+    writeFileSync(join(workspace, name, "entry.txt"), "Folder " + name);
+  }
+  if (process.platform !== "win32") symlinkSync(".", join(workspace, "loop"));
+  await p.keyboard.press(shortcut + "+k");
+  await p.getByPlaceholder("搜索对话、项目或命令...").fill("打开文件浏览器");
+  await p.keyboard.press("Enter");
+  const tree = p.getByRole("region", { name: "文件", exact: true });
+  const preview = p.getByRole("region", { name: "文件预览内容", exact: true });
+  const directory = (name) => tree.getByTitle(name, { exact: true });
+  for (const name of folders) {
+    await directory(name).click();
+    await directory(name + "/entry.txt").click();
+    await preview.getByText("Folder " + name, { exact: true }).waitFor();
+    await p.getByRole("tab", { selected: true }).getByTitle("关闭标签页").click();
+  }
+  if (process.platform !== "win32") {
+    await directory("loop").click();
+    await tree.getByText("循环链接").waitFor();
+    assert.equal(await directory("loop").count(), 2);
+    assert.equal(await directory("loop").last().isDisabled(), true);
+    await directory("loop").first().click();
+  }
+  await directory("sample.txt").click();
+  await preview.getByText("Local test token 7419").waitFor();
+  console.log("PASS file tree opens reserved names and stops circular folder links without losing the workspace");
+
+  await p.getByTitle("添加标签页", { exact: true }).click();
+  const launcher = p.getByPlaceholder("搜索模块、文件或输入网址");
+  await launcher.fill("http://localhost:99999");
+  await launcher.press("Enter");
+  await p.getByRole("alert").filter({ hasText: "检查网址" }).waitFor();
+  await launcher.fill("sample.txt:1");
+  await launcher.press("Enter");
+  await preview.getByText("L1", { exact: true }).first().waitFor();
+  await preview.getByText("Local test token 7419").waitFor();
+  assert.equal(await p.getByRole("tab", { name: "浏览器", exact: true }).count(), 0);
+  console.log("PASS launcher reports invalid ports and opens local file line numbers as previews");
+});
+
+await withRelay(async ({ url, stalledPages }) => {
+  await desktop(async ({ page: p, app }) => {
+    const call = (name, args) => p.evaluate(
+      ([name, args]) => window.zeroDesktop.browser.executeTool("browser_" + name, args),
+      [name, args]
+    );
+    const state = () => p.evaluate(() => window.zeroDesktop.browser.getState());
+    await p.keyboard.press(shortcut + "+\\");
+    const launcher = p.getByPlaceholder("搜索模块、文件或输入网址");
+    await launcher.fill(url + "/page");
+    await launcher.press("Enter");
+    const address = p.getByPlaceholder("输入网址或搜索内容...");
+    await eventually(async () => (await address.inputValue()) === url + "/page", "launcher did not open the page");
+    const web = await state();
+    assert.equal(web.tabs.length, 1);
+    const navigate = async (target) => {
+      await address.fill(target);
+      await address.press("Enter");
+    };
+    const error = p.getByRole("alert");
+    await navigate("ftp://invalid.example");
+    await error.filter({ hasText: "检查网址" }).waitFor();
+    assert.equal(await address.inputValue(), "ftp://invalid.example");
+    assert.equal((await state()).tabs[0].url, url + "/page");
+    const invalid = await call("new_tab", { mode: "headless", url: "http://localhost:99999" });
+    assert.equal(invalid.ok, false);
+    assert.equal((await state()).tabs.length, 1);
+    const local = url.replace("http://127.0.0.1", "localhost") + "/page";
+    await navigate(local);
+    await eventually(async () => (await address.inputValue()) === "http://" + local, "localhost was rejected");
+    await error.waitFor({ state: "hidden" });
+    console.log("PASS invalid browser input is editable and localhost with a port opens in the current tab");
+
+    await p.getByTitle("新建 Headless 后台标签").click();
+    await button(p, "抓取画面").waitFor();
+    const { activeTabId: tabId, activeHeadlessTabId } = await state();
+    assert.equal(tabId, activeHeadlessTabId);
+    await navigate(url + "/page");
+    await eventually(async () => {
+      const tab = (await state()).tabs.find(t => t.id === tabId);
+      return tab?.url === url + "/page" && !tab.loading;
+    }, "headless page did not load");
+    await button(p, "抓取画面").click();
+    await eventually(async () => (await state()).tabs.some(t => t.lastScreenshot), "thumbnail missing");
+    await navigate(url + "/page?next");
+    await eventually(async () => (await address.inputValue()) === url + "/page?next", "navigation failed");
+    assert.equal((await state()).tabs.some(t => t.lastScreenshot), false);
+    console.log("PASS user-created headless tab is selected and navigating clears the old screenshot");
+
+    const timeout = await call("navigate", { tabId, url: url + "/hold", timeoutMs: 1000 });
+    assert.equal(timeout.ok, false);
+    assert.match(timeout.error, /timed out/);
+    await eventually(() => stalledPages[0]?.closed, "navigation timeout left the HTTP request open");
+    await error.filter({ hasText: "ERR_TIMED_OUT" }).waitFor();
+    await navigate(url + "/page");
+    await error.waitFor({ state: "hidden" });
+    await eventually(async () => (await address.inputValue()) === url + "/page", "recovery failed");
+    await navigate(url + "/hold");
+    await eventually(() => stalledPages.length === 2, "stalled page was not opened");
+    await navigate(url + "/page?replacement");
+    await eventually(() => stalledPages[1].closed, "replacement did not cancel the previous request");
+    await eventually(async () => (await address.inputValue()) === url + "/page?replacement", "replacement lost");
+    assert.equal(await error.count(), 0);
+    console.log("PASS browser timeout fails, closes the stalled request and supports retry or immediate replacement");
+
+    await app.evaluate(({ BrowserWindow }) => {
+      BrowserWindow.getAllWindows().find(w => w.isVisible()).setSize(960, 680);
+    });
+    await p.getByTitle("Tools 调试").click();
+    const run = button(p, "执行");
+    const rect = await run.boundingBox();
+    assert.ok(rect && rect.x + rect.width <= await p.evaluate(() => window.innerWidth));
+    await run.click();
+    await p.getByText("browser_snapshot · OK").waitFor();
+    const tabs = p.getByRole("tablist", { name: "浏览器标签" });
+    await tabs.getByRole("tab", { selected: true }).getByRole("button", { name: "关闭浏览器标签" }).click();
+    await eventually(async () => (await state()).activeTabId === web.activeTabId, "existing webview was lost");
+    await eventually(async () => (await state()).viewAttached, "native webview was not restored");
+    console.log("PASS browser tool console stays operable in a narrow window and close restores the webview");
   });
 });

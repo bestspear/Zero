@@ -1,10 +1,14 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 const desktopApi = {
   platform: process.platform,
   setLocale: (locale: "zh-CN" | "en-US") => ipcRenderer.send("app:setLocale", locale),
   workspace: {
+    getDroppedFilePath: (file: File) => webUtils.getPathForFile(file),
     getDefault: () => ipcRenderer.invoke("workspace:getDefault"),
+    resolveFolder: (folder: string) => ipcRenderer.invoke("workspace:resolveFolder", folder),
+    confirmRemoval: (message: string, detail: string, zh: boolean) =>
+      ipcRenderer.invoke("workspace:confirmRemoval", message, detail, zh),
     pickFolder: (defaultPath?: string, title?: string) =>
       ipcRenderer.invoke("workspace:pickFolder", defaultPath, title),
     pickFiles: (defaultPath?: string, title?: string) =>
@@ -55,6 +59,7 @@ const desktopApi = {
     listSessions: (limit?: number) => ipcRenderer.invoke("agent:listSessions", limit),
     listSubagentSessions: (parentConversationId?: string) =>
       ipcRenderer.invoke("agent:listSubagentSessions", parentConversationId),
+    renameSession: (id: string, title: string) => ipcRenderer.invoke("agent:renameSession", id, title),
     deleteSession: (conversationId: string) =>
       ipcRenderer.invoke("agent:deleteSession", conversationId),
     attachRenderer: () => ipcRenderer.invoke("agent:attachRenderer"),
@@ -73,6 +78,7 @@ const desktopApi = {
       payload: {
         id: string;
         prompt: string;
+        mode?: "planning" | "auto" | "fast";
         attachments?: Array<{ id?: string; name: string; path: string; kind: string; mimeType?: string }>;
       }
     ) => ipcRenderer.invoke("agent:interjectSession", conversationId, payload),

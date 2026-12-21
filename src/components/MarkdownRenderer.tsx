@@ -1,3 +1,4 @@
+import { useCopyText } from "./useCopyText";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -213,20 +214,11 @@ function CodeBlock({
   children: React.ReactNode;
 }) {
   const t = useI18n();
-  const [copied, setCopied] = useState(false);
   const match = /language-([\w-]+)/.exec(className || "");
   const lang = match?.[1] || "text";
   const raw = String(children ?? "").replace(/\n$/, "");
 
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(raw);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Ignore clipboard failures in restricted contexts
-    }
-  };
+  const { copy: handleCopy, copied, failed } = useCopyText(raw);
 
   return (
     <div className="my-3 max-w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)]">
@@ -238,7 +230,7 @@ function CodeBlock({
           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-          <span>{copied ? t.common.copied : t.common.copy}</span>
+          <span aria-live="polite">{failed ? t.common.copyFailed : copied ? t.common.copied : t.common.copy}</span>
         </button>
       </div>
       <pre className="max-w-full overflow-x-auto p-3.5 text-[12.5px] leading-relaxed text-[var(--text-primary)]">

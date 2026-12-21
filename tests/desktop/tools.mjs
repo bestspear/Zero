@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { desktop, configure, button, draft, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { answerRemoval, desktop, configure, button, draft, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
 import { withRelay, tools, eventually } from "./relay.mjs";
 
 const calls = [];
@@ -39,7 +39,7 @@ mcp.listen(0, "127.0.0.1");
 await once(mcp, "listening");
 try {
   await withRelay(async ({ url, script, received, stalledPages }) => {
-    await desktop(async ({ page: p, workspace }) => {
+    await desktop(async ({ page: p, workspace, app }) => {
       const text = (name) => p.getByText(name, { exact: true });
       const settings = async (tab) => {
         await p.keyboard.press(shortcut + "+,");
@@ -181,7 +181,7 @@ try {
         .getByText("check native", { exact: true })
         .first()
         .locator("..");
-      await row.getByTitle("删除", { exact: true }).dispatchEvent("click");
+      await answerRemoval(app, () => row.getByTitle("删除", { exact: true }).dispatchEvent("click"), true);
       await eventually(
         async () =>
           !(await p.evaluate(() => window.zeroDesktop.agent.listSessions())).some((s) => s.id === id),

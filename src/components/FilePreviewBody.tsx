@@ -1,3 +1,4 @@
+import { useCopyText } from "./useCopyText";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -404,7 +405,7 @@ const PreviewContent: React.FC<FilePreviewBodyProps> = ({
   const [wrapLines, setWrapLines] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [activeSheetIdx, setActiveSheetIdx] = useState<number>(0);
-  const [copiedText, setCopiedText] = useState<boolean>(false);
+  const { copy: handleCopyText, copied: copiedText, failed } = useCopyText(payload.text);
 
   const [imageFailed, setImageFailed] = useState(false);
   const context = { payload, workspaceRoot, isZh };
@@ -417,17 +418,6 @@ const PreviewContent: React.FC<FilePreviewBodyProps> = ({
       isZh={isZh}
     />
   );
-
-  const handleCopyText = async () => {
-    if (!payload.text) return;
-    try {
-      await navigator.clipboard.writeText(payload.text);
-      setCopiedText(true);
-      setTimeout(() => setCopiedText(false), 1500);
-    } catch {
-      // ignore
-    }
-  };
 
   if (payload.oversizedReason) {
     return <PreviewNotice {...context} message={payload.oversizedReason} />;
@@ -889,7 +879,7 @@ const PreviewContent: React.FC<FilePreviewBodyProps> = ({
               className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               {copiedText ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-              {copiedText ? (isZh ? "已复制" : "Copied") : isZh ? "复制" : "Copy"}
+              {failed ? (isZh ? "复制失败" : "Copy failed") : copiedText ? (isZh ? "已复制" : "Copied") : isZh ? "复制" : "Copy"}
             </button>
           </div>
         </div>
@@ -961,7 +951,7 @@ const PreviewContent: React.FC<FilePreviewBodyProps> = ({
             className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             {copiedText ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-            {copiedText ? (isZh ? "已复制" : "Copied") : isZh ? "复制正文" : "Copy text"}
+            {failed ? (isZh ? "复制失败" : "Copy failed") : copiedText ? (isZh ? "已复制" : "Copied") : isZh ? "复制正文" : "Copy text"}
           </button>
         </div>
 
@@ -1197,7 +1187,7 @@ const PreviewContent: React.FC<FilePreviewBodyProps> = ({
             className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             {copiedText ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-            {copiedText ? (isZh ? "已复制" : "Copied") : isZh ? "复制" : "Copy"}
+            {failed ? (isZh ? "复制失败" : "Copy failed") : copiedText ? (isZh ? "已复制" : "Copied") : isZh ? "复制" : "Copy"}
           </button>
         </div>
         {effectiveMode === "parsed" && renderMarkdown ? (
@@ -1246,7 +1236,7 @@ const PreviewContent: React.FC<FilePreviewBodyProps> = ({
             className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             {copiedText ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-            {copiedText ? (isZh ? "已复制" : "Copied") : isZh ? "复制" : "Copy"}
+            {failed ? (isZh ? "复制失败" : "Copy failed") : copiedText ? (isZh ? "已复制" : "Copied") : isZh ? "复制" : "Copy"}
           </button>
         </div>
         {viewMode === "parsed" ? (
@@ -1300,7 +1290,7 @@ const PreviewContent: React.FC<FilePreviewBodyProps> = ({
               className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               {copiedText ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-              {copiedText ? (isZh ? "已复制" : "Copied") : isZh ? "复制" : "Copy"}
+              {failed ? (isZh ? "复制失败" : "Copy failed") : copiedText ? (isZh ? "已复制" : "Copied") : isZh ? "复制" : "Copy"}
             </button>
           </div>
         </div>
