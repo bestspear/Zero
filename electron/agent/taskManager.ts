@@ -240,9 +240,7 @@ export class TaskManager {
     const checkpointMs =
       params.checkpointIntervalMs !== undefined
         ? params.checkpointIntervalMs
-        : params.kind === "command" || params.kind === "mcp"
-          ? DEFAULT_CHECKPOINT_INTERVAL_MS
-          : 0;
+        : DEFAULT_CHECKPOINT_INTERVAL_MS;
 
     const task: InternalTask = {
       id: params.id,

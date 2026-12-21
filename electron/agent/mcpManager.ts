@@ -357,12 +357,65 @@ function sanitizeId(raw: string): string {
   );
 }
 
+const MCP_CONNECT_MAX_RETRIES = 2;
+const MCP_CALL_MAX_RECONNECTS = 2;
+
+async function sleepWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw new Error("MCP connection aborted");
+  }
+  if (delayMs <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("MCP connection aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isTransientMcpConnectError(err: unknown, transport: McpTransport): boolean {
+  if (err instanceof McpRpcError) return false;
+  const errObj = err as { message?: string; code?: string; cause?: { code?: string; message?: string } };
+  const combined = `${errObj?.message || String(err)} ${errObj?.code || ""} ${errObj?.cause?.code || ""} ${errObj?.cause?.message || ""}`;
+  if (
+    /(aborted|superseded|cancelled|missing (url|command)|ENOENT|EACCES|Rejected non-HTTP|Invalid MCP SSE endpoint|MCP HTTP (400|401|403|405)|MCP SSE connect failed \((400|401|403)\))/i.test(
+      combined
+    )
+  ) {
+    return false;
+  }
+  if (transport === "stdio") {
+    return /(timed out|EPIPE|ECONNRESET)/i.test(combined);
+  }
+  return /(MCP HTTP (408|429|500|502|503|504|520|522|524)|MCP SSE connect failed \((408|429|500|502|503|504)\)|MCP SSE POST failed \((408|429|500|502|503|504)\)|fetch failed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|UND_ERR_|socket hang up|other side closed|Premature close|timed out|Timed out|stream closed before sending endpoint|connection closed)/i.test(
+    combined
+  );
+}
+
+function isReconnectableMcpCallError(err: unknown): boolean {
+  if (err instanceof McpRpcError) return false;
+  const errObj = err as { message?: string; code?: string; cause?: { code?: string; message?: string } };
+  const combined = `${errObj?.message || String(err)} ${errObj?.code || ""} ${errObj?.cause?.code || ""} ${errObj?.cause?.message || ""}`;
+  if (/MCP call aborted|MCP connection aborted/i.test(combined)) return false;
+  // Never blindly replay a tool call that genuinely ran for its full execution timeout on the server
+  if (/MCP (stdio |SSE )?call timed out after \d+s/i.test(combined)) return false;
+  return /(not running|exited|EPIPE|ECONNRESET|ETIMEDOUT|fetch failed|socket hang up|other side closed|Premature close|UND_ERR_SOCKET|UND_ERR_BODY_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|MCP HTTP (404|408|410|502|503|504)|MCP HTTP connection closed|MCP SSE connection closed|MCP SSE stream closed|MCP SSE POST failed \((404|408|410|502|503|504)\)|MCP SSE POST timed out or closed|MCP stdio)/i.test(
+    combined
+  );
+}
+
 /**
  * Parses an SSE text payload or stream to extract the JSON-RPC response matching `targetId`.
  */
 async function readSseJsonRpc(
   res: Response,
-  targetId: number
+  targetId: number,
+  signal?: AbortSignal
 ): Promise<JsonRpcResponse> {
   if (!res.body) {
     throw new Error("MCP SSE response body is empty");
@@ -371,6 +424,40 @@ async function readSseJsonRpc(
   const decoder = new TextDecoder();
   let buffer = "";
   let dataLines: string[] = [];
+
+  const readChunk = async () => {
+    if (!signal) return reader.read();
+    if (signal.aborted) {
+      const abortErr = new Error("Aborted");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    return await new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const abortErr = new Error("Aborted");
+        abortErr.name = "AbortError";
+        reject(abortErr);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      reader.read().then(
+        (v) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          resolve(v);
+        },
+        (e) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          reject(e);
+        }
+      );
+    });
+  };
 
   const flushEvent = (): JsonRpcResponse | null => {
     if (dataLines.length === 0) return null;
@@ -400,7 +487,7 @@ async function readSseJsonRpc(
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readChunk();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
@@ -524,7 +611,7 @@ async function connectStreamableHttp(
       const ct = (res.headers.get("content-type") || "").toLowerCase();
       let rpc: JsonRpcResponse;
       if (ct.includes("text/event-stream")) {
-        rpc = await readSseJsonRpc(res, id!);
+        rpc = await readSseJsonRpc(res, id!, controller.signal);
       } else {
         const rawText = await res.text();
         if (!rawText.trim()) {
@@ -641,6 +728,9 @@ async function connectLegacySse(
     });
   } catch (err) {
     clearTimeout(connectTimer);
+    if (signal.aborted) {
+      throw new Error("MCP connection aborted");
+    }
     if (err instanceof Error && err.name === "AbortError") {
       throw new Error("Timed out connecting to MCP SSE endpoint");
     }
@@ -1498,25 +1588,47 @@ export class McpManager {
     };
 
     const controller = new AbortController();
+    const connectOnce = async (): Promise<LiveConnection> => {
+      if (s.transport === "stdio") {
+        return connectStdio(s, controller.signal, handleRuntimeClose);
+      }
+      if (s.transport === "sse") {
+        return connectLegacySse(s, controller.signal, handleRuntimeClose);
+      }
+      try {
+        return await connectStreamableHttp(s, controller.signal);
+      } catch (httpErr) {
+        controller.signal.throwIfAborted();
+        // If server rejects POST with 405 or expects legacy SSE, automatically fall back to SSE
+        const msg = httpErr instanceof Error ? httpErr.message : String(httpErr);
+        if (/405|404|Method Not Allowed|text\/event-stream/i.test(msg)) {
+          return connectLegacySse(s, controller.signal, handleRuntimeClose);
+        }
+        throw httpErr;
+      }
+    };
+
     let flight!: Promise<McpServerStatus>;
     flight = (async (): Promise<McpServerStatus> => {
       try {
-        let conn: LiveConnection;
-        if (s.transport === "stdio") {
-          conn = await connectStdio(s, controller.signal, handleRuntimeClose);
-        } else if (s.transport === "sse") {
-          conn = await connectLegacySse(s, controller.signal, handleRuntimeClose);
-        } else {
+        let conn!: LiveConnection;
+        for (let attempt = 0; ; attempt++) {
           try {
-            conn = await connectStreamableHttp(s, controller.signal);
-          } catch (httpErr) {
-            controller.signal.throwIfAborted();
-            // If server rejects POST with 405 or expects legacy SSE, automatically fall back to SSE
-            const msg = httpErr instanceof Error ? httpErr.message : String(httpErr);
-            if (/405|404|Method Not Allowed|text\/event-stream/i.test(msg)) {
-              conn = await connectLegacySse(s, controller.signal, handleRuntimeClose);
-            } else {
-              throw httpErr;
+            conn = await connectOnce();
+            break;
+          } catch (attemptErr) {
+            const canRetry =
+              attempt < MCP_CONNECT_MAX_RETRIES &&
+              !this.disposed &&
+              this.serverEpochs.get(s.id) === epoch &&
+              this.servers.has(s.id) &&
+              !controller.signal.aborted &&
+              isTransientMcpConnectError(attemptErr, s.transport);
+            if (!canRetry) throw attemptErr;
+            const backoffMs = Math.round(400 * Math.pow(2, attempt) * (0.85 + Math.random() * 0.3));
+            await sleepWithAbort(backoffMs, controller.signal);
+            if (this.disposed || this.serverEpochs.get(s.id) !== epoch || !this.servers.has(s.id)) {
+              throw new Error(`MCP server "${s.name}" connection superseded or cancelled`);
             }
           }
         }
@@ -1618,57 +1730,57 @@ export class McpManager {
     timeoutMs?: number;
     signal?: AbortSignal;
   }): Promise<unknown> {
-    const conn = await this.ensureConnected(params.server, params.signal);
-    if (this.connections.get(conn.serverId) !== conn) throw new Error("MCP connection superseded");
-    const epoch = this.serverEpochs.get(conn.serverId);
-    try {
-      return await conn.callRpc(
-        "tools/call",
-        {
-          name: params.tool,
-          arguments: params.arguments || {},
-        },
-        {
-          timeoutMs: params.timeoutMs ?? 20 * 60 * 1000,
-          signal: params.signal,
+    let activeConn = await this.ensureConnected(params.server, params.signal);
+    if (this.connections.get(activeConn.serverId) !== activeConn) {
+      throw new Error("MCP connection superseded");
+    }
+    let expectedEpoch = this.serverEpochs.get(activeConn.serverId);
+
+    for (let reconnectAttempt = 0; ; reconnectAttempt++) {
+      try {
+        return await activeConn.callRpc(
+          "tools/call",
+          {
+            name: params.tool,
+            arguments: params.arguments || {},
+          },
+          {
+            timeoutMs: params.timeoutMs ?? 20 * 60 * 1000,
+            signal: params.signal,
+          }
+        );
+      } catch (err) {
+        // Auto-reconnect ONLY on true transport/session/gateway failures — NEVER on application-level
+        // MCP RPC errors (e.g. "404 Not Found" / "Issue closed"), aborts, manual disconnects, or tool execution timeouts!
+        const canReconnect =
+          reconnectAttempt < MCP_CALL_MAX_RECONNECTS &&
+          !this.disposed &&
+          this.serverEpochs.get(activeConn.serverId) === expectedEpoch &&
+          !params.signal?.aborted &&
+          isReconnectableMcpCallError(err);
+
+        if (!canReconnect) {
+          throw err;
         }
-      );
-    } catch (err) {
-      // Auto-reconnect once ONLY on true transport/session failures — NEVER on application-level
-      // MCP RPC errors (e.g. "404 Not Found" / "Issue closed"), aborts, or timeouts!
-      const msg = err instanceof Error ? err.message : String(err);
-      if (
-        !(err instanceof McpRpcError) &&
-        // Disconnect, replacement or removal intentionally invalidates this
-        // transport. Never reconnect it to replay an in-flight operation.
-        !this.disposed &&
-        this.serverEpochs.get(conn.serverId) === epoch &&
-        !params.signal?.aborted &&
-        !/aborted|timed out/i.test(msg) &&
-        /(not running|exited|EPIPE|ECONNRESET|MCP HTTP 404|MCP HTTP connection closed|MCP SSE connection closed|MCP stdio)/i.test(
-          msg
-        )
-      ) {
+
         const s = this.findServer(params.server);
-        if (s) {
-          await this.connectServer(s.id, params.signal);
-          const fresh = this.connections.get(s.id);
-          if (fresh) {
-            return await fresh.callRpc(
-              "tools/call",
-              {
-                name: params.tool,
-                arguments: params.arguments || {},
-              },
-              {
-                timeoutMs: params.timeoutMs ?? 20 * 60 * 1000,
-                signal: params.signal,
-              }
-            );
+        if (!s) throw err;
+
+        if (reconnectAttempt > 0) {
+          const backoffMs = Math.round(250 * Math.pow(2, reconnectAttempt - 1) * (0.85 + Math.random() * 0.3));
+          await sleepWithAbort(backoffMs, params.signal);
+          // Re-verify manual disconnect / removal did not happen during backoff
+          if (this.disposed || this.serverEpochs.get(activeConn.serverId) !== expectedEpoch) {
+            throw err;
           }
         }
+
+        await this.connectServer(s.id, params.signal);
+        const fresh = this.connections.get(s.id);
+        if (!fresh) throw err;
+        activeConn = fresh;
+        expectedEpoch = this.serverEpochs.get(s.id);
       }
-      throw err;
     }
   }
 

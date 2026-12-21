@@ -376,3 +376,100 @@ test("Gemini filters non-chat models and replays a model tool call with its sign
   assert.equal(messages[1][1].parts[0].thoughtSignature, "signature");
   assert.equal(messages[1][2].parts[0].functionResponse.response.output, "example.txt");
 });
+
+test("premature OpenAI SSE EOF (empty drop and truncated tool JSON) automatically reconnects", async (t) => {
+  let attempt = 0;
+  const retries = [];
+  t.mock.method(globalThis, "fetch", async () => {
+    attempt += 1;
+    if (attempt === 1) {
+      // Abrupt socket close with zero events and no [DONE]
+      return streamingResponse("");
+    }
+    if (attempt === 2) {
+      // Disconnected mid-tool-call arguments without [DONE] or finish_reason
+      return streamingResponse(
+        sse(delta({ tool_calls: [{ index: 0, id: "tc-1", function: { name: "fs", arguments: '{"action":"re' } }] }))
+      );
+    }
+    return streamingResponse(
+      sse(
+        delta({ tool_calls: [{ index: 0, id: "tc-1", function: { name: "fs", arguments: '{"action":"read"}' } }] }),
+        { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+        "[DONE]"
+      )
+    );
+  });
+
+  const res = await callLlm(
+    config,
+    "system",
+    [user("hello")],
+    [],
+    new AbortController().signal,
+    { onRetry: (info) => retries.push(info.reason) },
+    { maxRetries: 3, retryBaseDelayMs: 5, retryMaxDelayMs: 20 }
+  );
+  assert.equal(attempt, 3);
+  assert.deepEqual(retries, ["premature SSE EOF", "truncated tool stream"]);
+  assert.equal(res.toolCalls.length, 1);
+  assert.deepEqual(res.toolCalls[0].args, { action: "read" });
+});
+
+test("premature Anthropic SSE EOF triggers automatic reconnect and recovers", async (t) => {
+  let attempt = 0;
+  const retries = [];
+  t.mock.method(globalThis, "fetch", async () => {
+    attempt += 1;
+    if (attempt === 1) {
+      return streamingResponse("");
+    }
+    return streamingResponse(
+      sse(
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "anthropic ok" } },
+        { type: "message_stop" }
+      )
+    );
+  });
+
+  const res = await callLlm(
+    { ...config, provider: "anthropic", model: "claude-test" },
+    "system",
+    [user("hello")],
+    [],
+    new AbortController().signal,
+    { onRetry: (info) => retries.push(info.reason) },
+    { maxRetries: 2, retryBaseDelayMs: 5, retryMaxDelayMs: 20 }
+  );
+  assert.equal(attempt, 2);
+  assert.deepEqual(retries, ["premature SSE EOF"]);
+  assert.equal(res.text, "anthropic ok");
+});
+
+test("stream inactivity timeout triggers onRetry with hadPartialOutput and recovers", async (t) => {
+  let attempt = 0;
+  const retries = [];
+  t.mock.method(globalThis, "fetch", async () => {
+    attempt += 1;
+    if (attempt === 1) {
+      return streamingResponse(sse(delta({ content: "half" })), true); // keepAlive=true stalls until stream timeout
+    }
+    return streamingResponse(sse(delta({ content: "full answer" }), "[DONE]"));
+  });
+
+  const res = await callLlm(
+    config,
+    "system",
+    [user("hello")],
+    [],
+    new AbortController().signal,
+    { onRetry: (info) => retries.push(info) },
+    { streamInactivityTimeoutMs: 60, maxRetries: 2, retryBaseDelayMs: 5, retryMaxDelayMs: 20 }
+  );
+  assert.equal(attempt, 2);
+  assert.equal(retries.length, 1);
+  assert.equal(retries[0].reason, "stream timeout");
+  assert.equal(retries[0].hadPartialOutput, true);
+  assert.equal(res.text, "full answer");
+});

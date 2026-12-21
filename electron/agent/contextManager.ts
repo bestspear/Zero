@@ -167,8 +167,8 @@ function buildOrchestrationSection(
   if (names.has("subagent")) {
     lines.push(
       names.has("wait")
-        ? "- Multi-Agent (`subagent` + `wait`): Split independent modules/audits into parallel scoped subagents (explicitly configuring their 5 core modules), then sync via `wait({ taskIds, mode: \"all\" | \"any\" })` or async callbacks."
-        : "- Multi-Agent (`subagent`): Delegate independent modules/audits to scoped subagents by configuring their 5 core modules explicitly."
+        ? "- Multi-Agent (`subagent` + `wait`): Split independent modules/audits into parallel scoped subagents (`spawn`/`status`/`list`/`cancel`; configure their pinned modules incl. `mcpServers`), then sync via `wait({ taskIds, mode: \"all\" | \"any\" })` or non-disruptive async callbacks."
+        : "- Multi-Agent (`subagent`): Delegate independent modules/audits to scoped subagents (`spawn`/`status`/`list`/`cancel`) by configuring their pinned core modules explicitly."
     );
   }
 
@@ -192,7 +192,7 @@ function buildOrchestrationSection(
   if (inFlightTasks.length > 0) {
     const shown = inFlightTasks.slice(0, 10);
     lines.push(
-      `In-Flight Tasks (${inFlightTasks.length} running — do NOT duplicate; call \`wait\` to sync or continue parallel work):`
+      `In-Flight Tasks (${inFlightTasks.length} running — do NOT duplicate; callbacks integrate smoothly without disrupting active flow; call \`wait\` to sync, \`subagent.status\` to inspect, or \`cancel\` only if obsolete):`
     );
     for (const tk of shown) {
       const tag = tk.kind === "subagent" ? "SUBAGENT" : tk.kind === "mcp" ? "MCP" : "CMD";

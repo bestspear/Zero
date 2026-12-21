@@ -197,3 +197,108 @@ for (const transport of ["http", "sse", "stdio"]) {
     assert.deepEqual(manager.getNativeToolSchemas(), []);
   });
 }
+
+test("http connectServer retries transient 503 handshake failures and connects", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-mcp-retry-connect-"));
+  const manager = new McpManager(dir);
+  let initAttempts = 0;
+  const server = createServer(async (req, res) => {
+    if (req.method === "DELETE") {
+      res.writeHead(204).end();
+      return;
+    }
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const rpc = JSON.parse(raw);
+    if (rpc.method === "initialize") {
+      initAttempts += 1;
+      if (initAttempts <= 2) {
+        res.writeHead(503).end("Service Unavailable");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "sid-retry" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { serverInfo: { name: "retry-srv" } } }));
+      return;
+    }
+    if (rpc.id === undefined) {
+      res.writeHead(202).end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { tools: [{ name: "ping", inputSchema: {} }] } }));
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  t.after(async () => {
+    manager.disposeAll();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  manager.upsertServer({ name: "flaky", transport: "http", url: `http://127.0.0.1:${server.address().port}/rpc` });
+  const status = await manager.connectServer("flaky");
+  assert.equal(status.status, "connected");
+  assert.equal(initAttempts, 3);
+  assert.equal(status.toolsCount, 1);
+});
+
+test("http callTool auto-reconnects after 410 expired session and 503 gateway drop", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-mcp-retry-call-"));
+  const manager = new McpManager(dir);
+  let initCount = 0;
+  let callCount = 0;
+  let activeSid = "sid-1";
+  const server = createServer(async (req, res) => {
+    if (req.method === "DELETE") {
+      res.writeHead(204).end();
+      return;
+    }
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const rpc = JSON.parse(raw);
+    if (rpc.method === "initialize") {
+      initCount += 1;
+      activeSid = `sid-${initCount}`;
+      res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": activeSid });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { serverInfo: { name: "reconn" } } }));
+      return;
+    }
+    if (rpc.id === undefined) {
+      res.writeHead(202).end();
+      return;
+    }
+    if (rpc.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { tools: [{ name: "echo", inputSchema: {} }] } }));
+      return;
+    }
+    if (rpc.method === "tools/call") {
+      callCount += 1;
+      if (callCount === 1) {
+        res.writeHead(410).end("Session expired");
+        return;
+      }
+      if (callCount === 2) {
+        res.writeHead(503).end("Gateway restarting");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { ok: true, sid: req.headers["mcp-session-id"] } }));
+      return;
+    }
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  t.after(async () => {
+    manager.disposeAll();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  manager.upsertServer({ name: "reconn", transport: "http", url: `http://127.0.0.1:${server.address().port}/rpc` });
+  await manager.connectServer("reconn");
+  const result = await manager.callTool({ server: "reconn", tool: "echo", arguments: { msg: "hi" } });
+  assert.deepEqual(result, { ok: true, sid: "sid-3" });
+  assert.equal(initCount, 3);
+  assert.equal(callCount, 3);
+});

@@ -1,6 +1,10 @@
 import { app, type BrowserWindow } from "electron";
 import path from "node:path";
-import { AgentLoopEngine, type AgentLoopRunInput } from "./agent/agentLoop";
+import {
+  AgentLoopEngine,
+  formatCallbacksForContext,
+  type AgentLoopRunInput,
+} from "./agent/agentLoop";
 import { ConfigStore } from "./agent/configStore";
 import { CORE_TOOL_SCHEMAS } from "./agent/coreTools";
 import { McpManager, type McpServerRecord, type McpServerStatus } from "./agent/mcpManager";
@@ -262,6 +266,7 @@ export class AgentBridge {
       },
       onSkillsChanged: () => this.notifySkillsChanged(),
       onSessionStateChanged: () => this.notifyResumableChanged(),
+      onRunFinalized: (sessionId: string) => this.flushPendingCallbacksIfIdle(sessionId),
     };
   }
 
@@ -405,9 +410,50 @@ export class AgentBridge {
   }
 
   /**
+   * Defense-in-depth drain invoked right after a session unregisters its active run:
+   * if any async subagent/task callback slipped into `pendingCallbacks` (e.g. during
+   * `/compact` or a run teardown tick), deliver it cleanly instead of stranding it.
+   */
+  private flushPendingCallbacksIfIdle(sessionId: string) {
+    if (this.disposed || this.shuttingDown) return;
+    if (this.loopEngine.isSessionRunning(sessionId)) return;
+    const target = this.sessionStore.get(sessionId);
+    if (
+      !target ||
+      target.role !== "primary" ||
+      target.status === "paused" ||
+      target.status === "cancelled" ||
+      target.status === "interrupted" ||
+      target.stopReason === "user_paused"
+    ) {
+      return;
+    }
+    const pending = this.sessionStore.drainCallbacks(sessionId);
+    if (pending.length === 0) return;
+
+    const first = pending[0];
+    const runId = `run-cb-${Date.now().toString(36)}-${first.id}`;
+    const wakeupPrompt = `${formatCallbacksForContext(
+      pending
+    )}\n\n以上后台任务/子 Agent 在上一阶段结束时返回，请整合这些结果与当前会话进展，更新当前计划并继续处理或给出清晰汇总。`;
+    this.startRun({
+      runId,
+      conversationId: sessionId,
+      workspacePath: target.workspacePath,
+      prompt: wakeupPrompt,
+      mode: target.lastRunConfig?.mode || "auto",
+      providerId: target.lastRunConfig?.providerId,
+      model: target.lastRunConfig?.model,
+      locale: target.lastRunConfig?.locale,
+      isCallbackWakeup: true,
+    });
+  }
+
+  /**
    * Routes an unconsumed background command / subagent completion callback
    * back to the EXACT `targetSessionId` that spawned it:
-   * - If that session is currently running, enqueues into `pendingCallbacks` (picked up on next loop step).
+   * - If that session is currently running, enqueues into `pendingCallbacks` (picked up cleanly
+   *   at the next protocol-safe loop step WITHOUT interrupting the active LLM/tool flow).
    * - If that session is idle, wakes up that exact session with a dedicated callback run!
    */
   private handleAsyncCallback(envelope: CallbackEnvelope) {
@@ -452,20 +498,20 @@ export class AgentBridge {
     const runId = `run-cb-${Date.now().toString(36)}-${envelope.id}`;
     const kindLabel =
       envelope.kind === "subagent" ? "子Agent" : envelope.kind === "mcp" ? "MCP任务" : "后台命令";
+    const cancelHint =
+      envelope.kind === "subagent"
+        ? `subagent({ action: "cancel", taskId: "${envelope.taskId}" })`
+        : envelope.kind === "mcp"
+          ? `mcp({ action: "cancel", taskId: "${envelope.taskId}" })`
+          : `exec({ action: "kill", taskId: "${envelope.taskId}" })`;
     const wakeupPrompt =
       envelope.status === "checkpoint"
-        ? `[20分钟执行巡检回调 | taskId=${envelope.taskId} | 类型=${kindLabel} | 状态=仍在运行]\n摘要：${envelope.summary}\n实时快照（含已运行耗时、距上次输出空闲时间 idleMs 及 stdout/stderr 尾部）：\n${JSON.stringify(
+        ? `[20分钟执行巡检回调 | taskId=${envelope.taskId} | 类型=${kindLabel} | 状态=仍在运行]\n摘要：${envelope.summary}\n实时快照（含已运行耗时、状态/输出尾部）：\n${JSON.stringify(
             envelope.payload,
             null,
             2
-          ).slice(0, 4500)}\n\n请检查该任务是否在正常推进还是已经卡死：\n1. 若仍在正常推进：可调用 \`wait({ taskIds: ["${envelope.taskId}"] })\` 继续挂载等待下一个 20 分钟周期，或回复继续后台等待最终完成回调；\n2. 若确认已卡死/死锁：请调用 \`${
-            envelope.kind === "mcp"
-              ? `mcp({ action: "cancel", taskId: "${envelope.taskId}" })`
-              : `exec({ action: "kill", taskId: "${envelope.taskId}" })`
-          }\` 终止并调整方案。`
-        : `[异步回调到达 | taskId=${envelope.taskId} | 类型=${kindLabel} | 状态=${envelope.status}]\n摘要：${envelope.summary}\n结果详情：${JSON.stringify(
-            envelope.payload
-          ).slice(0, 4000)}\n\n请基于该回调结果更新当前计划并继续处理任务。`;
+          ).slice(0, 4500)}\n\n请检查该任务是否在正常推进还是已经卡死：\n1. 若仍在正常推进：可调用 \`wait({ taskIds: ["${envelope.taskId}"] })\` 继续挂载等待下一个 20 分钟周期，或回复继续后台等待最终完成回调；\n2. 若确认已卡死/死锁：请调用 \`${cancelHint}\` 终止并调整方案。`
+        : `${formatCallbacksForContext([envelope])}\n\n请基于以上异步返回结果整合当前会话上下文，更新当前计划并继续处理任务或给出清晰汇总。`;
 
     this.startRun({
       runId,

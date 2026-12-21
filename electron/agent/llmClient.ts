@@ -296,6 +296,15 @@ class LlmStreamError extends Error {
   }
 }
 
+export class LlmTransportError extends Error {
+  readonly code: string;
+  constructor(message: string, code: string) {
+    super(message);
+    this.name = "LlmTransportError";
+    this.code = code;
+  }
+}
+
 function makeAbortError(): Error {
   const err = new Error("Aborted");
   err.name = "AbortError";
@@ -345,7 +354,6 @@ async function fetchWithTimeout(
     timedOut = true;
     reqCtrl.abort();
   }, timeoutMs);
-  headerTimer.unref?.();
 
   const cleanup = () => {
     clearTimeout(headerTimer);
@@ -409,7 +417,6 @@ async function readBodyWithTimeout<T>(
         )
       );
     }, timeoutMs);
-    timer.unref?.();
     signal.addEventListener("abort", onAbort, { once: true });
     readPromise.then(
       (val) => {
@@ -440,7 +447,6 @@ async function sleepWithSignal(delayMs: number, signal: AbortSignal): Promise<vo
       signal.removeEventListener("abort", onAbort);
       resolve();
     }, delayMs);
-    timer.unref?.();
     signal.addEventListener("abort", onAbort, { once: true });
   });
 }
@@ -458,6 +464,12 @@ function classifyRetryableError(
     return {
       retryable: !emittedText || hasOnRetry,
       reason: err.phase === "request" ? "request timeout" : "stream timeout",
+    };
+  }
+  if (err instanceof LlmTransportError) {
+    return {
+      retryable: !emittedText || hasOnRetry,
+      reason: err.code,
     };
   }
   if (err instanceof LlmHttpError) {
@@ -483,10 +495,18 @@ function classifyRetryableError(
     return { retryable: false, reason: "stream error" };
   }
 
+  if (
+    err instanceof SyntaxError &&
+    !emittedText &&
+    /unexpected end of json|unterminated string/i.test(err.message)
+  ) {
+    return { retryable: true, reason: "truncated JSON response" };
+  }
+
   const errObj = err as { message?: string; code?: string; cause?: { code?: string; message?: string } };
   const combined = `${errObj?.message || String(err)} ${errObj?.code || ""} ${errObj?.cause?.code || ""} ${errObj?.cause?.message || ""}`;
   if (
-    /(fetch failed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET|socket hang up|network error|other side closed|\bterminated\b)/i.test(
+    /(fetch failed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET|ERR_STREAM_PREMATURE_CLOSE|Premature close|BodyStreamBuffer|socket hang up|network error|other side closed|connection closed|broken pipe|\bterminated\b)/i.test(
       combined
     )
   ) {
@@ -534,7 +554,6 @@ async function readStreamChunkWithTimeout(
         )
       );
     }, timeoutMs);
-    timer.unref?.();
     signal?.addEventListener("abort", onAbort, { once: true });
     reader.read().then(
       (res) => {
@@ -561,10 +580,11 @@ async function readSseData(
   onData: (data: string) => "stop" | void,
   streamTimeoutMs = STREAM_INACTIVITY_TIMEOUT_MS,
   onTimeout?: () => void
-): Promise<void> {
+): Promise<{ sawDone: boolean; dataEvents: number }> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let dataEvents = 0;
   try {
     while (true) {
       const { done, value } = await readStreamChunkWithTimeout(
@@ -582,10 +602,12 @@ async function readSseData(
         if (!line.startsWith("data:")) continue;
         const data = line.slice(5).trim();
         if (!data) continue;
-        if (data === "[DONE]" || onData(data) === "stop") return;
+        if (data === "[DONE]") return { sawDone: true, dataEvents };
+        dataEvents += 1;
+        if (onData(data) === "stop") return { sawDone: true, dataEvents };
         signal.throwIfAborted();
       }
-      if (done) return;
+      if (done) return { sawDone: false, dataEvents };
     }
   } finally {
     // Never wait for a remote socket's FIN on Stop.
@@ -1201,7 +1223,8 @@ async function callOpenAiCompatible(
   const toolIndexes = new Map<string, number>();
   let lastImplicitIdx = -1;
   let usage: LlmResponse["usage"];
-  await readSseData(
+  let sawFinishReason = false;
+  const sseStats = await readSseData(
     res.body,
     signal,
     (dataStr) => {
@@ -1244,6 +1267,9 @@ async function callOpenAiCompatible(
     }
 
     const firstChoice = chunk.choices?.[0];
+    if (firstChoice?.finish_reason) {
+      sawFinishReason = true;
+    }
     const delta = firstChoice?.delta;
     if (!delta) return;
     const isTerminalChunk = Boolean(firstChoice?.finish_reason);
@@ -1329,6 +1355,24 @@ async function callOpenAiCompatible(
         parseError: parsed.parseError,
       };
     });
+
+  // Detect premature TCP/SSE disconnect without [DONE] or finish_reason so callLlm can
+  // automatically reconnect & retry (preserving clean EOF streams that delivered valid text).
+  const sawTerminal = sseStats.sawDone || sawFinishReason;
+  if (!sawTerminal) {
+    if (!text && !thinking && toolCalls.length === 0) {
+      throw new LlmTransportError(
+        "LLM SSE stream closed prematurely without any output",
+        "premature SSE EOF"
+      );
+    }
+    if (toolCalls.some((tc) => Boolean(tc.parseError))) {
+      throw new LlmTransportError(
+        "LLM SSE stream disconnected mid-tool-call (truncated JSON arguments)",
+        "truncated tool stream"
+      );
+    }
+  }
 
   return { thinking, text, toolCalls, usage };
   } finally {
@@ -1552,7 +1596,8 @@ async function callAnthropic(
       }
     >();
 
-    await readSseData(
+    let sawStopReason = false;
+    const anthSseStats = await readSseData(
       res.body,
       signal,
       (dataStr) => {
@@ -1580,6 +1625,10 @@ async function callAnthropic(
         return;
       }
       if (evType === "message_delta") {
+        const deltaObj = ev.delta as { stop_reason?: unknown } | undefined;
+        if (deltaObj?.stop_reason) {
+          sawStopReason = true;
+        }
         const usageObj = ev.usage as { output_tokens?: number } | undefined;
         if (typeof usageObj?.output_tokens === "number") {
           completionTokens = usageObj.output_tokens;
@@ -1656,6 +1705,22 @@ async function callAnthropic(
           args: parsed.args,
           parseError: parsed.parseError,
         });
+      }
+    }
+
+    const sawAnthTerminal = anthSseStats.sawDone || sawStopReason;
+    if (!sawAnthTerminal) {
+      if (!text && !thinking && toolCalls.length === 0 && anthropicThinkingBlocks.length === 0) {
+        throw new LlmTransportError(
+          "Anthropic SSE stream closed prematurely without any output",
+          "premature SSE EOF"
+        );
+      }
+      if (toolCalls.some((tc) => Boolean(tc.parseError))) {
+        throw new LlmTransportError(
+          "Anthropic SSE stream disconnected mid-tool-call (truncated JSON arguments)",
+          "truncated tool stream"
+        );
       }
     }
 

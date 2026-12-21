@@ -799,3 +799,367 @@ test("watchdog pauses during wait(all), re-arms after steering and stops on canc
   await delay(50);
   assert.equal(callbacks.length, count);
 });
+
+test("subagent returning mid-flow after user interjection integrates without disrupting active work or sibling subagents", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-multiagent-flow-"));
+  const events = [];
+  const primaryRequests = [];
+  let releaseSubA;
+  let releaseSubB;
+  let releaseTool1;
+  let releaseTool2;
+  let toolCallCount = 0;
+
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const payload = JSON.parse(raw);
+    const sys = String(payload.messages?.[0]?.content || "");
+    const fullText = JSON.stringify(payload.messages || []);
+
+    if (sys.includes("scoped Zero subagent")) {
+      if (fullText.includes("audit module A")) {
+        await new Promise((resolve) => {
+          releaseSubA = resolve;
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: textReply("SUBAGENT_A_VERIFIED_FINDINGS") }] }));
+        return;
+      }
+      if (fullText.includes("audit module B")) {
+        await new Promise((resolve) => {
+          releaseSubB = resolve;
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: textReply("SUBAGENT_B_LATE_FINDINGS") }] }));
+        return;
+      }
+    }
+
+    primaryRequests.push(payload);
+    const step = primaryRequests.length;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (step === 1) {
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: calls(
+                ["subagent", { action: "spawn", title: "Sub A", task: "audit module A", blocking: false }],
+                ["subagent", { action: "spawn", title: "Sub B", task: "audit module B", blocking: false }]
+              ),
+            },
+          ],
+        })
+      );
+      return;
+    }
+    if (step === 2) {
+      res.end(
+        JSON.stringify({
+          choices: [{ message: calls(["browser", { action: "snapshot" }]) }],
+        })
+      );
+      return;
+    }
+    if (step === 3) {
+      // Main agent absorbed mid-run user interjection and runs a steered tool step
+      res.end(
+        JSON.stringify({
+          choices: [{ message: calls(["browser", { action: "snapshot" }]) }],
+        })
+      );
+      return;
+    }
+    if (step === 4) {
+      // Main agent synthesizes steered step + Sub A callback while Sub B stays running
+      res.end(JSON.stringify({ choices: [{ message: textReply("MAIN_SYNTHESIZED_STEER_AND_SUB_A") }] }));
+      return;
+    }
+    // Step 5: Idle wakeup after Sub B finishes later
+    res.end(JSON.stringify({ choices: [{ message: textReply("MAIN_INTEGRATED_LATE_SUB_B") }] }));
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+
+  app.getPath = () => dir;
+  const bridge = new AgentBridge(
+    {
+      isDestroyed: () => false,
+      webContents: {
+        on() {},
+        send(channel, ev) {
+          if (channel === "agent://event") events.push(ev);
+        },
+      },
+    },
+    {
+      executeTool: () =>
+        new Promise((resolve) => {
+          toolCallCount += 1;
+          if (toolCallCount === 1) releaseTool1 = () => resolve({ ok: true, data: { step: "initial_tool" } });
+          else releaseTool2 = () => resolve({ ok: true, data: { step: "steered_tool_ok" } });
+        }),
+    }
+  );
+  bridge.upsertProvider({
+    id: "mock",
+    name: "mock",
+    protocol: "openai",
+    enabled: true,
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: "test",
+    models: [{ id: "test", name: "test", enabled: true }],
+  });
+  bridge.updateConfig({ autoApprove: true, fullAccess: false, thinkingEnabled: false });
+
+  t.after(async () => {
+    bridge.dispose();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+    await delay(10);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  bridge.startRun({
+    conversationId: "main",
+    runId: "r-main",
+    prompt: "kick off parallel audits",
+    mode: "auto",
+    workspacePath: dir,
+    locale: "zh-CN",
+  });
+
+  // Wait for both background subagents AND main's initial tool to be live simultaneously
+  await until(() => releaseSubA && releaseSubB && releaseTool1, "parallel subagents + main tool did not start");
+  assert.equal(bridge.listRunningTasks("main").length, 2);
+
+  // User sends a mid-run interjection while both subagents are still running
+  const intj = bridge.interjectSession("main", {
+    id: "intj-1",
+    prompt: "先优先做主线核查，顺便整合后台返回结果",
+  });
+  assert.equal(intj.mode, "interjected");
+
+  // Main finishes its first tool -> absorbs interjection -> starts steered tool step
+  releaseTool1();
+  await until(() => Boolean(releaseTool2), "main did not absorb interjection and start steered step");
+  assert.equal(events.filter((e) => e.type === "interjection_absorbed").length, 1);
+
+  // CRITICAL: While main is actively inside steered step, Sub A completes and returns!
+  releaseSubA();
+  await until(
+    () => events.some((e) => e.type === "callback_received" && e.callback?.label === "Sub A"),
+    "Sub A callback event was not emitted"
+  );
+
+  // Main's active steered run MUST NOT be interrupted or duplicated; Sub B MUST stay running
+  assert.equal(bridge.listActiveRuns().filter((r) => r.conversationId === "main").length, 1);
+  assert.equal(bridge.listRunningTasks("main").length, 1);
+  assert.equal(bridge.listRunningTasks("main")[0].label, "Sub B");
+
+  // Complete steered tool -> main integrates BOTH steered result + Sub A callback in Step 4
+  releaseTool2();
+  await until(
+    () => events.some((e) => e.conversationId === "main" && !e.isSubagentEvent && e.type === "run_completed"),
+    "main steered run did not complete"
+  );
+
+  const step4Text = JSON.stringify(primaryRequests[3].messages);
+  assert.match(step4Text, /steered_tool_ok/);
+  assert.match(step4Text, /SUBAGENT_A_VERIFIED_FINDINGS/);
+  assert.match(step4Text, /Background Callback Integrated/);
+  assert.match(step4Text, /Sub B/);
+
+  // Main is now idle while Sub B is still running; release Sub B and verify idle wakeup delivery
+  assert.equal(bridge.listActiveRuns().filter((r) => r.conversationId === "main").length, 0);
+  releaseSubB();
+  await until(() => primaryRequests.length >= 5, "Sub B idle callback wakeup did not fire");
+  await until(
+    () => events.filter((e) => e.conversationId === "main" && !e.isSubagentEvent && e.type === "run_completed").length >= 2,
+    "Sub B wakeup run did not complete"
+  );
+
+  const step5Text = JSON.stringify(primaryRequests[4].messages);
+  assert.match(step5Text, /SUBAGENT_B_LATE_FINDINGS/);
+  assert.equal(bridge.listRunningTasks("main").length, 0);
+  bridge.prepareShutdown();
+  const savedMain = new SessionStore(join(dir, "zero-agent-data")).get("main");
+  assert.ok(savedMain, "saved main session should be flushed to disk");
+  assert.deepEqual(validateMessageProtocol(savedMain.middleMessages), []);
+});
+
+test("subagent tool supports status inspection, mcpServers scoping, and cancel by subagentSessionId", async (t) => {
+  const isChild = (body) => body.messages[0].content.includes("scoped Zero subagent");
+  let mainTurn = 0;
+  let capturedSubId = "";
+  let capturedTaskId = "";
+  const router = (body) => {
+    if (isChild(body)) return null; // keep subagent alive while parent inspects & cancels it
+    mainTurn += 1;
+    if (mainTurn === 1) {
+      return calls([
+        "subagent",
+        {
+          action: "spawn",
+          title: "Scoped Worker",
+          task: "inspect scoped mcp",
+          blocking: false,
+          mcpServers: ["allowed-srv"],
+          initialPlan: [{ id: "p1", title: "Step 1", status: "in_progress" }],
+        },
+      ]);
+    }
+    if (mainTurn === 2) {
+      const sub = sessionStore.listSubagentSessions("main")[0];
+      capturedSubId = sub.id;
+      capturedTaskId = taskManager.listRunningTasks("main")[0].id;
+      return calls(["subagent", { action: "status", subagentSessionId: capturedSubId }]);
+    }
+    if (mainTurn === 3) {
+      return calls(["subagent", { action: "cancel", subagentSessionId: capturedSubId }]);
+    }
+    return textReply("all inspected and cancelled");
+  };
+  const { run, requests, sessionStore, taskManager } = await setup(t, [
+    router,
+    router,
+    router,
+    router,
+    router,
+    router,
+  ]);
+
+  await run();
+  assert.equal(mainTurn, 4);
+  assert.ok(capturedSubId && capturedTaskId);
+  const subSess = sessionStore.get(capturedSubId);
+  assert.deepEqual(subSess.pinnedOverrides?.mcpServers, ["allowed-srv"]);
+  assert.equal(subSess.status, "cancelled");
+  assert.deepEqual(taskManager.listRunningTasks("main"), []);
+  const statusReq = JSON.stringify(
+    requests.find((r) => !isChild(r.body) && JSON.stringify(r.body).includes("planProgress"))?.body || ""
+  );
+  assert.match(statusReq, /planProgress/);
+  assert.match(statusReq, /0\/1/);
+});
+
+test("subagent callback arriving during /compact is delivered after compact finishes instead of stranded", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-compact-cb-"));
+  const events = [];
+  let releaseSub;
+  let releaseCompact;
+  const primaryBodies = [];
+
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const payload = JSON.parse(raw);
+    const sys = String(payload.messages?.[0]?.content || "");
+    if (sys.includes("scoped Zero subagent")) {
+      await new Promise((resolve) => {
+        releaseSub = resolve;
+      });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: textReply("SUB_FINISHED_DURING_COMPACT") }] }));
+      return;
+    }
+    if (sys.includes("working-memory compactor")) {
+      await new Promise((resolve) => {
+        releaseCompact = resolve;
+      });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: textReply("- compacted summary") }] }));
+      return;
+    }
+    primaryBodies.push(payload);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (primaryBodies.length === 1) {
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: calls([
+                "subagent",
+                { action: "spawn", title: "BG Worker", task: "do bg work", blocking: false },
+              ]),
+            },
+          ],
+        })
+      );
+      return;
+    }
+    if (primaryBodies.length === 2) {
+      res.end(JSON.stringify({ choices: [{ message: textReply("spawned bg worker") }] }));
+      return;
+    }
+    res.end(JSON.stringify({ choices: [{ message: textReply("delivered after compact") }] }));
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+
+  app.getPath = () => dir;
+  const bridge = new AgentBridge(
+    {
+      isDestroyed: () => false,
+      webContents: {
+        on() {},
+        send(channel, ev) {
+          if (channel === "agent://event") events.push(ev);
+        },
+      },
+    },
+    {}
+  );
+  bridge.upsertProvider({
+    id: "mock",
+    name: "mock",
+    protocol: "openai",
+    enabled: true,
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: "test",
+    models: [{ id: "test", name: "test", enabled: true }],
+  });
+  bridge.updateConfig({ autoApprove: true, fullAccess: false, thinkingEnabled: false });
+
+  t.after(async () => {
+    bridge.dispose();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+    await delay(10);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  bridge.startRun({
+    conversationId: "main",
+    runId: "r-1",
+    prompt: "spawn background subagent",
+    mode: "auto",
+    workspacePath: dir,
+  });
+  await until(
+    () => Boolean(releaseSub) && events.some((e) => e.runId === "r-1" && e.type === "run_completed"),
+    "initial spawn run did not settle"
+  );
+
+  // Start /compact on main while BG Worker is still running
+  bridge.startRun({
+    conversationId: "main",
+    runId: "r-compact",
+    prompt: "/compact",
+    mode: "auto",
+    workspacePath: dir,
+  });
+  await until(() => Boolean(releaseCompact), "compactor did not start");
+
+  // BG Worker finishes RIGHT WHILE /compact is running!
+  releaseSub();
+  await until(
+    () => events.some((e) => e.type === "callback_received" && e.callback?.label === "BG Worker"),
+    "BG Worker callback did not arrive during compact"
+  );
+
+  // Finish /compact -> onRunFinalized must automatically wake main with the queued subagent result!
+  releaseCompact();
+  await until(() => primaryBodies.length >= 3, "queued callback was stranded after /compact");
+  await until(() => bridge.listActiveRuns().length === 0, "post-compact wakeup run did not settle");
+  assert.match(JSON.stringify(primaryBodies[2].messages), /SUB_FINISHED_DURING_COMPACT/);
+});

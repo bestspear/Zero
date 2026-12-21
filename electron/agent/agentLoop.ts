@@ -58,6 +58,7 @@ export interface AgentLoopHooks {
   }) => Promise<"approved" | "rejected">;
   onSkillsChanged: () => void;
   onSessionStateChanged?: () => void;
+  onRunFinalized?: (sessionId: string) => void;
 }
 
 export interface ResumeSessionInput {
@@ -117,14 +118,73 @@ function extractMcpJsonCandidate(prompt: string): string | null {
   return null;
 }
 
-function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string {
-  return callbacks
-    .map(
-      (cb) =>
-        `[Callback Received | taskId=${cb.taskId} | kind=${cb.kind} | status=${cb.status}]\nSummary: ${cb.summary}\nPayload: ${JSON.stringify(
-          cb.payload
-        ).slice(0, 4000)}`
-    )
+export function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string {
+  const seen = new Set<string>();
+  const unique: CallbackEnvelope[] = [];
+  for (const cb of callbacks) {
+    if (seen.has(cb.id)) continue;
+    seen.add(cb.id);
+    unique.push(cb);
+  }
+
+  return unique
+    .map((cb) => {
+      const header = `[Callback Received | taskId=${cb.taskId} | kind=${cb.kind} | status=${cb.status}${
+        cb.sourceSessionId ? ` | subagentSessionId=${cb.sourceSessionId}` : ""
+      }]`;
+
+      if (cb.kind === "subagent" && cb.status !== "checkpoint") {
+        const payload = (cb.payload || {}) as Record<string, unknown>;
+        const resultObj =
+          payload.result && typeof payload.result === "object"
+            ? (payload.result as Record<string, unknown>)
+            : null;
+        const durationMs =
+          typeof payload.durationMs === "number"
+            ? payload.durationMs
+            : typeof resultObj?.durationMs === "number"
+              ? resultObj.durationMs
+              : undefined;
+        const finalOutput =
+          typeof resultObj?.finalOutput === "string" ? resultObj.finalOutput.trim() : "";
+        const errorText =
+          typeof payload.error === "string" && payload.error.trim()
+            ? payload.error.trim()
+            : typeof resultObj?.error === "string" && resultObj.error.trim()
+              ? resultObj.error.trim()
+              : "";
+        const rawPlan = Array.isArray(resultObj?.finalPlan)
+          ? (resultObj!.finalPlan as Array<{ id?: string; title?: string; status?: string }>)
+          : [];
+        const planSummary =
+          rawPlan.length > 0
+            ? rawPlan
+                .slice(0, 12)
+                .map((s) => `${s.status === "done" ? "[x]" : s.status === "skipped" ? "[-]" : s.status === "failed" ? "[!]" : "[ ]"} ${s.title || s.id || ""}`)
+                .join(" | ")
+            : "";
+
+        const lines = [
+          header,
+          `Subagent: ${cb.label}${durationMs !== undefined ? ` (${durationMs}ms)` : ""}`,
+          `Summary: ${cb.summary}`,
+        ];
+        if (planSummary) lines.push(`Subagent Plan: ${planSummary}`);
+        if (errorText) lines.push(`Error: ${errorText.slice(0, 1500)}`);
+        if (finalOutput) {
+          lines.push(
+            `Subagent Result:\n${finalOutput.length > 6000 ? `${finalOutput.slice(0, 6000)}\n...[truncated; call session(action="read", sessionId="${cb.sourceSessionId || ""}") for full transcript]` : finalOutput}`
+          );
+        } else if (!errorText) {
+          lines.push(`Payload: ${JSON.stringify(cb.payload).slice(0, 4000)}`);
+        }
+        return lines.join("\n");
+      }
+
+      return `${header}\nSummary: ${cb.summary}\nPayload: ${JSON.stringify(
+        cb.payload
+      ).slice(0, 5000)}`;
+    })
     .join("\n\n");
 }
 
@@ -593,6 +653,7 @@ export class AgentLoopEngine {
         role: "user",
         content: userContent,
         timestamp: Date.now(),
+        ...(input.isCallbackWakeup ? { synthetic: true } : {}),
       });
       this.sanitizeSessionHistory(session);
       this.sessionStore.update(session);
@@ -633,7 +694,7 @@ export class AgentLoopEngine {
         steps: session.currentPlan,
       });
 
-      const loopOutcome = await this.executeLoopForSession({
+      let loopOutcome = await this.executeLoopForSession({
         session,
         config: effectiveConfig,
         runId: input.runId,
@@ -649,6 +710,33 @@ export class AgentLoopEngine {
         },
       });
       latestRunId = loopOutcome.activeRunId;
+
+      // Close the microtask race window between executeLoopForSession returning and
+      // unregisterSessionRun: if background subagent/task callback(s) arrived right as
+      // the loop exited, absorb & synthesize them seamlessly in THIS run instead of stranding them.
+      while (
+        !ctrl.signal.aborted &&
+        !this.shuttingDown &&
+        this.isLatestRunForSession(input.conversationId, ctrl) &&
+        Boolean(this.sessionStore.get(session.id)) &&
+        session.pendingCallbacks.length > 0
+      ) {
+        loopOutcome = await this.executeLoopForSession({
+          session,
+          config: effectiveConfig,
+          runId: latestRunId,
+          mode: input.mode,
+          isZh,
+          ctrl,
+          emitToUi: true,
+          hooks,
+          onRunIdChanged: (nextRunId) => {
+            latestRunId = nextRunId;
+            this.aliasSessionRunId(session.id, nextRunId, ctrl);
+          },
+        });
+        latestRunId = loopOutcome.activeRunId;
+      }
 
       // Guard against a slow-unwinding cancelled run clobbering a newer run or deleted session
       const isCurrentRun =
@@ -752,8 +840,12 @@ export class AgentLoopEngine {
         }
       }
     } finally {
+      const wasLatest = this.isLatestRunForSession(input.conversationId, ctrl);
       this.unregisterSessionRun(input.conversationId, ctrl);
       if (isManualCompact && !this.shuttingDown) hooks.onSessionStateChanged?.();
+      if (wasLatest && !this.shuttingDown && !ctrl.signal.aborted) {
+        hooks.onRunFinalized?.(input.conversationId);
+      }
     }
   }
 
@@ -878,7 +970,7 @@ export class AgentLoopEngine {
           ? "## Snapshot Resume\nThe desktop process restarted while this task was running. Resume directly from the Current Plan and existing tool/working history without repeating completed steps."
           : "## Snapshot Resume\nThe user resumed this paused task from its saved snapshot. Continue directly from the Current Plan and existing tool/working history without repeating completed steps.";
 
-      const loopOutcome = await this.executeLoopForSession({
+      let loopOutcome = await this.executeLoopForSession({
         session,
         config: effectiveConfig,
         runId: input.runId,
@@ -895,6 +987,30 @@ export class AgentLoopEngine {
         },
       });
       latestRunId = loopOutcome.activeRunId;
+
+      while (
+        !ctrl.signal.aborted &&
+        !this.shuttingDown &&
+        this.isLatestRunForSession(session.id, ctrl) &&
+        Boolean(this.sessionStore.get(session.id)) &&
+        session.pendingCallbacks.length > 0
+      ) {
+        loopOutcome = await this.executeLoopForSession({
+          session,
+          config: effectiveConfig,
+          runId: latestRunId,
+          mode,
+          isZh,
+          ctrl,
+          emitToUi: true,
+          hooks,
+          onRunIdChanged: (nextRunId) => {
+            latestRunId = nextRunId;
+            this.aliasSessionRunId(session.id, nextRunId, ctrl);
+          },
+        });
+        latestRunId = loopOutcome.activeRunId;
+      }
 
       const isCurrentRun =
         this.isLatestRunForSession(session.id, ctrl) &&
@@ -996,7 +1112,11 @@ export class AgentLoopEngine {
         }
       }
     } finally {
+      const wasLatest = this.isLatestRunForSession(session.id, ctrl);
       this.unregisterSessionRun(session.id, ctrl);
+      if (wasLatest && !this.shuttingDown && !ctrl.signal.aborted) {
+        hooks.onRunFinalized?.(session.id);
+      }
     }
   }
 
@@ -1093,6 +1213,20 @@ export class AgentLoopEngine {
       // A blocking waiter consumes completion. If steering detaches it, the
       // child continues in the background and its completion still reaches us.
       autoCallback: params.autoCallback,
+      getLiveState: () => {
+        const doneCount = subSession.currentPlan.filter((s) => s.status === "done").length;
+        return {
+          subagentSessionId: subSession.id,
+          status: subSession.status,
+          elapsedMs: Date.now() - startTime,
+          planProgress:
+            subSession.currentPlan.length > 0
+              ? `${doneCount}/${subSession.currentPlan.length}`
+              : "none",
+          messageCount: subSession.middleMessages.length,
+          lastOutputPreview: (subSession.lastOutput || "").slice(-400),
+        };
+      },
       cancelFn: () => {
         subCtrl.abort();
         this.taskManager.cancelSessionTasks(subSession.id);
@@ -1137,7 +1271,7 @@ export class AgentLoopEngine {
 
     const runPromise = (async (): Promise<SpawnSubagentResult> => {
       try {
-        const subOutcome = await this.executeLoopForSession({
+        let subOutcome = await this.executeLoopForSession({
           session: subSession,
           config: parentConfig,
           runId: subRunId,
@@ -1147,6 +1281,23 @@ export class AgentLoopEngine {
           emitToUi: true, // Stream full live chat timeline directly to the Right Side Pane subagent viewer!
           hooks: subHooks,
         });
+        while (
+          !subCtrl.signal.aborted &&
+          !this.shuttingDown &&
+          Boolean(this.sessionStore.get(subSession.id)) &&
+          subSession.pendingCallbacks.length > 0
+        ) {
+          subOutcome = await this.executeLoopForSession({
+            session: subSession,
+            config: parentConfig,
+            runId: subOutcome.activeRunId,
+            mode: parentMode,
+            isZh,
+            ctrl: subCtrl,
+            emitToUi: true,
+            hooks: subHooks,
+          });
+        }
         if (this.shuttingDown) return { taskId, subagentSessionId: subId, status: "cancelled" };
         const finalText = subOutcome.finalText;
 
@@ -1233,7 +1384,12 @@ export class AgentLoopEngine {
       });
       if (wait.aborted) this.taskManager.cancelTask(taskId);
       if (wait.interjected && wait.stillRunning.length) {
-        return { taskId, subagentSessionId: subSession.id, status: "running" };
+        return {
+          taskId,
+          subagentSessionId: subSession.id,
+          status: "running",
+          detachedByInterjection: true,
+        };
       }
       if (!wait.timedOut || !wait.stillRunning.length) return runPromise;
     }
@@ -1282,6 +1438,33 @@ export class AgentLoopEngine {
     let activePlanContinuityMode: "new_turn" | "interjection" | undefined =
       initialPlanContinuityMode;
     let activeInterjectionCue: string | null = null;
+    let activeCallbackCue: string | null = null;
+
+    const buildCallbackSynthesisCue = (
+      cbs: CallbackEnvelope[],
+      withInterjection: boolean
+    ): string => {
+      const items = cbs
+        .map((c) => `${c.kind}("${c.label}", taskId=${c.taskId}, status=${c.status})`)
+        .join(", ");
+      const remaining = this.taskManager.listRunningTasks(session.id);
+      const siblingNote =
+        remaining.length > 0
+          ? ` ${remaining.length} sibling background task(s) are still running (see In-Flight Tasks in <pinned_core_context> — do NOT duplicate them; let them finish, wait when needed, or cancel only if obsolete).`
+          : "";
+      if (withInterjection) {
+        return (
+          `[Concurrent Context Synthesis: User Interjection + Background Return] Both a mid-run user interjection AND asynchronous result(s) from ${items} arrived cleanly without disrupting the session. ` +
+          `Synthesize the returned subagent/task findings together with your current main-flow progress and the user's latest steering above, then update Current Plan as appropriate.` +
+          siblingNote
+        );
+      }
+      return (
+        `[Background Callback Integrated — Keep Active Main Flow Intact] Asynchronous result(s) from ${items} just arrived while your current flow was active. ` +
+        `Do NOT derail, restart, or drop your ongoing main-flow task or the user's latest directive: cleanly integrate these returned findings with your current work and update Current Plan if warranted.` +
+        siblingNote
+      );
+    };
 
     /**
      * Absorbs any pending mid-run user interjections at a protocol-safe boundary
@@ -1383,17 +1566,32 @@ export class AgentLoopEngine {
       // Drain any async callbacks queued specifically for THIS session while it was running
       const queuedCallbacks = this.sessionStore.drainCallbacks(session.id);
       if (queuedCallbacks.length > 0) {
+        consecutivePlanNudges = 0;
+        emptyReplyRetries = 0;
         session.middleMessages.push({
           role: "user",
           content: formatCallbacksForContext(queuedCallbacks),
           timestamp: Date.now(),
+          synthetic: true,
         });
         this.sanitizeSessionHistory(session);
         this.sessionStore.update(session);
       }
 
       // Absorb any mid-run user interjections right at this protocol-safe turn boundary
-      absorbPendingInterjections();
+      const absorbedInterjection = absorbPendingInterjections();
+      if (queuedCallbacks.length > 0) {
+        activeCallbackCue = buildCallbackSynthesisCue(queuedCallbacks, absorbedInterjection);
+        if (!absorbedInterjection && emitToUi) {
+          hooks.emit({
+            ...currentBase(),
+            type: "focus_updated",
+            focus: isZh
+              ? `已整合 ${queuedCallbacks.length} 项后台返回结果，继续推进当前流程...`
+              : `Integrated ${queuedCallbacks.length} background return(s) — continuing active flow...`,
+          });
+        }
+      }
 
       // Build the loop-injected prompt spliced immediately AFTER the tail-anchored fixed modules
       const loopPromptParts: string[] = [];
@@ -1403,6 +1601,10 @@ export class AgentLoopEngine {
       if (activeInterjectionCue) {
         loopPromptParts.push(activeInterjectionCue);
         activeInterjectionCue = null;
+      }
+      if (activeCallbackCue) {
+        loopPromptParts.push(activeCallbackCue);
+        activeCallbackCue = null;
       }
       const planTriggerRounds = mode === "planning" ? 2 : mode === "auto" ? 4 : Infinity;
       if (
@@ -1657,8 +1859,8 @@ export class AgentLoopEngine {
                       ...currentBase(),
                       type: "focus_updated",
                       focus: isZh
-                        ? `请求超时或服务繁忙（${info.reason}），${delaySec} 秒后自动重试 (${info.attempt}/${info.maxRetries})...`
-                        : `Transient error (${info.reason}) — retrying in ${delaySec}s (${info.attempt}/${info.maxRetries})...`,
+                        ? `连接超时或服务波动（${info.reason}），${delaySec} 秒后自动重连重试 (${info.attempt}/${info.maxRetries})...`
+                        : `Connection timeout/transient error (${info.reason}) — reconnecting in ${delaySec}s (${info.attempt}/${info.maxRetries})...`,
                     });
                   },
                 }
@@ -1877,13 +2079,25 @@ export class AgentLoopEngine {
         const lateCallbacks = this.sessionStore.drainCallbacks(session.id);
         if (lateCallbacks.length > 0) {
           consecutivePlanNudges = 0;
+          emptyReplyRetries = 0;
           session.middleMessages.push({
             role: "user",
             content: formatCallbacksForContext(lateCallbacks),
             timestamp: Date.now(),
             synthetic: true,
           });
+          activeCallbackCue = buildCallbackSynthesisCue(lateCallbacks, false);
+          this.sanitizeSessionHistory(session);
           this.sessionStore.update(session);
+          if (emitToUi) {
+            hooks.emit({
+              ...currentBase(),
+              type: "focus_updated",
+              focus: isZh
+                ? `已整合 ${lateCallbacks.length} 项后台子任务返回，正在汇总主流程结果...`
+                : `Integrated ${lateCallbacks.length} background return(s) — synthesizing results...`,
+            });
+          }
           continue;
         }
 

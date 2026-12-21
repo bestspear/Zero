@@ -272,3 +272,38 @@ test("history pruning cannot evict a long-running or paused session", () => {
   const restored = new SessionStore(dir);
   for (const id of ["running", "paused", "interrupted"]) assert.equal(restored.get(id)?.status, id);
 });
+
+test("mid-stream subagent callback attaches inside active bubble without disrupting stream and is replay-idempotent", async () => {
+  const runId = current().activeRunId;
+  event("text_delta", runId, { blockId: "b-text", delta: "working..." });
+  const cb = {
+    id: "cb-123",
+    taskId: "subtask-1",
+    kind: "subagent",
+    targetSessionId: current().id,
+    sourceSessionId: "sub-1",
+    label: "Sub A",
+    status: "completed",
+    summary: "Sub A done",
+    payload: { result: { finalOutput: "ok" } },
+    createdAt: Date.now(),
+  };
+  event("callback_received", "cb-ev-cb-123", { callback: cb });
+  // Simulate reconnect replay of the same callback
+  event("callback_received", "cb-ev-cb-123", { callback: cb });
+  // Subsequent stream deltas on the active run continue cleanly
+  event("text_delta", runId, { blockId: "b-text", delta: " integrated!" });
+
+  const assistant = current().messages.at(-1);
+  assert.equal(assistant.role, "assistant");
+  assert.equal(assistant.status, "streaming");
+  assert.equal(
+    assistant.blocks.filter((b) => b.id === "cb-block-cb-123").length,
+    1,
+    "duplicate callback block rendered"
+  );
+  assert.equal(
+    assistant.blocks.find((b) => b.id === "b-text")?.content,
+    "working... integrated!"
+  );
+});

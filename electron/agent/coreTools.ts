@@ -214,11 +214,11 @@ export const CORE_TOOL_SCHEMAS: CoreToolSchema[] = [
   {
     name: "subagent",
     description:
-      "Spawn/manage a scoped child agent by configuring its 5 pinned core modules (task, hardConstraints, initialPlan, allowedTools, skillDomains). Supports blocking=true or async callback to this session. Actions: spawn, list, cancel.",
+      "Spawn/manage scoped child agents by configuring their pinned core modules (task, hardConstraints, initialPlan, allowedTools, skillDomains, mcpServers). Supports blocking=true or async background execution with automatic non-disruptive callback to this session. Actions: spawn, status(taskId|subagentSessionId), list, cancel(taskId|subagentSessionId).",
     parameters: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["spawn", "list", "cancel"] },
+        action: { type: "string", enum: ["spawn", "status", "list", "cancel"] },
         title: { type: "string" },
         task: { type: "string", description: "Subagent Module 1: original task/request." },
         hardConstraints: {
@@ -248,9 +248,15 @@ export const CORE_TOOL_SCHEMAS: CoreToolSchema[] = [
           items: { type: "string" },
           description: "Subagent Module 5: optional Layer-1 skill domain filter.",
         },
+        mcpServers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Subagent Module 6: optional MCP server ID/name scope filter.",
+        },
         blocking: { type: "boolean", description: "true = wait until done; false = background with callback." },
-        autoCallback: { type: "boolean", description: "Auto wake parent session if not waited on." },
+        autoCallback: { type: "boolean", description: "Auto deliver completion callback to parent session if not waited on." },
         taskId: { type: "string" },
+        subagentSessionId: { type: "string" },
       },
       required: ["action"],
     },
@@ -314,6 +320,7 @@ export interface SpawnSubagentResult {
   taskId: string;
   subagentSessionId: string;
   status: "running" | "completed" | "failed" | "cancelled";
+  detachedByInterjection?: boolean;
   finalOutput?: string;
   finalPlan?: PlanStep[];
   durationMs?: number;
@@ -1938,6 +1945,25 @@ export async function executeCoreTool(
 
       case "subagent": {
         const action = String(args.action || "spawn");
+        const findOwnedSubagentTask = () => {
+          const tid = String(args.taskId || "").trim();
+          const subSid = String(args.subagentSessionId || "").trim();
+          if (tid) {
+            const snap = ctx.taskManager.getTask(tid);
+            if (snap && snap.callbackSessionId === ctx.session.id && snap.kind === "subagent") {
+              return snap;
+            }
+          }
+          if (subSid) {
+            return (
+              ctx.taskManager
+                .listTasks(ctx.session.id, "subagent")
+                .find((t) => t.subagentSessionId === subSid) ?? null
+            );
+          }
+          return null;
+        };
+
         if (action === "list") {
           const snaps = ctx.taskManager
             .listTasks(ctx.session.id, "subagent")
@@ -1946,27 +1972,61 @@ export async function executeCoreTool(
           return {
             ok: true,
             category: "mcp",
-            summary: "查看子 Agent 任务列表",
+            summary: `查看子 Agent 任务列表（${snaps.length} 项）`,
             output: truncateText(JSON.stringify(snaps, null, 2), 12000),
           };
         }
-        if (action === "cancel") {
-          const tid = String(args.taskId || "").trim();
-          const snap = tid ? ctx.taskManager.getTask(tid) : null;
-          if (!snap || snap.callbackSessionId !== ctx.session.id || snap.kind !== "subagent") {
+        if (action === "status") {
+          const snap = findOwnedSubagentTask();
+          if (!snap) {
+            const ref = String(args.taskId || args.subagentSessionId || "").trim();
             return {
               ok: false,
               category: "mcp",
-              summary: `取消子 Agent ${tid}`,
-              output: `Subagent task "${tid}" not found in this session`,
+              summary: `查询子 Agent 状态 ${ref}`,
+              output: `Subagent "${ref}" not found in this session`,
             };
           }
-          const ok = ctx.taskManager.cancelTask(tid);
+          const subSess = snap.subagentSessionId
+            ? ctx.sessionStore.get(snap.subagentSessionId)
+            : null;
+          const detail = {
+            ...summarizeTaskSnapshotForTool(snap as unknown as Record<string, unknown>, 6000),
+            ...(subSess
+              ? {
+                  sessionStatus: subSess.status,
+                  currentPlan: subSess.currentPlan,
+                  messageCount: subSess.middleMessages.length,
+                  lastOutput: subSess.lastOutput ? truncateText(subSess.lastOutput, 4000) : undefined,
+                }
+              : {}),
+          };
+          return {
+            ok: true,
+            category: "mcp",
+            summary: `子 Agent「${snap.label}」状态：${snap.status}`,
+            output: truncateText(JSON.stringify(detail, null, 2), 12000),
+          };
+        }
+        if (action === "cancel") {
+          const snap = findOwnedSubagentTask();
+          const ref = String(args.taskId || args.subagentSessionId || "").trim();
+          if (!snap) {
+            return {
+              ok: false,
+              category: "mcp",
+              summary: `取消子 Agent ${ref}`,
+              output: `Subagent task "${ref}" not found in this session`,
+            };
+          }
+          const ok = ctx.taskManager.cancelTask(snap.id);
           return {
             ok,
             category: "mcp",
-            summary: `取消子 Agent ${tid}`,
-            output: ok ? `Cancelled subagent task ${tid}` : `Subagent task ${tid} not running`,
+            summary: `取消子 Agent ${snap.id}`,
+            output: ok
+              ? `Cancelled subagent task ${snap.id} (${snap.label})`
+              : `Subagent task ${snap.id} is already ${snap.status}`,
           };
         }
         if (action === "spawn") {
@@ -1985,6 +2045,9 @@ export async function executeCoreTool(
             skillDomains: Array.isArray(args.skillDomains)
               ? args.skillDomains.map((x) => String(x).trim()).filter(Boolean)
               : undefined,
+            mcpServers: Array.isArray(args.mcpServers)
+              ? args.mcpServers.map((x) => String(x).trim()).filter(Boolean)
+              : undefined,
           };
           const blocking = args.blocking !== false; // default blocking=true for direct parent wait
           const autoCallback = args.autoCallback !== false;
@@ -1998,13 +2061,26 @@ export async function executeCoreTool(
             autoCallback,
           });
 
+          const outputPayload =
+            res.status === "running"
+              ? {
+                  ...res,
+                  hint: res.detachedByInterjection
+                    ? "Subagent detached cleanly into background due to user interjection (NOT killed). Its completion callback will arrive automatically without disrupting your active flow, or call `wait({ taskIds })` / `subagent({ action: \"status\", taskId })` as needed."
+                    : "Subagent is running in background. Continue parallel work — its completion callback will be delivered automatically at the next safe turn boundary without interrupting your flow, or call `wait({ taskIds })` to synchronize.",
+                }
+              : res;
+
           return {
             ok: res.status === "completed" || res.status === "running",
             category: "mcp",
-            summary: res.status === "running"
-              ? `已后台派发子 Agent「${title}」`
-              : `子 Agent「${title}」${res.status === "completed" ? "完成" : "已终止"}`,
-            output: truncateText(JSON.stringify(res, null, 2), 12000),
+            summary:
+              res.status === "running"
+                ? res.detachedByInterjection
+                  ? `子 Agent「${title}」已转入后台继续运行`
+                  : `已后台派发子 Agent「${title}」`
+                : `子 Agent「${title}」${res.status === "completed" ? "完成" : "已终止"}`,
+            output: truncateText(JSON.stringify(outputPayload, null, 2), 12000),
           };
         }
         return { ok: false, category: "mcp", summary: `subagent.${action}`, output: `Unsupported subagent action: ${action}` };

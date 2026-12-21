@@ -738,6 +738,7 @@ export class SessionStore {
   enqueueCallback(sessionId: string, callback: CallbackEnvelope) {
     const rec = this.sessions.get(sessionId);
     if (!rec) return;
+    if (rec.pendingCallbacks.some((existing) => existing.id === callback.id)) return;
     rec.pendingCallbacks.push(callback);
     rec.updatedAt = Date.now();
     this.persist();

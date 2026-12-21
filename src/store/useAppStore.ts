@@ -3565,7 +3565,17 @@ export const useAppStore = create<AppState>((set, get) => ({
             };
             nextSub = {
               ...nextSub,
-              messages: [{ ...msg, blocks: [...msg.blocks, cbBlock] }],
+              messages: [
+                {
+                  ...msg,
+                  blocks: upsertSubBlock(
+                    msg.blocks,
+                    cbBlock.id,
+                    () => cbBlock,
+                    () => cbBlock
+                  ),
+                },
+              ],
             };
             break;
           }
@@ -3896,6 +3906,14 @@ export const useAppStore = create<AppState>((set, get) => ({
                   ? "success"
                   : "error",
             };
+            // Idempotent across reconnect replay: if this callback block is already recorded, skip duplicating
+            if (
+              baseMessages.some(
+                (m) => m.role === "assistant" && m.blocks.some((b) => b.id === cbBlock.id)
+              )
+            ) {
+              return conv;
+            }
             // If an assistant turn is currently streaming/waiting_approval, append chronologically INSIDE it
             const streamingIdx = baseMessages.findIndex(isActiveMsg);
             if (streamingIdx !== -1) {
@@ -3904,7 +3922,15 @@ export const useAppStore = create<AppState>((set, get) => ({
                 updatedAt: event.timestamp,
                 messages: baseMessages.map((m, i) =>
                   i === streamingIdx && m.role === "assistant"
-                    ? { ...m, blocks: [...m.blocks, cbBlock] }
+                    ? {
+                        ...m,
+                        blocks: upsertBlock(
+                          m.blocks,
+                          cbBlock.id,
+                          () => cbBlock,
+                          () => cbBlock
+                        ),
+                      }
                     : m
                 ),
               };
