@@ -42,9 +42,15 @@ interface InternalTask {
   callbackConsumed: boolean;
   activeWaiters: number;
   cancelFn: () => void;
-  donePromise: Promise<TrackedTaskSnapshot>;
-  resolveDone: (snap: TrackedTaskSnapshot) => void;
+  failureAcknowledged?: boolean;
 }
+
+type WaitEvent =
+  | { type: "interjection" }
+  | { type: "finished"; taskId: string }
+  | { type: "subagentFailure"; taskId: string };
+
+type WaitListener = (event: WaitEvent) => void;
 
 export type UnconsumedCallbackHandler = (envelope: CallbackEnvelope) => void;
 
@@ -60,7 +66,7 @@ export class TaskManager {
   private tasks = new Map<string, InternalTask>();
   private onUnconsumedCallback: UnconsumedCallbackHandler;
   private changeListeners = new Set<() => void>();
-  private sessionWakeups = new Map<string, Set<() => void>>();
+  private sessionWakeups = new Map<string, Set<WaitListener>>();
 
   constructor(onUnconsumedCallback: UnconsumedCallbackHandler) {
     this.onUnconsumedCallback = onUnconsumedCallback;
@@ -71,14 +77,25 @@ export class TaskManager {
    * interjections detach immediately WITHOUT killing running background tasks.
    */
   notifySessionInterjection(sessionId: string) {
+    this.notifyWaiters(sessionId, { type: "interjection" });
+  }
+
+  notifySubagentFailure(sessionId: string, taskId: string) {
+    this.notifyWaiters(sessionId, { type: "subagentFailure", taskId });
+  }
+
+  private notifyWaiters(sessionId: string, event: WaitEvent) {
     const listeners = this.sessionWakeups.get(sessionId);
-    if (!listeners || listeners.size === 0) return;
-    for (const wake of Array.from(listeners)) {
-      try {
-        wake();
-      } catch {
-        // ignore
-      }
+    if (listeners) for (const wake of Array.from(listeners)) wake(event);
+  }
+
+  private notifyFinished(task: InternalTask) {
+    if (task.kind === "subagent" && task.status === "failed" && !task.callbackConsumed) {
+      // Also detach parallel waits on healthy siblings so a blocked batch
+      // cannot hold the failure until its last command/worker completes.
+      this.notifySubagentFailure(task.callbackSessionId, task.id);
+    } else {
+      this.notifyWaiters(task.callbackSessionId, { type: "finished", taskId: task.id });
     }
   }
 
@@ -232,11 +249,6 @@ export class TaskManager {
     ) => void;
     snapshot: () => TrackedTaskSnapshot;
   } {
-    let resolveDone!: (snap: TrackedTaskSnapshot) => void;
-    const donePromise = new Promise<TrackedTaskSnapshot>((resolve) => {
-      resolveDone = resolve;
-    });
-
     const checkpointMs =
       params.checkpointIntervalMs !== undefined
         ? params.checkpointIntervalMs
@@ -257,8 +269,6 @@ export class TaskManager {
       callbackConsumed: false,
       activeWaiters: 0,
       cancelFn: params.cancelFn,
-      donePromise,
-      resolveDone,
     };
 
     this.tasks.set(task.id, task);
@@ -277,58 +287,78 @@ export class TaskManager {
       task.result = result;
       task.error = error;
 
-      const snap = this.toSnapshot(task);
-      // If a blocking `wait()` is already awaiting this task, mark consumed synchronously
-      // so no duplicate async callback fires.
-      if (task.activeWaiters > 0) {
-        task.callbackConsumed = true;
-      }
-      task.resolveDone(snap);
+      this.notifyFinished(task);
       this.pruneFinishedTasks();
       this.notifyChanged();
-
-      // Deliver callback to callbackSessionId ONLY if no blocking waiter consumed it
-      queueMicrotask(() => {
-        if (task.callbackConsumed || task.activeWaiters > 0 || !task.autoCallback) return;
-        task.callbackConsumed = true;
-        const kindLabel =
-          task.kind === "subagent" ? "子 Agent" : task.kind === "mcp" ? "MCP 任务" : "后台命令";
-        const summary =
-          status === "completed"
-            ? `${kindLabel}「${task.label}」已完成 (${snap.durationMs}ms)`
-            : `${kindLabel}「${task.label}」${status}: ${error || ""}`;
-
-        try {
-          this.onUnconsumedCallback({
-            id: `cb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-            taskId: task.id,
-            kind: task.kind,
-            targetSessionId: task.callbackSessionId,
-            sourceSessionId: task.subagentSessionId,
-            label: task.label,
-            status,
-            summary,
-            payload: {
-              taskId: task.id,
-              kind: task.kind,
-              subagentSessionId: task.subagentSessionId,
-              status,
-              durationMs: snap.durationMs,
-              result: task.result,
-              error: task.error,
-            },
-            createdAt: Date.now(),
-          });
-        } catch {
-          // ignore callback handler error
-        }
-      });
+      // Give a same-tick wait() the first claim. A waiter acknowledges only
+      // when returning its result, never just because it was attached.
+      queueMicrotask(() => this.deliverCompletion(task));
     };
 
     return {
       complete,
       snapshot: () => this.toSnapshot(task),
     };
+  }
+
+  private deliverCompletion(task: InternalTask) {
+    const { status, error } = task;
+    if (status === "running" || status === "cancelled" || task.callbackConsumed || task.activeWaiters > 0) return;
+    if (!task.autoCallback && !(task.kind === "subagent" && status === "failed")) return;
+    task.callbackConsumed = true;
+    const { durationMs } = this.toSnapshot(task);
+    const kindLabel =
+      task.kind === "subagent" ? "子 Agent" : task.kind === "mcp" ? "MCP 任务" : "后台命令";
+    const summary =
+      status === "completed"
+        ? `${kindLabel}「${task.label}」已完成 (${durationMs}ms)`
+        : `${kindLabel}「${task.label}」${status}: ${error || ""}`;
+
+    try {
+      this.onUnconsumedCallback({
+        id: `cb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        taskId: task.id,
+        kind: task.kind,
+        targetSessionId: task.callbackSessionId,
+        sourceSessionId: task.subagentSessionId,
+        label: task.label,
+        status,
+        summary,
+        payload: {
+          taskId: task.id,
+          kind: task.kind,
+          subagentSessionId: task.subagentSessionId,
+          status,
+          durationMs,
+          result: task.result,
+          error: task.error,
+        },
+        createdAt: Date.now(),
+      });
+    } catch {
+      // The caller may be tearing down the application.
+    }
+  }
+
+  // Pinned alerts should survive compilation/retries, but a past failure
+  // must not demand a fresh recovery on every unrelated future turn.
+  isPendingFailure(taskId: string) {
+    const task = this.tasks.get(taskId);
+    return task?.status === "failed" && !task.failureAcknowledged;
+  }
+
+  pendingFailures(sessionId: string) {
+    return Array.from(this.tasks.values())
+      .filter(t => t.callbackSessionId === sessionId && this.isPendingFailure(t.id))
+      .sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))
+      .map(t => this.toSnapshot(t));
+  }
+
+  acknowledgeFailures(sessionId: string, ids: string[]) {
+    for (const id of ids) {
+      const t = this.tasks.get(id);
+      if (t?.callbackSessionId === sessionId && t.status === "failed") t.failureAcknowledged = true;
+    }
   }
 
   getTask(taskId: string): TrackedTaskSnapshot | null {
@@ -386,7 +416,7 @@ export class TaskManager {
       t.status = "cancelled";
       t.finishedAt = Date.now();
       t.error = "Cancelled by user";
-      t.resolveDone(this.toSnapshot(t));
+      this.notifyFinished(t);
     }
     this.pruneFinishedTasks();
     this.notifyChanged();
@@ -413,6 +443,7 @@ export class TaskManager {
         // Even a finished task can have a completion microtask queued. Stop
         // must suppress it before a subsequent run reuses this conversation.
         t.callbackConsumed = true;
+        t.failureAcknowledged = true;
         if (t.status === "running") cancelled.push(t.id);
       }
     }
@@ -436,7 +467,7 @@ export class TaskManager {
           t.status = "cancelled";
           t.finishedAt = Date.now();
           t.error = "Disposed";
-          t.resolveDone(this.toSnapshot(t));
+          this.notifyFinished(t);
         }
       }
     }
@@ -461,6 +492,7 @@ export class TaskManager {
     timedOut: boolean;
     aborted: boolean;
     interjected: boolean;
+    interruptedByFailure?: string;
     completed: TrackedTaskSnapshot[];
     stillRunning: TrackedTaskSnapshot[];
     missing: string[];
@@ -525,6 +557,7 @@ export class TaskManager {
 
     const alreadyDone = matched.filter((t) => t.status !== "running");
     if (
+      alreadyDone.some(t => t.kind === "subagent" && this.isPendingFailure(t.id)) ||
       (mode === "any" && alreadyDone.length > 0) ||
       (mode === "all" && alreadyDone.length === matched.length)
     ) {
@@ -549,16 +582,14 @@ export class TaskManager {
     let aborted = false;
     let interjected = false;
 
-    const waiter =
-      mode === "any"
-        ? Promise.race(matched.map((t) => t.donePromise)).then(() => {})
-        : Promise.all(matched.map((t) => t.donePromise)).then(() => {});
+    let interruptedByFailure: string | undefined;
+    const matchedIds = new Set(matched.map(t => t.id));
 
     try {
       await new Promise<void>((resolve) => {
         let settled = false;
         const wakeSet =
-          this.sessionWakeups.get(params.callbackSessionId) ?? new Set<() => void>();
+          this.sessionWakeups.get(params.callbackSessionId) ?? new Set<WaitListener>();
         this.sessionWakeups.set(params.callbackSessionId, wakeSet);
 
         const done = () => {
@@ -566,7 +597,7 @@ export class TaskManager {
           settled = true;
           clearTimeout(timer);
           params.signal?.removeEventListener("abort", onAbort);
-          wakeSet.delete(onInterject);
+          wakeSet.delete(onWake);
           if (wakeSet.size === 0) {
             this.sessionWakeups.delete(params.callbackSessionId);
           }
@@ -578,8 +609,15 @@ export class TaskManager {
           done();
         };
 
-        const onInterject = () => {
-          interjected = true;
+        const onWake: WaitListener = (event) => {
+          if (event.type === "interjection") {
+            interjected = true;
+          } else if (event.type === "subagentFailure") {
+            if (!matchedIds.has(event.taskId)) interruptedByFailure = event.taskId;
+          } else if (!matchedIds.has(event.taskId) ||
+                     (mode === "all" && matched.some(t => t.status === "running"))) {
+            return;
+          }
           done();
         };
 
@@ -594,9 +632,8 @@ export class TaskManager {
           done();
           return;
         }
-        wakeSet.add(onInterject);
+        wakeSet.add(onWake);
         params.signal?.addEventListener("abort", onAbort, { once: true });
-        void waiter.then(done);
       });
     } finally {
       for (const t of matched) {
@@ -607,6 +644,10 @@ export class TaskManager {
       }
       if (!aborted) {
         consumeCompleted();
+      } else {
+        for (const t of matched) {
+          if (t.status !== "running") queueMicrotask(() => this.deliverCompletion(t));
+        }
       }
     }
 
@@ -614,6 +655,7 @@ export class TaskManager {
       timedOut,
       aborted,
       interjected,
+      ...(interruptedByFailure ? { interruptedByFailure } : {}),
       completed: matched.filter((t) => t.status !== "running").map((t) => this.toSnapshot(t)),
       stillRunning: matched.filter((t) => t.status === "running").map((t) => this.toSnapshot(t)),
       missing,

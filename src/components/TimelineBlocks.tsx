@@ -20,6 +20,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useAppStore, useI18n } from "../store/useAppStore";
+import { progressExcerpt, subagentOutcomes } from "../store/subagentOutcomes";
 import type {
   ApprovalBlock,
   ArtifactRefBlock,
@@ -196,16 +197,19 @@ const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean }> = ({
 
   const isActivelyRunning = block.status === "running" && isRunning;
 
-  const linkedSubagentId = (() => {
-    if (block.name === "subagent_callback" && typeof block.input?.sourceSessionId === "string") {
-      return block.input.sourceSessionId;
-    }
-    if (block.name === "subagent" && block.output) {
-      const m = block.output.match(/"subagentSessionId"\s*:\s*"([^"]+)"/);
-      if (m) return m[1];
-    }
-    return null;
-  })();
+  const outcomes = React.useMemo(() => subagentOutcomes(block), [block]);
+  const single = outcomes.length === 1 ? outcomes[0] : undefined;
+  const linkedSubagentId = single?.id;
+  const failures = outcomes.filter(item => item.status === "failed");
+  const stopped = block.status === "cancelled" ||
+    (outcomes.length > 0 && outcomes.every(item => item.status === "cancelled"));
+  const failed = failures.length > 0 || (block.status === "error" && !stopped);
+  const dispatched = single?.status === "running" || single?.status === "checkpoint";
+  const summary = single?.status === "failed" && single.label && block.name !== "wait"
+    ? isZh ? `子 Agent「${single.label}」失败` : `Subagent “${single.label}” failed`
+    : stopped && outcomes.length
+      ? isZh ? "子 Agent 已停止" : "Subagent stopped"
+      : block.summary;
 
   useEffect(() => {
     if (!isActivelyRunning) return;
@@ -229,7 +233,7 @@ const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean }> = ({
             <Icon className="h-3 w-3" />
           </div>
           <span className="min-w-0 truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-            {block.summary}
+            {summary}
           </span>
           <span className="hidden max-w-[200px] min-w-0 shrink truncate rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)] xl:inline">
             {block.name}
@@ -283,10 +287,11 @@ const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean }> = ({
           {block.status === "running" && !isActivelyRunning && (
             <PauseCircle className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />
           )}
-          {block.status === "success" && (
+          {stopped && <PauseCircle className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />}
+          {block.status === "success" && !failed && !stopped && !dispatched && (
             <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
           )}
-          {block.status === "error" && (
+          {failed && (
             <X className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
           )}
           {expanded ? (
@@ -296,6 +301,43 @@ const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean }> = ({
           )}
         </div>
       </button>
+
+      {failures.map((item, index) => (
+        <div
+          key={item.id || index}
+          data-subagent-failure={item.id || "unknown"}
+          className="space-y-1 border-t border-rose-500/20 bg-rose-500/5 px-3 py-2 text-[12px] [overflow-wrap:anywhere]"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="max-h-24 min-w-0 overflow-y-auto whitespace-pre-wrap text-rose-700 dark:text-rose-300">
+              {block.name === "wait" && item.label && <strong>{item.label} · </strong>}
+              {item.error || (isZh ? "子 Agent 执行失败" : "Subagent failed")}
+            </div>
+            {!single && item.id && (
+              <button
+                type="button"
+                onClick={() => openSubagentInSidePane(item.id)}
+                className="shrink-0 text-[11px] text-[var(--text-secondary)] hover:underline"
+              >
+                {isZh ? "查看对话" : "View chat"}
+              </button>
+            )}
+          </div>
+          {item.lastAction && (
+            <div className="text-[var(--text-secondary)]">{isZh ? "最后操作" : "Last action"} · {item.lastAction}</div>
+          )}
+          {item.partialOutput && (
+            <div className="line-clamp-2 text-[var(--text-secondary)]">
+              {isZh ? "失败前的输出" : "Partial output"} · {progressExcerpt(item.partialOutput)}
+            </div>
+          )}
+          {isRunning && (
+            <div role="status" className="text-[var(--text-secondary)]">
+              {isZh ? "正在处理失败的子任务…" : "Handling subagent failure…"}
+            </div>
+          )}
+        </div>
+      ))}
 
       {expanded && (
         <div className="min-w-0 space-y-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-app)]/60 p-3 text-[12px]">

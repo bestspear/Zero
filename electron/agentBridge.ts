@@ -407,7 +407,11 @@ export class AgentBridge {
         }
       }
     }
-    return this.taskManager.cancelTask(taskId);
+    const cancelled = this.taskManager.cancelTask(taskId);
+    // A crash before the next debounced save must not revive a worker
+    // that the user explicitly stopped from the activity card.
+    if (cancelled && task?.kind === "subagent") this.sessionStore.flushSync();
+    return cancelled;
   }
 
   cancelSession(conversationId: string, runId?: string) {
@@ -507,20 +511,33 @@ export class AgentBridge {
     });
   }
 
-  /**
-   * Routes an unconsumed background command / subagent completion callback
-   * back to the EXACT `targetSessionId` that spawned it:
-   * - If that session is currently running, enqueues into `pendingCallbacks` (picked up cleanly
-   *   at the next protocol-safe loop step WITHOUT interrupting the active LLM/tool flow).
-   * - If that session is idle, wakes up that exact session with a dedicated callback run!
-   */
+  // A worker can finish while a nested background worker is still running.
+  // Report its failure to the nearest live owner, or to the primary session.
+  // Never revive a finished worker or cross a pause/deletion boundary.
   private handleAsyncCallback(envelope: CallbackEnvelope) {
     if (this.disposed || this.shuttingDown || envelope.status === "cancelled") return;
-    const target = this.sessionStore.get(envelope.targetSessionId);
-    if (!target || target.status === "paused" || target.status === "cancelled" ||
-        target.status === "interrupted" || target.stopReason === "user_paused") return;
+    const isChildFailure = envelope.kind === "subagent" && envelope.status === "failed";
+    let target = this.sessionStore.get(envelope.targetSessionId);
+    const visited = new Set<string>();
+    while (target) {
+      if (visited.has(target.id) || target.status === "paused" || target.status === "cancelled" ||
+          target.status === "interrupted" || target.stopReason === "user_paused") return;
+      if (target.role === "primary" || this.loopEngine.isSessionRunning(target.id)) break;
+      if (!isChildFailure || !target.parentSessionId) return;
+      visited.add(target.id);
+      target = this.sessionStore.get(target.parentSessionId);
+    }
+    if (!target) return;
+    if (target.id !== envelope.targetSessionId) {
+      envelope = {
+        ...envelope,
+        targetSessionId: target.id,
+        payload: { ...envelope.payload, originalParentSessionId: envelope.targetSessionId },
+      };
+      this.taskManager.notifySubagentFailure(target.id, envelope.taskId);
+    }
 
-    if (this.loopEngine.isSessionRunning(envelope.targetSessionId)) {
+    if (this.loopEngine.isSessionRunning(target.id)) {
       this.emit({
         runId: `cb-ev-${envelope.id}`,
         conversationId: envelope.targetSessionId,
@@ -536,11 +553,6 @@ export class AgentBridge {
           : {}),
       });
       this.sessionStore.enqueueCallback(envelope.targetSessionId, envelope);
-      return;
-    }
-
-    // Never wake an already-finished subagent session as a primary run
-    if (target.role === "subagent") {
       return;
     }
 
@@ -692,7 +704,8 @@ export class AgentBridge {
   }
 
   compactSession(conversationId: string) {
-    return this.loopEngine.manualCompact(conversationId);
+    return this.loopEngine.manualCompact(conversationId)
+      .finally(() => this.flushPendingCallbacksIfIdle(conversationId));
   }
 
   listSessions(limit = 30) {
@@ -704,15 +717,13 @@ export class AgentBridge {
   }
 
   listSubagentSessions(parentConversationId?: string) {
-    return this.sessionStore.listSubagentSessions(parentConversationId).map((s) => {
-      const runningTask = this.taskManager
-        .listRunningTasks(s.parentSessionId)
-        .find((t) => t.subagentSessionId === s.id);
-      return {
-        ...s,
-        taskId: runningTask?.id,
-      };
-    });
+    const running = new Map(this.taskManager.listRunningTasks()
+      .filter(task => task.subagentSessionId)
+      .map(task => [task.subagentSessionId, task.id]));
+    return this.sessionStore.listSubagentSessions(parentConversationId).map(s => ({
+      ...s,
+      taskId: running.get(s.id) ?? s.taskId,
+    }));
   }
 
   // --- MCP Management ---

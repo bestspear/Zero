@@ -150,6 +150,7 @@ export function sanitizeMiddleMessages(
           role: "tool",
           toolCallId: tc.id,
           toolName: tc.name,
+          status: "error",
           content: interruptedNote,
           timestamp: m.timestamp || Date.now(),
         });

@@ -174,7 +174,7 @@ export interface StepItem {
 
 export type ToolCategory = "file" | "search" | "terminal" | "edit" | "mcp" | "web";
 
-export type ToolStatus = "running" | "success" | "error";
+export type ToolStatus = "running" | "success" | "error" | "cancelled";
 
 export interface DiffPayload {
   filePath: string;
@@ -371,10 +371,12 @@ export interface SubagentSessionRecord {
         toolCallId: string;
         toolName: string;
         content: string;
+        status?: "success" | "error";
         timestamp: number;
       }
   >;
   lastOutput?: string;
+  errorMessage?: string;
   status?: "idle" | "running" | "paused" | "interrupted" | "completed" | "failed" | "cancelled";
   taskId?: string;
   createdAt: number;
@@ -450,6 +452,7 @@ export type AgentEvent = (
       timestamp: number;
       toolCallId: string;
       status: "success" | "error";
+      summary?: string;
       output: string;
       durationMs: number;
       diff?: DiffPayload;
@@ -504,6 +507,7 @@ export type AgentEvent = (
   | { type: "run_error"; runId: string; conversationId: string; timestamp: number; message: string }
 ) & {
   isSubagentEvent?: boolean;
+  subagentParentId?: string;
   parentConversationId?: string;
   subagentSessionId?: string;
   subagentTitle?: string;

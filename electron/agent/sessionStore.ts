@@ -2,6 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { getDefaultWorkspace } from "../workspaceService";
+import { interruptedWorkerCallback } from "./subagentFailure";
 import { sanitizeMiddleMessages } from "./messageSanitizer";
 import type {
   AgentSessionRecord,
@@ -187,6 +188,7 @@ function normalizeRawMiddleMessages(raw: unknown): {
         role: "tool",
         toolCallId: m.toolCallId,
         toolName,
+        ...(m.status === "success" || m.status === "error" ? { status: m.status } : {}),
         content,
         timestamp: ts,
       });
@@ -379,6 +381,7 @@ export class SessionStore {
             id: item.id,
             title: typeof item.title === "string" && item.title.trim() ? item.title : "Session",
             role: item.role === "subagent" ? "subagent" : "primary",
+            taskId: typeof item.taskId === "string" ? item.taskId : undefined,
             parentSessionId:
               typeof item.parentSessionId === "string" && item.parentSessionId.trim()
                 ? item.parentSessionId
@@ -414,6 +417,7 @@ export class SessionStore {
             pendingCallbacks: Array.isArray(item.pendingCallbacks) ? item.pendingCallbacks : [],
             pendingInterjections,
             skillAuthoringActive: Boolean(item.skillAuthoringActive),
+            errorMessage: typeof item.errorMessage === "string" ? item.errorMessage : undefined,
             lastOutput: typeof item.lastOutput === "string" ? item.lastOutput : undefined,
             status,
             stopReason: item.stopReason,
@@ -601,19 +605,36 @@ export class SessionStore {
   markRunningAsInterrupted(): string[] {
     const interruptedIds: string[] = [];
     let changed = false;
-    for (const s of this.sessions.values()) {
-      if (s.role === "primary" && s.status === "running") {
-        s.status = "interrupted";
-        s.stopReason = "process_shutdown";
-        s.updatedAt = Date.now();
-        interruptedIds.push(s.id);
-        changed = true;
-      } else if (s.role === "subagent" && s.status === "running") {
-        s.status = "interrupted";
-        s.stopReason = "process_shutdown";
-        s.updatedAt = Date.now();
-        changed = true;
+    const markInterrupted = (session: AgentSessionRecord) => {
+      session.status = "interrupted";
+      session.stopReason = "process_shutdown";
+      session.updatedAt = Date.now();
+      if (session.role === "primary") interruptedIds.push(session.id);
+      changed = true;
+    };
+    for (const session of this.sessions.values()) {
+      if (session.status !== "running" || session.stopReason === "user_paused") continue;
+      markInterrupted(session);
+      if (session.role !== "subagent") continue;
+
+      // A completed main turn may still own live work via a finished
+      // intermediate worker. Only the main conversation can resume.
+      const seen = new Set([session.id]);
+      let root = session;
+      while (root.role === "subagent" && root.parentSessionId && !seen.has(root.parentSessionId)) {
+        const parent = this.sessions.get(root.parentSessionId);
+        if (!parent || parent.stopReason === "user_paused" ||
+            parent.status === "paused" || parent.status === "cancelled") break;
+        seen.add(parent.id);
+        root = parent;
       }
+      if (root.role !== "primary") continue;
+      if (root.status === "idle" || root.status === "completed" || root.status === "running") {
+        markInterrupted(root);
+      }
+      if (root.status !== "interrupted") continue;
+      const callback = interruptedWorkerCallback(session, root);
+      if (!root.pendingCallbacks.some(cb => cb.id === callback.id)) root.pendingCallbacks.push(callback);
     }
     if (changed) {
       this.flushSync();
@@ -864,14 +885,26 @@ export class SessionStore {
   }
 
   listSubagentSessions(parentSessionId?: string): AgentSessionRecord[] {
-    return Array.from(this.sessions.values())
-      .filter(
-        (s) =>
-          s.role === "subagent" &&
-          (!parentSessionId || s.parentSessionId === parentSessionId)
-      )
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .filter((s, index) => index < 40 || s.status === "running");
+    const workers = Array.from(this.sessions.values())
+      .filter(s => s.role === "subagent")
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    // Hydrate the full retained tree for a selected conversation. The global
+    // startup list remains bounded but includes ancestors of visible workers.
+    const visible = new Set<string>();
+    for (const [index, worker] of workers.entries()) {
+      if (!parentSessionId && index >= 40 && worker.status !== "running") continue;
+      const path = new Set<string>();
+      let current: AgentSessionRecord | undefined = worker;
+      while (current?.role === "subagent" && !path.has(current.id)) {
+        path.add(current.id);
+        if (!parentSessionId || current.parentSessionId === parentSessionId) {
+          for (const id of path) visible.add(id);
+          if (parentSessionId) break;
+        }
+        current = current.parentSessionId ? this.sessions.get(current.parentSessionId) : undefined;
+      }
+    }
+    return workers.filter(s => visible.has(s.id));
   }
 
   listSessions(limit = 25, role?: "primary" | "subagent"): SessionSummaryItem[] {
@@ -925,6 +958,7 @@ export class SessionStore {
     currentPlan: PlanStep[];
     compactedSummary: string;
     lastOutput?: string;
+    errorMessage?: string;
     childSessionIds: string[];
     recentMessages: Array<{ role: string; toolName?: string; content: string }>;
   } | null {
@@ -944,6 +978,7 @@ export class SessionStore {
       originalUserRequest: s.originalUserRequest,
       currentPlan: s.currentPlan,
       compactedSummary: s.compactedSummary,
+      errorMessage: s.errorMessage,
       lastOutput: s.lastOutput,
       childSessionIds,
       recentMessages: s.middleMessages.slice(-tailMessages).map((m) => ({

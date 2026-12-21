@@ -1,6 +1,7 @@
 import { computeCompactionTriggerTokens, MAX_CONTEXT_WINDOW_TOKENS } from "../../shared/compaction";
 import { create } from "zustand";
 import { resolveRootConversationId } from "./conversationActivity";
+import { callbackBlock, compactFailureOutput, hasCallback } from "./subagentOutcomes";
 import { changeComposer, composerFor, restoreInputs, restorePrompt, setQueueHold, type ComposerInput } from "./conversationInput";
 import { TRANSLATIONS, type Locale, type Messages } from "../i18n/translations";
 import { ElectronAgentRuntime } from "../runtime/ElectronAgentRuntime";
@@ -140,7 +141,7 @@ function sanitizeFinishedBlocks(
       changed = true;
       return {
         ...b,
-        status: "error" as const,
+        status: cancelNote ? "cancelled" as const : "error" as const,
         output: b.output || cancelNote || "Interrupted",
       };
     }
@@ -254,7 +255,7 @@ function sanitizePersistedBlocks(raw: unknown, msgId: string): AssistantBlock[] 
       }
       case "tool_call": {
         const status =
-          obj.status === "success" || obj.status === "error"
+          obj.status === "success" || obj.status === "error" || obj.status === "cancelled"
             ? obj.status
             : "error";
         out.push({
@@ -428,7 +429,8 @@ function pruneConversationsForStorage(
             if (b.output && b.output.length > maxToolOutputChars) {
               nextB = {
                 ...nextB,
-                output: `${b.output.slice(0, maxToolOutputChars)}\n... [trimmed in local cache]`,
+                output: compactFailureOutput(b, maxToolOutputChars) ??
+                  `${b.output.slice(0, maxToolOutputChars)}\n... [trimmed in local cache]`,
               };
             }
             if (b.diff && b.diff.patch && b.diff.patch.length > 4000) {
@@ -767,10 +769,11 @@ function hydrateSubagentFromRecord(rec: SubagentSessionRecord): SubagentViewStat
     });
   }
 
-  const toolResultsById = new Map<string, { content: string }>();
+  type ToolResult = Extract<SubagentSessionRecord["middleMessages"][number], { role: "tool" }>;
+  const toolResultsById = new Map<string, ToolResult>();
   for (const m of rec.middleMessages || []) {
     if (m.role === "tool") {
-      toolResultsById.set(m.toolCallId, { content: m.content });
+      toolResultsById.set(m.toolCallId, m);
     }
   }
 
@@ -798,7 +801,7 @@ function hydrateSubagentFromRecord(rec: SubagentSessionRecord): SubagentViewStat
           summary: `${tc.name}${actionStr}`,
           input: tc.args || {},
           output: res?.content,
-          status: res ? "success" : rec.status === "running" ? "running" : "error",
+          status: res?.status ?? (res ? "success" : rec.status === "running" ? "running" : "error"),
           startedAt: m.timestamp,
         });
       }
@@ -823,6 +826,19 @@ function hydrateSubagentFromRecord(rec: SubagentSessionRecord): SubagentViewStat
             ? "interrupted"
             : "completed";
 
+  let errorMessage: string | undefined;
+  if (normalizedStatus === "failed") {
+    // Older sessions stored "partial output\n\n[Failed: reason]" as lastOutput.
+    // Keep the text in the timeline and only the cause in the error banner.
+    const last = rec.lastOutput?.trim() || "";
+    const legacy = rec.errorMessage ? null : last.match(/^([\s\S]*)\n\n\[Failed: ([\s\S]+)\]$/);
+    errorMessage = rec.errorMessage?.trim() || legacy?.[2] || last;
+    const partial = legacy?.[1]?.trim() || (last !== errorMessage ? last : "");
+    if (partial && !blocks.some(b => b.kind === "text" && b.content.trim() === partial)) {
+      blocks.push({ kind: "text", id: `sub-partial-${rec.id}`, content: partial });
+    }
+  }
+
   const msg: AssistantMessage = {
     id: `sub-msg-${rec.id}`,
     role: "assistant",
@@ -836,7 +852,7 @@ function hydrateSubagentFromRecord(rec: SubagentSessionRecord): SubagentViewStat
           : normalizedStatus === "cancelled"
             ? "cancelled"
             : "done",
-    errorMessage: normalizedStatus === "failed" ? rec.lastOutput : undefined,
+    errorMessage,
     createdAt: rec.createdAt,
   };
 
@@ -3336,13 +3352,24 @@ export const useAppStore = create<AppState>((set, get) => ({
       const next = { ...state.subagentsById };
       for (const r of records) {
         const existing = next[r.id];
-        // Never overwrite rich live-in-memory subagent state (running, completed, failed, diffs, errors)
-        // with a lossy disk hydration unless the in-memory copy is empty and disk is strictly newer.
+        // A newer failure snapshot repairs a missed terminal IPC event. Keep
+        // live diffs and approvals, which the persisted transcript does not contain.
         if (existing) {
           const existingHasContent = (existing.messages[0]?.blocks.length ?? 0) > 0;
-          if (existingHasContent || existing.status !== "running" || r.updatedAt <= existing.updatedAt) {
+          if (existing.status !== "running" || r.updatedAt < existing.updatedAt) continue;
+          if (existingHasContent && r.status === "failed") {
+            const restored = hydrateSubagentFromRecord(r);
+            const msg = restored.messages[0];
+            const blocks = sanitizeFinishedBlocks(existing.messages[0].blocks)
+              .map(b => b.kind === "steps" ? { ...b, steps: restored.plan } : b);
+            const partial = [...msg.blocks].reverse().find(b => b.kind === "text");
+            if (partial && !blocks.some(b => b.kind === "text" && b.content.trim() === partial.content.trim())) {
+              blocks.push(partial);
+            }
+            next[r.id] = { ...restored, messages: [{ ...msg, blocks }] };
             continue;
           }
+          if (existingHasContent || (r.status === "running" && r.updatedAt === existing.updatedAt)) continue;
         }
         next[r.id] = hydrateSubagentFromRecord(r);
       }
@@ -3391,6 +3418,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   stopSubagent: async (subagentId) => {
     const sub = get().subagentsById[subagentId];
+    if (!sub || sub.status !== "running") return;
     // Optimistically stop the subagent UI immediately so Stop responds without waiting on IPC
     set((state) => {
       const cur = state.subagentsById[subagentId];
@@ -3494,19 +3522,15 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (event.type === "subagent_spawned" || event.isSubagentEvent) {
         const subId = event.subagentSessionId || event.conversationId;
         const existing = state.subagentsById[subId];
-        const parentId = event.parentConversationId || existing?.parentConversationId || "";
+        const parentId = event.subagentParentId || existing?.parentConversationId || event.parentConversationId || "";
         const rootConvId = resolveRootConversationId(parentId, state.subagentsById);
         // Drop late events for deleted parent conversations so zombie subagents/diffs never resurrect
         if (rootConvId && !state.conversations.some((c) => c.id === rootConvId)) {
           return { eventTrace: nextTrace };
         }
         // Ignore late streaming/tool/approval deltas for subagents that already terminated
-        const isSubTerminal =
-          existing &&
-          (existing.status === "cancelled" ||
-            existing.status === "completed" ||
-            existing.status === "failed");
-        if (isSubTerminal && event.type !== "subagent_spawned") {
+        const isSubTerminal = existing && existing.status !== "running";
+        if (isSubTerminal || (existing && event.type === "subagent_spawned" && existing.taskId === event.taskId)) {
           return { eventTrace: nextTrace };
         }
 
@@ -3726,6 +3750,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                       ? {
                           ...b,
                           status: event.status,
+                          summary: event.summary || b.summary,
                           output: event.output,
                           durationMs: event.durationMs,
                           diff: event.diff,
@@ -3738,44 +3763,9 @@ export const useAppStore = create<AppState>((set, get) => ({
             break;
 
           case "callback_received": {
-            const cbBlock: AssistantBlock = {
-              kind: "tool_call",
-              id: `cb-block-${event.callback.id}`,
-              name:
-                event.callback.kind === "subagent"
-                  ? "subagent_callback"
-                  : event.callback.kind === "mcp"
-                    ? "mcp_callback"
-                    : "exec_callback",
-              category: event.callback.kind === "command" ? "terminal" : "mcp",
-              summary: event.callback.summary,
-              input: {
-                taskId: event.callback.taskId,
-                targetSessionId: event.callback.targetSessionId,
-                sourceSessionId: event.callback.sourceSessionId,
-                status: event.callback.status,
-              },
-              output: JSON.stringify(event.callback.payload, null, 2),
-              status:
-                event.callback.status === "completed" ||
-                event.callback.status === "checkpoint"
-                  ? "success"
-                  : "error",
-            };
-            nextSub = {
-              ...nextSub,
-              messages: [
-                {
-                  ...msg,
-                  blocks: upsertSubBlock(
-                    msg.blocks,
-                    cbBlock.id,
-                    () => cbBlock,
-                    () => cbBlock
-                  ),
-                },
-              ],
-            };
+            const cbBlock = callbackBlock(event.callback);
+            if (hasCallback(msg.blocks, cbBlock)) return { eventTrace: nextTrace };
+            nextSub = { ...nextSub, messages: [{ ...msg, blocks: [...msg.blocks, cbBlock] }] };
             break;
           }
 
@@ -4008,7 +3998,11 @@ export const useAppStore = create<AppState>((set, get) => ({
           // A maintenance result is a separate turn, never part of the resumed answer.
           const prior = conv.messages[conv.messages.length - 2];
           const afterCompact = prior?.role === "user" && /^\/compact\b/i.test(prior.content);
-          if (event.isResume && lastMsg?.role === "assistant" && !afterCompact) {
+          // An idle callback arrives just before its wakeup run. Only reuse the
+          // standalone note with the very same callback ID, never a user turn.
+          const callbackWakeup = event.runId.startsWith("run-cb-") && lastMsg?.role === "assistant" &&
+            lastMsg.runId.startsWith("cb-ev-") && event.runId.endsWith(`-${lastMsg.runId.slice("cb-ev-".length)}`);
+          if (callbackWakeup || (event.isResume && lastMsg?.role === "assistant" && !afterCompact)) {
             baseMessages = conv.messages.map((m, idx) =>
               idx === conv.messages.length - 1 && m.role === "assistant"
                 ? {
@@ -4082,36 +4076,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             return conv;
 
           case "callback_received": {
-            const cbBlock: AssistantBlock = {
-              kind: "tool_call",
-              id: `cb-block-${event.callback.id}`,
-              name:
-                event.callback.kind === "subagent"
-                  ? "subagent_callback"
-                  : event.callback.kind === "mcp"
-                    ? "mcp_callback"
-                    : "exec_callback",
-              category: event.callback.kind === "command" ? "terminal" : "mcp",
-              summary: event.callback.summary,
-              input: {
-                taskId: event.callback.taskId,
-                targetSessionId: event.callback.targetSessionId,
-                sourceSessionId: event.callback.sourceSessionId,
-                status: event.callback.status,
-              },
-              output: JSON.stringify(event.callback.payload, null, 2),
-              status:
-                event.callback.status === "completed" ||
-                event.callback.status === "checkpoint"
-                  ? "success"
-                  : "error",
-            };
-            // Idempotent across reconnect replay: if this callback block is already recorded, skip duplicating
-            if (
-              baseMessages.some(
-                (m) => m.role === "assistant" && m.blocks.some((b) => b.id === cbBlock.id)
-              )
-            ) {
+            const cbBlock = callbackBlock(event.callback);
+            if (baseMessages.some(m => m.role === "assistant" && hasCallback(m.blocks, cbBlock))) {
               return conv;
             }
             // If an assistant turn is currently streaming/waiting_approval, append chronologically INSIDE it
@@ -4124,12 +4090,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                   i === streamingIdx && m.role === "assistant"
                     ? {
                         ...m,
-                        blocks: upsertBlock(
-                          m.blocks,
-                          cbBlock.id,
-                          () => cbBlock,
-                          () => cbBlock
-                        ),
+                        blocks: [...m.blocks, cbBlock],
                       }
                     : m
                 ),
@@ -4293,6 +4254,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                     ? {
                         ...b,
                         status: event.status,
+                        summary: event.summary || b.summary,
                         output: event.output,
                         durationMs: event.durationMs,
                         diff: event.diff,

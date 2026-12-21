@@ -19,6 +19,7 @@ import type { McpManager } from "./mcpManager";
 import { sanitizeMiddleMessages } from "./messageSanitizer";
 import type { SessionStore } from "./sessionStore";
 import type { SkillStore } from "./skillStore";
+import { subagentProgress, taskExcerpt } from "./subagentFailure";
 import type { TaskManager } from "./taskManager";
 import type { UsageStore } from "./usageStore";
 import type {
@@ -221,8 +222,10 @@ export function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string
         const planSummary =
           rawPlan.length > 0
             ? rawPlan
+                .slice()
+                .sort((a, b) => Number(b.status === "failed") - Number(a.status === "failed"))
                 .slice(0, 12)
-                .map((s) => `${s.status === "done" ? "[x]" : s.status === "skipped" ? "[-]" : s.status === "failed" ? "[!]" : "[ ]"} ${s.title || s.id || ""}`)
+                .map((s) => `${s.status === "done" ? "[x]" : s.status === "skipped" ? "[-]" : s.status === "failed" ? "[!]" : "[ ]"} ${taskExcerpt(s.title || s.id || "", 180)}`)
                 .join(" | ")
             : "";
 
@@ -235,8 +238,11 @@ export function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string
         const lines = [
           subHeader,
           `Subagent: ${cb.label}${durationMs !== undefined ? ` (${durationMs}ms)` : ""}`,
-          `Summary: ${cb.summary}`,
+          `Summary: ${taskExcerpt(cb.summary, 600)}`,
         ];
+        if (payload.originalParentSessionId) {
+          lines.push(`Delegated by finished session: ${payload.originalParentSessionId}`);
+        }
         if (errorText) lines.push(`Failure Reason: ${errorText.slice(0, 1500)}`);
         if (lastAction) lines.push(`Last Action Before Failure: ${lastAction.slice(0, 400)}`);
         if (planSummary) {
@@ -250,7 +256,7 @@ export function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string
           );
         } else if (partialOutput) {
           lines.push(
-            `Partial Output Before Failure:\n${partialOutput.length > 3000 ? `${partialOutput.slice(0, 3000)}\n...[truncated; call session(action="read", sessionId="${cb.sourceSessionId || ""}") for full log]` : partialOutput}`
+            `Partial Output Before Failure:\n${taskExcerpt(partialOutput, 3000)}`
           );
         } else if (!errorText) {
           lines.push(`Payload: ${JSON.stringify(cb.payload).slice(0, 4000)}`);
@@ -534,9 +540,7 @@ export class AgentLoopEngine {
 
   private getRecentFailedTasks(sessionId: string) {
     return this.taskManager
-      .listTasks(sessionId)
-      .filter((tk) => tk.status === "failed")
-      .slice(0, 5)
+      .pendingFailures(sessionId)
       .map((tk) => ({
         id: tk.id,
         kind: tk.kind,
@@ -622,6 +626,8 @@ export class AgentLoopEngine {
    */
   prepareShutdown(): string[] {
     this.shuttingDown = true;
+    // Abort listeners synchronously save any visible text before we snapshot workers.
+    for (const { ctrl } of this.runs.values()) ctrl.abort();
     const interruptedIds = this.sessionStore.markRunningAsInterrupted();
     for (const id of interruptedIds) {
       const s = this.sessionStore.get(id);
@@ -633,7 +639,6 @@ export class AgentLoopEngine {
         this.sessionStore.update(s);
       }
     }
-    for (const { ctrl } of this.runs.values()) ctrl.abort();
     this.runs.clear();
     this.taskManager.disposeAll();
     // Flush synchronously to disk before process exits so interrupted state is never lost
@@ -1166,6 +1171,14 @@ export class AgentLoopEngine {
         resumeReason: input.reason,
       });
 
+      // Once the resumed turn exists the renderer can attach any failure
+      // saved before shutdown without creating a second standalone turn.
+      for (const callback of session.pendingCallbacks) {
+        if (callback.kind === "subagent" && callback.status === "failed") {
+          hooks.emit({ ...base, type: "callback_received", callback });
+        }
+      }
+
       hooks.emit({
         ...base,
         type: "focus_updated",
@@ -1410,6 +1423,7 @@ export class AgentLoopEngine {
       pinnedOverrides: effectiveOverrides,
     });
 
+    subSession.taskId = taskId;
     // Seed initial task message in subagent middle history
     subSession.middleMessages.push({
       role: "user",
@@ -1429,6 +1443,7 @@ export class AgentLoopEngine {
           ...ev,
           isSubagentEvent: true,
           parentConversationId: parentSession.id,
+          subagentParentId: ev.subagentParentId ?? parentSession.id,
           // Preserve inner subagent identity when nested depth-2/3 subagents bubble up
           subagentSessionId: (ev.subagentSessionId as string | undefined) ?? subSession.id,
           subagentTitle: (ev.subagentTitle as string | undefined) ?? params.title,
@@ -1539,6 +1554,14 @@ export class AgentLoopEngine {
         }
         if (this.shuttingDown) return { taskId, subagentSessionId: subId, status: "cancelled" };
         const finalText = subOutcome.finalText;
+        // A provider may finish normally even though the worker explicitly
+        // recorded an unrecovered failure in its plan.
+        const failedSteps = subSession.currentPlan.filter(step => step.status === "failed");
+        if (!subCtrl.signal.aborted && failedSteps.length) {
+          const titles = failedSteps.map(step => step.title || step.id).join(", ");
+          throw new Error(isZh ? `子 Agent 计划中仍有失败步骤：${titles}`
+            : `Subagent ended with failed plan steps: ${titles}`);
+        }
 
         const status = subCtrl.signal.aborted ? "cancelled" : "completed";
         if (subCtrl.signal.aborted) {
@@ -1576,31 +1599,14 @@ export class AgentLoopEngine {
         return resultObj;
       } catch (err) {
         if (this.shuttingDown) return { taskId, subagentSessionId: subId, status: "cancelled" };
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = taskExcerpt((err instanceof Error ? err.message : String(err)).trim()
+          || (isZh ? "子 Agent 异常中断" : "Subagent stopped unexpectedly"), 1500);
         // Clean up any nested child tasks/commands spawned by this failed subagent so nothing leaks orphaned
         this.taskManager.cancelSessionTasks(subSession.id);
         this.sessionStore.drainCallbacks(subSession.id);
         this.sanitizeSessionHistory(subSession, "[Subagent ended before tool completed.]");
 
-        // Preserve partial progress & last executed action BEFORE overwriting status/lastOutput
-        const lastAssistantEntry = [...subSession.middleMessages]
-          .reverse()
-          .find((m) => m.role === "assistant" && m.content.trim().length > 0);
-        const partialOutput =
-          (lastAssistantEntry && lastAssistantEntry.role === "assistant"
-            ? lastAssistantEntry.content.trim()
-            : "") ||
-          (subSession.lastOutput && subSession.lastOutput !== msg ? subSession.lastOutput.trim() : "");
-        const lastToolEntry = [...subSession.middleMessages]
-          .reverse()
-          .find((m) => m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0);
-        const lastAction =
-          lastToolEntry && lastToolEntry.role === "assistant" && lastToolEntry.toolCalls?.length
-            ? lastToolEntry.toolCalls
-                .map((tc) => `${tc.name}${tc.args?.action ? `.${String(tc.args.action)}` : ""}`)
-                .join(", ")
-            : undefined;
-
+        const { partialOutput, lastAction } = subagentProgress(subSession);
         subSession.status = subCtrl.signal.aborted ? "cancelled" : "failed";
         if (subSession.status === "failed" && subSession.currentPlan.length > 0) {
           subSession.currentPlan = subSession.currentPlan.map((step) =>
@@ -1608,9 +1614,8 @@ export class AgentLoopEngine {
           );
         }
         if (!subCtrl.signal.aborted) {
-          subSession.lastOutput = partialOutput
-            ? `${partialOutput}\n\n[Failed: ${msg}]`
-            : msg;
+          subSession.errorMessage = msg;
+          subSession.lastOutput = partialOutput || undefined;
         }
         if (this.sessionStore.get(subSession.id)) {
           this.sessionStore.update(subSession);
@@ -1637,8 +1642,8 @@ export class AgentLoopEngine {
           subagentSessionId: subSession.id,
           status: subSession.status,
           error: msg,
-          ...(partialOutput ? { partialOutput: partialOutput.slice(0, 3000) } : {}),
-          ...(lastAction ? { lastAction } : {}),
+          ...(partialOutput ? { partialOutput: taskExcerpt(partialOutput, 3000) } : {}),
+          ...(lastAction ? { lastAction: taskExcerpt(lastAction, 400) } : {}),
           ...(subSession.currentPlan.length > 0 ? { finalPlan: subSession.currentPlan } : {}),
           durationMs: Date.now() - startTime,
         };
@@ -1666,14 +1671,16 @@ export class AgentLoopEngine {
         signal: parentSignal,
       });
       if (wait.aborted) this.taskManager.cancelTask(taskId);
-      if (wait.interjected && wait.stillRunning.length) {
+      if ((wait.interjected || wait.interruptedByFailure) && wait.stillRunning.length) {
         // Ensure a detached blocking subagent ALWAYS notifies parent on later completion OR failure
         this.taskManager.enableAutoCallback(taskId);
         return {
           taskId,
           subagentSessionId: subSession.id,
           status: "running",
-          detachedByInterjection: true,
+          ...(wait.interruptedByFailure
+            ? { detachedByFailure: wait.interruptedByFailure }
+            : { detachedByInterjection: true }),
         };
       }
       if (!wait.timedOut || !wait.stillRunning.length) return runPromise;
@@ -1736,7 +1743,7 @@ export class AgentLoopEngine {
       withInterjection: boolean
     ): string => {
       const failedCbs = cbs.filter((c) => c.status === "failed");
-      const okCbs = cbs.filter((c) => c.status !== "failed");
+      const okCbs = cbs.filter((c) => c.status === "completed");
       const items = cbs
         .map((c) => `${c.kind}("${c.label}", taskId=${c.taskId}, status=${c.status})`)
         .join(", ");
@@ -1961,6 +1968,7 @@ export class AgentLoopEngine {
         durationMs: tk.durationMs,
         subagentSessionId: tk.subagentSessionId,
       }));
+      const recentFailedTasks = this.getRecentFailedTasks(session.id);
       let compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS, {
         mode,
         iter,
@@ -1968,7 +1976,7 @@ export class AgentLoopEngine {
         planContinuityMode: activePlanContinuityMode,
         loopPrompt,
         inFlightTasks,
-        recentFailedTasks: this.getRecentFailedTasks(session.id),
+        recentFailedTasks,
       });
       if (emitToUi) {
         hooks.emit({ ...currentBase(), type: "context_updated", breakdown: compiled.breakdown });
@@ -2092,7 +2100,7 @@ export class AgentLoopEngine {
             durationMs: tk.durationMs,
             subagentSessionId: tk.subagentSessionId,
           })),
-          recentFailedTasks: this.getRecentFailedTasks(session.id),
+          recentFailedTasks,
         });
         if (emitToUi) {
           hooks.emit({ ...currentBase(), type: "context_updated", breakdown: compiled.breakdown });
@@ -2472,7 +2480,7 @@ export class AgentLoopEngine {
               durationMs: tk.durationMs,
               subagentSessionId: tk.subagentSessionId,
             })),
-            recentFailedTasks: this.getRecentFailedTasks(session.id),
+            recentFailedTasks,
           });
           if (emitToUi) {
             hooks.emit({ ...currentBase(), type: "context_updated", breakdown: compiled.breakdown });
@@ -2484,6 +2492,9 @@ export class AgentLoopEngine {
 
       if (ctrl.signal.aborted || !this.isLatestRunForSession(session.id, ctrl)) break;
       if (!response || steering.signal.aborted) continue;
+      if (response.text.trim() || response.toolCalls.length) {
+        this.taskManager.acknowledgeFailures(session.id, recentFailedTasks.map(t => t.id));
+      }
 
       if (response.text) {
         lastAssistantText = response.text;
@@ -2834,6 +2845,7 @@ export class AgentLoopEngine {
             type: "tool_completed",
             toolCallId: uiToolId,
             status: execResult.ok ? "success" : "error",
+            summary: execResult.summary,
             output: execResult.output,
             durationMs: Date.now() - tStart,
             diff: execResult.diff,
@@ -2856,9 +2868,16 @@ export class AgentLoopEngine {
         }
       }
 
+      // Don't begin a fresh batch (which could block for 20 minutes) using
+      // instructions generated before a worker failed. Already-started tools
+      // finish or detach through TaskManager. Preserve every tool-call ID.
+      const hasPendingFailure = () => session.pendingCallbacks.some(cb =>
+        cb.kind === "subagent" && cb.status === "failed");
+      let failedBatch = false;
       try {
         for (const batch of batches) {
-          if (ctrl.signal.aborted || (session.role === "primary" && session.pendingInterjections?.length)) break;
+          if (ctrl.signal.aborted || (session.role === "primary" && session.pendingInterjections?.length) ||
+              hasPendingFailure() || failedBatch) break;
 
           if (emitToUi) {
             if (batch.items.length > 1) {
@@ -2894,10 +2913,12 @@ export class AgentLoopEngine {
           if (!this.isLatestRunForSession(session.id, ctrl)) break;
 
           for (const { tc, execResult } of results) {
+            if ("subagentFailed" in execResult && execResult.subagentFailed) failedBatch = true;
             session.middleMessages.push({
               role: "tool",
               toolCallId: tc.id,
               toolName: tc.name,
+              status: execResult.ok ? "success" : "error",
               content: execResult.output || "(empty output)",
               timestamp: Date.now(),
             });
@@ -2914,7 +2935,9 @@ export class AgentLoopEngine {
               ? "[Stopped by user before tool completed.]"
               : session.pendingInterjections?.length
                 ? "[Skipped before execution because the user sent a new instruction.]"
-                : "[Tool execution did not return a result.]";
+                : failedBatch || hasPendingFailure()
+                  ? "[Skipped before execution due to a subagent failure. Reassess before retrying.]"
+                  : "[Tool execution did not return a result.]";
           if (this.sanitizeSessionHistory(session, stopNote)) {
             this.sessionStore.update(session);
           }

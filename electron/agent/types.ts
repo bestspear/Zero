@@ -135,6 +135,7 @@ export type MiddleMessage =
       role: "tool";
       toolCallId: string;
       toolName: string;
+      status?: "success" | "error";
       content: string;
       timestamp: number;
     };
@@ -182,6 +183,7 @@ export interface AgentSessionRecord {
   title: string;
   role: "primary" | "subagent";
   parentSessionId?: string;
+  taskId?: string;
   depth: number;
   workspacePath: string;
   originalUserRequest: string;
@@ -203,6 +205,7 @@ export interface AgentSessionRecord {
   pendingInterjections?: PendingInterjection[];
   skillAuthoringActive: boolean;
   lastOutput?: string;
+  errorMessage?: string;
   status?: "idle" | "running" | "paused" | "interrupted" | "completed" | "failed" | "cancelled";
   stopReason?: SessionStopReason;
   lastRunConfig?: SessionLastRunConfig;

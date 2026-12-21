@@ -277,8 +277,9 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
 
               {subagents.length > 0 ? (
                 <div className="mt-1 max-h-28 space-y-0.5 overflow-y-auto">
-                  {subagents.slice(0, Math.max(6, runningSubCount)).map((sub) => {
+                  {subagents.slice(0, Math.max(6, runningSubCount + 1)).map((sub) => {
                     const isRun = sub.status === "running";
+                    const error = sub.status === "failed" ? sub.messages[0]?.errorMessage : undefined;
                     const waitingApproval = isRun && isSubagentWaitingApproval(sub);
                     const dotClass = waitingApproval
                       ? "bg-amber-400 animate-pulse"
@@ -292,6 +293,8 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
                     return (
                       <div
                         key={sub.id}
+                        data-subagent-row={sub.id}
+                        data-status={sub.status}
                         className="group flex items-center justify-between gap-1 rounded-md px-1.5 py-0.5 transition hover:bg-[var(--bg-hover)]"
                       >
                         <button
@@ -301,8 +304,19 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
                           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                         >
                           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
-                          <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]">
-                            {sub.title}
+                          <span className="min-w-0 flex-1 text-[11px] text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]">
+                            <span className="block truncate">{sub.title}</span>
+                            {sub.status === "failed" && (
+                              <span title={error} className="line-clamp-2 text-rose-700 [overflow-wrap:anywhere] dark:text-rose-300">
+                                {isZh ? "失败" : "Failed"}{error && ` · ${error}`}
+                              </span>
+                            )}
+                            {sub.status === "cancelled" && (
+                              <span className="block text-[var(--text-muted)]">{isZh ? "已停止" : "Stopped"}</span>
+                            )}
+                            {sub.status === "interrupted" && (
+                              <span className="block text-[var(--text-muted)]">{isZh ? "已中断" : "Interrupted"}</span>
+                            )}
                           </span>
                           <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
                             {formatElapsedCompact(sub.startedAt, isRun ? nowTick : sub.updatedAt)}

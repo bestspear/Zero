@@ -186,10 +186,10 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
     };
   }, [activeSub?.id, activeConversationId]);
 
-  // Stick to bottom while active subagent streams new blocks (unless user scrolled up)
+  // Keep the terminal error in view too, unless the user scrolled up.
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el || activeSub?.status !== "running" || !isPinnedRef.current) return;
+    if (!el || !isPinnedRef.current) return;
     el.scrollTop = el.scrollHeight;
     prevScrollTopRef.current = el.scrollTop;
   }, [activeSub?.id, activeSub?.status, blockCount, streamSignature]);
@@ -241,13 +241,15 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
     }
     return {
       dot: "bg-amber-400",
-      label: isZh ? "已停止" : "Stopped",
+      label: sub.status === "interrupted"
+        ? isZh ? "已中断" : "Interrupted"
+        : isZh ? "已停止" : "Stopped",
       badge: "bg-amber-500/15 text-amber-400",
     };
   };
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full flex-col" data-subagent-detail={activeSub?.id} data-status={activeSub?.status}>
       {/* Subagent Switcher Strip (vertical mouse wheel scrolls horizontally) */}
       <div
         ref={subTabsRef}
@@ -428,9 +430,14 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
                   </div>
                 )}
 
-                {activeMsg?.errorMessage && (
-                  <div className="mt-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-400">
-                    {activeMsg.errorMessage}
+                {activeSub.status === "failed" && (
+                  <div role="alert" className="mt-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[12px] whitespace-pre-wrap text-rose-700 [overflow-wrap:anywhere] dark:text-rose-300">
+                    {activeMsg?.errorMessage || (isZh ? "子 Agent 执行失败" : "Subagent failed")}
+                  </div>
+                )}
+                {activeSub.status === "interrupted" && (
+                  <div className="mt-2 rounded-lg bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300">
+                    {isZh ? "应用退出时子 Agent 的执行中断了。重试前请先核对已有进度。" : "The app closed while this subagent was running. Check its progress before retrying."}
                   </div>
                 )}
               </div>
@@ -946,7 +953,8 @@ const CommandsTab: React.FC = () => {
                       <div className="flex min-w-0 flex-1 items-center gap-1.5">
                         <span
                           className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                            blk.status === "success" ? "bg-emerald-400/70" : "bg-rose-400"
+                            blk.status === "success" ? "bg-emerald-400/70" :
+                              blk.status === "cancelled" ? "bg-amber-400" : "bg-rose-400"
                           }`}
                         />
                         <span className="min-w-0 truncate font-mono text-[11px] text-[var(--text-primary)]">
