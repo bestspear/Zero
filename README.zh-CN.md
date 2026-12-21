@@ -18,14 +18,14 @@
 
 ---
 
-**Zero** 是一款基于 Electron、React 与 TypeScript 构建的桌面端 AI Agent 工作台。围绕**尾部锚定、永不压缩的核心上下文架构**设计，面向超长链路（最高 **1M tokens**）自主任务执行，在保证近 100% KV Cache 前缀复用的同时让核心约束与执行计划始终处于模型注意力最敏锐的位置；完整集成了 Plan 完成卡点、多层级子 Agent 编排、原生 MCP 挂载、三层渐进式 Skill、断点快照自动续跑，以及 WebView 与 Headless 共享同一套 Cookie/缓存的内置浏览器引擎。
+**Zero** 是一款基于 Electron、React 和 TypeScript 的桌面端 AI Agent 工作台。你可以同时运行多个子 Agent，查看命令进度、预览文件，并随时补充指令。Zero 将目标、规则和计划锚定在每次请求的尾部，仅压缩中间工作历史。
 
 ## 核心特性
 
 - **上下文压缩** — 在「设置 → 上下文与约束」中设置默认窗口及触发比例，或直接填写当前模型的触发 token 数来调整共用比例。单独设置过窗口的模型使用自己的窗口。点击顶栏「上下文」查看当前用量与触发值，旁边的「累计」统计整个会话的计费用量。模型明确报告上下文超限时会单独标记应急压缩。
 - **会话产物** — 右侧卡片汇总当前会话及子任务的文档和文件。点击文档可读正文、查看源码或复制，点击文件在独立预览页打开。悬停在已完成的回复上可选择「保存为产物」。文档和已保存的回复保存在本机会话中，文件预览读取磁盘上的当前版本。
 - **图文输入** — 选择支持图片的模型后，按 `⌘V` 或 `Ctrl+V` 粘贴截图，也可以拖入图片或点击「添加图片」。输入框上方会立即显示缩略图，点击可放大，点 × 可移除。支持单独发图、图文混发、排队和插队。每条消息最多 8 张，每张最多 10 MB。模型请求最多携带 8 张图片，优先保留本次提交的图片。
-- **尾部锚定固定上下文 + ~99% KV Cache 命中率** — 传统 Agent 把会动态变化的计划塞在开头 `systemPrompt`，在 200K+ 长会话中既容易被距离衰减稀释注意力，又会在每次更新 Plan 时打穿整条前缀缓存。Zero 将开头缩减为 13 token 绝对静态身份声明 + 纯追加历史前缀，每轮 Loop 将 5+1 永不压缩的核心模块**临时锚定拼接在序列最尾部**（*硬性约束*、*用户原始问题*、*当前执行 Plan*、*渐进式 Skill*、*MCP 目录* + *核心 Tools*），达到阈值（最高 **1M tokens**）时仅压缩中间工作历史。
+- **尾部锚定固定上下文** — 每轮按需构建硬约束、原始目标、当前计划、技能目录、MCP 目录和在途任务信息。更新计划时保持历史前缀稳定。实际缓存命中率取决于供应商和请求内容。
 - **输入排队发送 & 运行中插队上下文串联** — Agent 运行期间可随时继续输入：按 `Enter` 自动加入当前会话的 FIFO 待发队列（支持一键**插队 / 编辑 / 删除**，任务结束后自动顺次发送）；按 `⌘↵` 或点击**「插队」**可直接将新指令在协议安全边界注入正在运行的 Loop，自动串联历史上下文并同步钉入尾部 `<pinned_core_context>`，由 Agent 自主决定继续调整、替换或清空当前 Plan。
 - **无步数上限自主循环 + Agent 主导计划演进 + 底部 Plan 精确同步** — 不硬性截断步数；新轮次与插队期间保留现有计划交由 Agent 自主决策方向（`plan.set` / `update` / `add` / `remove` / `clear`），结合引擎级 **Plan Completion Gate** 与底部常驻「当前目标」栏，精确区分运行中/已暂停/已完成/跳过/失败状态，彻底杜绝状态失真或假转圈。
 - **子 Agent 编排与右侧实时对话面板** — 主 Agent 可显式配置 5 大核心模块来派发隔离的子 Agent，支持阻塞等待或异步回调回当前会话；所有子 Agent 的思考、工具调用与汇报在右侧边栏以完整对话流实时展示。
@@ -46,6 +46,8 @@
 - **多项目管理与克制高效的交互体验** — 以项目文件夹为维度组织对话（支持默认工作空间），支持**完整权限 / 工作区自动审批 / 手动审批**三档策略，多轮对话左侧边缘提供快捷圆点导航与悬停自动滚屏。
 
 ## 架构概览
+
+[工程架构](docs/architecture.md) · [测试指南](tests/README.md) · [贡献指南](CONTRIBUTING.md) · [安全反馈](SECURITY.md)
 
 ```mermaid
 flowchart LR
@@ -70,8 +72,12 @@ flowchart LR
     MCP["MCP 服务\nHTTP · SSE · Stdio"]
   end
 
-  UI <--> Bridge
-  Pane <--> Bridge
+  UI <--> API["preload + shared/contracts"]
+  Pane <--> API
+  Nav <--> API
+  API <--> IPC["electron/ipc"]
+  IPC <--> Bridge
+  IPC <--> Browser
   Bridge --> Loop
   Loop --> Ctx
   Loop --> Tools
@@ -82,42 +88,9 @@ flowchart LR
   Tools <--> MCP
 ```
 
-### 为什么采用「尾部锚定固定上下文」架构？
+### 尾部锚定与压缩
 
-传统 Agent 框架通常把所有约束、当前计划与工具目录堆在最开头的 `systemPrompt` 里，在 100K–1M tokens 的长程任务中会同时暴露出 **两大系统瓶颈**：
-
-1. **长距离注意力衰减（Recency Bias / Lost in the Middle）**：受 RoPE 相对位置衰减与 Softmax 归一化稀释影响，经过上百轮工具调用后，远在 20 万 token 之前的系统规则和执行计划权重极低，模型很容易忘记约束、跳步或偏离原目标。
-2. **前缀 KV Cache 频繁失效**：只要 `Current Plan`、`Skills` 或 `MCP` 在 token 0 处的 `systemPrompt` 发生哪怕一个字符的改动，后续 200K+ tokens 的前缀 KV Cache 就会**彻底打穿**，导致每轮重算 Prefill、首字延迟暴增、成本飙升。
-
-Zero 通过将每次请求拆分为 **「绝对不变的缓存前缀」+「每轮尾部临时锚定控制帧」**，同时解决两个核心难题：
-
-```text
-┌────────────────────────────────────────────────────────────────────────────┐
-│  静态与纯追加前缀  (逐字节不变 → ~99%+ KV / Prefix Cache 命中率)             │
-│  1. 静态身份 System Prompt (~13 tokens) + Tools Schema                     │
-│  2. [历史压缩摘要] + 中间工作历史 messages[0 .. N-2]                         │
-├────────────────────────────────────────────────────────────────────────────┤
-│  尾部临时锚定帧  (每轮 Loop 实时编译拼接 · 距生成位置 < 500 tokens)          │
-│  3. <pinned_core_context>  ← 永不压缩 · 永不写入历史 · 永不重复膨胀         │
-│       • Hard Constraints（硬性约束 + 当前权限审批策略）                      │
-│       • Original User Request（用户原始问题）                                │
-│       • Current Plan（当前执行计划、模式与完成规则）                         │
-│       • Progressive Skills（<= 30 加载 L2 摘要 · > 30 仅加载 L1 领域）      │
-│       • MCP Servers（仅服务名称与一行简短描述）                              │
-│       • Core Orchestration & 在途并发任务态（~80 tokens · 防单线程惯性）     │
-│       • [按需加载] Skill Authoring Protocol（仅新增 Skill 会话注入）        │
-│     </pinned_core_context>                                                 │
-│  4. 最新用户 Prompt / 最新工具返回 + Loop 推进提示词（或自适应 Plan 提醒）   │
-└────────────────────────────────────────────────────────────────────────────┘
-```
-
-| 维度 | 传统头部 System Prompt 方案 | Zero 尾部锚定核心上下文架构 |
-| --- | --- | --- |
-| **200K–1M 长会话注意力距离** | 距生成点 20 万+ tokens，严重稀释 | **始终 < 500 tokens**，稳居近端注意力最高区 |
-| **更新 Plan 时的 KV Cache 命中率** | **0% 命中**（开头变更打穿整条前缀缓存） | **~99%+ 命中**（前缀完全不变，仅重算尾部 ~400 tokens） |
-| **百轮循环后的历史膨胀** | 静态头部失效或反复写入污染历史 | **零冗余零污染**（临时拼接，永不落入 `middleMessages`） |
-| **跨上下文压缩存活率** | 头部保留但远离尾部 | **永不参与压缩**，每次压缩后在尾部重新锚定 |
-| **多协议兼容性** | 容易触发相邻角色报错 | **全协议兼容** OpenAI / DeepSeek / MiniMax / Anthropic / Gemini / Ollama |
+每发出一次模型请求，Zero 都会根据当前会话重新编译 `<pinned_core_context>`。临时锚定内容不会作为新消息重复写入 `middleMessages`。历史摘要、保留的工作记录和最新一轮消息与锚定内容一起发送。模型窗口可配置至 1,000,000 tokens，实际容量由所选模型决定。
 
 ### 上下文模块编排
 
@@ -153,7 +126,7 @@ Zero 通过将每次请求拆分为 **「绝对不变的缓存前缀」+「每�
 
 ### 环境要求
 
-- **Node.js** `>= 20`（推荐 `22.x`）
+- **Node.js** 推荐使用 `24.x`，与 CI 保持一致
 - **npm** `>= 10`
 - 支持 macOS / Windows / Linux
 
@@ -162,7 +135,7 @@ Zero 通过将每次请求拆分为 **「绝对不变的缓存前缀」+「每�
 ```bash
 git clone https://github.com/bestspear/Zero.git
 cd Zero
-npm install
+npm ci
 ```
 
 开发模式启动（Vite 热更新 + Electron 桌面端）：
@@ -207,6 +180,7 @@ npm run electron:start
 zero/
 ├── electron/
 │   ├── main.ts                 # Electron 主窗口、IPC 注册与退出保护
+│   ├── ipc/                    # 工作区、会话、设置与浏览器通信入口
 │   ├── preload.ts              # 沙箱安全的 contextBridge 暴露层
 │   ├── agentBridge.ts          # IPC 桥接、异步回调路由与自动续跑控制
 │   ├── browserEngine.ts        # WebView + Headless 共享会话浏览器引擎
@@ -215,6 +189,7 @@ zero/
 │       ├── agentLoop.ts        # 自主循环引擎、快照恢复与子 Agent 调度
 │       ├── contextManager.ts   # 核心上下文编译、Token 估算与 LLM 摘要压缩
 │       ├── coreTools.ts        # 11 大精简核心工具与原生 MCP 分发器
+│       ├── tools/              # 每个工具的参数定义、执行逻辑与共享接口
 │       ├── llmClient.ts        # 多协议流式模型客户端与思考模式适配
 │       ├── mcpManager.ts       # Streamable HTTP / SSE / Stdio MCP 客户端
 │       ├── taskManager.ts      # 长任务追踪、20 分钟巡检与会话回调
@@ -222,8 +197,10 @@ zero/
 │       ├── skillStore.ts       # 三层渐进式 Skill 存储
 │       ├── configStore.ts      # 多供应商与模型配置存储
 │       └── providerFetcher.ts  # 主进程无 CORS 在线模型拉取
+├── shared/                     # 类型契约、事件、压缩阈值与模型输入限制
 ├── src/
 │   ├── components/             # ChatStage、Composer、Sidebar、SidePane、SettingsModal 等
+│   ├── components/timeline/    # 消息、思考、工具卡片与图标
 │   ├── store/useAppStore.ts    # Zustand 状态管理（多项目、独立会话模型、实时事件流）
 │   ├── runtime/                # 渲染进程 ElectronAgentRuntime 适配层
 │   ├── services/               # 桌面端 IPC 调用封装

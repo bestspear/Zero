@@ -18,14 +18,14 @@
 
 ---
 
-**Zero** is a calm, production-grade desktop AI Agent workspace built with Electron, React, and TypeScript. Designed around a **Tail-Anchored, Never-Compressed Context Architecture**, Zero runs long-horizon autonomous workflows (up to **1M-token** context windows) with near-100% KV-cache reuse, maximum recency attention on every step, plan completion enforcement, scoped subagent orchestration, native MCP tool mounting, progressive-disclosure skills, snapshot crash recovery, and a built-in browser whose WebView and Headless Chromium share identical cookies and cache.
+**Zero** is a desktop AI agent workspace built with Electron, React and TypeScript. Run parallel subagents, inspect commands and files, and steer work in progress. Zero anchors the goal, rules and plan at the tail of each request and summarizes only the middle working history.
 
 ## Highlights
 
 - **Context compaction** — Set the default window and shared trigger ratio in **Settings → Context & Rules**. Entering a token count sets the shared ratio using the current model's effective window. Individual model windows take precedence. Open **Context** in the header to see current usage and the trigger. **Total** shows cumulative billable usage. Explicit upstream context overflows are labeled separately.
 - **Session artifacts** — The right-hand card lists documents and files from the current conversation and its subagents. Open a document to read or copy its source, or open a file in its own preview tab. Hover over a completed reply to choose **Save as artifact**. Documents and saved replies stay in local session storage. File previews read the current copy on disk.
 - **Image input** — Choose a vision model and paste a screenshot with `⌘V` or `Ctrl+V`, drop images into the composer, or click **Attach images**. Thumbnails appear above the input. Click one to preview it or use × to remove it. Send images alone or with text, queue them, or steer a running task. Each message accepts up to 8 images of up to 10 MB each. Model requests include up to 8 images, prioritizing the current turn.
-- **Tail-Anchored Pinned Context & ~99% KV Cache Reuse** — Instead of stuffing mutable plans and rules at token 0 (where 200K+ histories dilute attention and every plan edit invalidates the entire prefix cache), Zero keeps an immutable 13-token `systemPrompt` + append-only history prefix, and **ephemerally anchors all 5+1 never-compressed core modules right at the tail** on every loop iteration (*Hard Constraints*, *Original User Request*, *Current Plan*, *Progressive Skills*, *MCP Directory*, plus *Core Tools*). When context approaches the configured budget (up to **1M tokens**), only middle working history is summarized by the LLM.
+- **Tail-anchored pinned context** — Each turn includes constraints, the original goal, the current plan, skill and MCP catalogs, and in-flight tasks. Updating a plan keeps the earlier history prefix stable. Actual cache reuse depends on the provider and request.
 - **Input Queueing & Mid-Run Interjection with Context Continuity** — Keep typing while an agent is running: press `Enter` to queue follow-up prompts FIFO (with one-click **Steer / Edit / Remove** controls in the queue tray and automatic dispatch on completion), or press `⌘↵` / click **Steer** to interject directly into the active run at the next protocol-safe turn boundary. Interjections chain seamlessly into both working history and tail-pinned `<pinned_core_context>`, letting the **Agent** decide whether to update, replace, or clear the active plan.
 - **Unlimited Loop + Agent-Owned Plan Sync + Plan Completion Gate** — No artificial step caps. Existing plans stay preserved across queued turns and mid-run interjections so the agent explicitly owns plan direction (`plan.set` / `update` / `add` / `remove` / `clear`), backed by an engine-level **Plan Completion Gate** and a bottom goal dock whose progress, skipped/failed counts, and running/paused indicators stay strictly synced with backend state.
 - **Scoped Subagents & Live Inspector** — Primary agents spawn child subagents by configuring their 5 pinned core modules explicitly, choosing blocking wait or async session-scoped callbacks. Every subagent streams live in a chat-like view inside the right-hand side pane.
@@ -46,6 +46,8 @@
 - **Project-Centric Workspace & Calm UI** — Organize conversations by project folders (or default workspace), switch between **Full Access**, **Workspace Auto-Approve**, and **Manual Approval**, and jump across long conversations via the left-edge dot navigator.
 
 ## Architecture
+
+[Architecture guide](docs/architecture.md) · [Tests](tests/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ```mermaid
 flowchart LR
@@ -70,8 +72,12 @@ flowchart LR
     MCP["MCP Servers\nHTTP · SSE · Stdio"]
   end
 
-  UI <--> Bridge
-  Pane <--> Bridge
+  UI <--> API["preload + shared/contracts"]
+  Pane <--> API
+  Nav <--> API
+  API <--> IPC["electron/ipc"]
+  IPC <--> Bridge
+  IPC <--> Browser
   Bridge --> Loop
   Loop --> Ctx
   Loop --> Tools
@@ -82,42 +88,9 @@ flowchart LR
   Tools <--> MCP
 ```
 
-### Why Tail-Anchored Pinned Context?
+### Tail anchoring and compaction
 
-Traditional agent frameworks put all instructions, plans, and catalogs inside the top `systemPrompt`. Over long 100K–1M token sessions, that creates **two compounding bottlenecks**:
-
-1. **Attention Decay (*Lost in the Middle* / Recency Bias)**: RoPE relative-distance decay and Softmax dilution push system instructions hundreds of thousands of tokens behind the latest tool outputs, causing models to forget constraints or abandon plans mid-run.
-2. **Prefix / KV Cache Thrashing**: Whenever `Current Plan`, `Skills`, or `MCP` state changes inside `systemPrompt` (token 0), the entire 200K+ token prefix KV cache is invalidated on the very next turn—forcing full re-prefill, slower TTFT, and dramatically higher API cost.
-
-Zero solves both simultaneously by splitting each LLM request into an **immutable cached prefix** and an **ephemeral tail-anchored control frame**:
-
-```text
-┌────────────────────────────────────────────────────────────────────────────┐
-│  IMMUTABLE PREFIX  (100% Append-Only → ~99% KV / Prefix Cache Hit Rate)    │
-│  1. Static Identity System Prompt (~13 tokens) + Tools Schema              │
-│  2. [Compacted Middle History] + Middle Working History [0 .. N-2]         │
-├────────────────────────────────────────────────────────────────────────────┤
-│  EPHEMERAL TAIL FRAME  (Re-compiled Every Loop Step · < 500 tokens away)   │
-│  3. <pinned_core_context>  ← Never compressed · Never persisted/duplicated │
-│       • Hard Constraints & Active Permission Policy                        │
-│       • Original User Request                                              │
-│       • Current Execution Plan (live statuses + enforcement rules)         │
-│       • Progressive Skills (<= 30: L2 summaries · > 30: L1 domains)        │
-│       • MCP Server Directory (name + 1-line summary only)                  │
-│       • Core Orchestration & Live In-Flight Tasks (~80 tokens)             │
-│       • [On-demand] Skill Authoring Protocol                               │
-│     </pinned_core_context>                                                 │
-│  4. Latest User Prompt / Tool Result + Loop Step Cue (or Plan Reminder)    │
-└────────────────────────────────────────────────────────────────────────────┘
-```
-
-| Dimension | Traditional Head-Pinned Prompt | Zero Tail-Anchored Pinned Context |
-| --- | --- | --- |
-| **Attention Distance at 200K–1M Tokens** | 200K+ tokens away (heavily diluted) | **< 500 tokens from generation** (peak recency attention) |
-| **KV / Prefix Cache When Plan Updates** | **0% hit** (token-0 change invalidates entire cache) | **~99%+ hit** (prefix stays byte-identical) |
-| **Context Bloat Across 100+ Loop Steps** | Static head or repeated reminders pollute history | **Zero duplication** (ephemeral injection, never saved in `middleMessages`) |
-| **Survival Across LLM Compaction** | Preserved at head | **Never compressed** & freshly re-anchored after every compaction |
-| **Multi-Protocol Safety** | Varies across gateways | **100% safe** on OpenAI, DeepSeek, MiniMax, Anthropic, Gemini, Ollama |
+Zero rebuilds `<pinned_core_context>` from the current session for each model request. The temporary block stays out of `middleMessages`. Requests include any existing summary, retained working history, the latest turn and the pinned content. The configurable window goes up to 1,000,000 tokens, subject to the selected model's capacity.
 
 ### Pinned Context Modules
 
@@ -153,7 +126,7 @@ Zero solves both simultaneously by splitting each LLM request into an **immutabl
 
 ### Prerequisites
 
-- **Node.js** `>= 20` (tested on Node `22.x`)
+- **Node.js** `24.x` recommended to match CI
 - **npm** `>= 10`
 - macOS, Windows, or Linux
 
@@ -162,7 +135,7 @@ Zero solves both simultaneously by splitting each LLM request into an **immutabl
 ```bash
 git clone https://github.com/bestspear/Zero.git
 cd Zero
-npm install
+npm ci
 ```
 
 Start the desktop app in development mode (Vite HMR + Electron):
@@ -207,6 +180,7 @@ npm run electron:start
 zero/
 ├── electron/
 │   ├── main.ts                 # Electron main window, IPC registry & shutdown hooks
+│   ├── ipc/                    # Workspace, agent, settings and browser handlers
 │   ├── preload.ts              # Sandboxed contextBridge API
 │   ├── agentBridge.ts          # IPC bridge, async callback router & auto-resume controller
 │   ├── browserEngine.ts        # Shared-session WebView + Headless Chromium engine
@@ -215,6 +189,7 @@ zero/
 │       ├── agentLoop.ts        # Unlimited agent loop, snapshot resume & subagent runner
 │       ├── contextManager.ts   # Pinned core compiler, token estimator & LLM compaction
 │       ├── coreTools.ts        # 11 lean core tools + native MCP dispatcher
+│       ├── tools/              # Per-tool schemas, handlers and shared contracts
 │       ├── llmClient.ts        # Multi-protocol streaming LLM client + thinking support
 │       ├── mcpManager.ts       # Streamable HTTP / SSE / Stdio MCP JSON-RPC client
 │       ├── taskManager.ts      # Long-task tracker, 20-min watchdog & session callbacks
@@ -222,8 +197,10 @@ zero/
 │       ├── skillStore.ts       # 3-layer progressive skill store
 │       ├── configStore.ts      # Multi-provider & model configuration store
 │       └── providerFetcher.ts  # CORS-free live model discovery
+├── shared/                     # Contracts, events, compaction and input limits
 ├── src/
 │   ├── components/             # ChatStage, Composer, Sidebar, SidePane, SettingsModal, etc.
+│   ├── components/timeline/    # Messages, thinking, tools and icons
 │   ├── store/useAppStore.ts    # Zustand store (projects, per-session models, live timeline)
 │   ├── runtime/                # Renderer-side ElectronAgentRuntime adapter
 │   ├── services/               # Desktop IPC bridge wrapper

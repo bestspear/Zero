@@ -1,10 +1,11 @@
 # Zero 桌面回归测试
 
-从仓库根目录运行。推荐使用 Node.js 22 或更新版本。桌面测试会启动 Electron 窗口，需要可用的图形桌面。已安装依赖时可直接执行下列命令。
+从仓库根目录运行。推荐使用与 CI 一致的 Node.js 24。桌面测试会启动 Electron 窗口，需要可用的图形桌面。已安装依赖时可直接执行下列命令。
 
 | 命令 | 覆盖范围 |
 | --- | --- |
-| `npm test` | 主进程类型检查、Node 测试、前端类型检查、生产构建、十九组 Electron 桌面测试 |
+| `npm test` | 主进程类型检查、Node 测试、前端类型检查、生产构建、二十组 Electron 桌面测试 |
+| `npm run test:contracts` | 检查模块依赖边界、桌面通信配对、工具定义顺序和上下文压缩行为 |
 | `npm run test:unit` | 队列与会话、运行时、活动面板、供应商协议、MCP |
 | `npm run test:desktop` | 构建并从设置页开始操作真实 Electron 窗口，模型响应由本机测试服务控制 |
 | `npm run test:relay` | 构建并连接实际的 Qwen relay，发出真实模型请求，可能消耗上游额度 |
@@ -33,6 +34,7 @@
 | `desktop/settings.mjs` | 首次配置、默认模型、模型重名和异常模型列表、四种协议的本机请求与重启、约束清空、偏好、MCP 和技能保存失败 |
 | `desktop/organization.mjs` | 项目路径校验、重命名、原生删除确认的取消和确认、异地启动后的文件与工具目录、损坏的历史路径 |
 | `desktop/interactions.mjs` | 规划、快速、自动模式，插队与排队时的模式，斜杠命令、代码块与消息复制失败重试、长历史导航 |
+| `desktop/timeline.mjs` | 回复起始、思考展开、减少动态效果、实际命令输出、明暗主题与窄窗口。设置 `ZERO_TIMELINE_SHOTS` 可保存截图。 |
 | `desktop/desktop-actions.mjs` | 原生编辑菜单与语言切换，macOS 剪贴板、通知、打开应用、截屏和按键的手动审批及调用参数 |
 | `desktop/billing.mjs` | 日期范围、汇率、预算和自定义单价，实际下载并读取 CSV、JSON，磁盘写入出错时的回滚与重试 |
 | `desktop/shutdown.mjs` | 退出后进程清理、停止后立即退出、子任务结束后命令失败上报、审批重启、MCP 初始化中退出 |

@@ -1,0 +1,62 @@
+# Zero 工程架构 · Architecture
+
+Zero uses a desktop shell, a session runtime, a tool registry and a React renderer. The core loop owns model requests. Tools receive scoped services and cancellation signals. The renderer receives events and never imports the Node runtime. See [Contributing](../CONTRIBUTING.md) for setup and [Tests](../tests/README.md) for isolated and live checks.
+
+## 一条消息如何执行
+
+```mermaid
+flowchart TB
+  UI["ChatStage · Composer · Timeline"] <--> Store["useAppStore"]
+  Store <--> Adapter["ElectronAgentRuntime · desktopBridge"]
+  Adapter <--> Preload["zeroDesktop · shared/contracts"]
+  Preload <--> IPC["electron/ipc"]
+  IPC --> Workspace["Workspace · Preview"]
+  IPC --> Browser["BrowserEngine"]
+  IPC --> Bridge["AgentBridge"]
+  Bridge --> Loop["AgentLoopEngine"]
+  Bridge --> Sessions["SessionStore · ConfigStore · UsageStore"]
+  Loop --> Context["ContextManager · shared/compaction"]
+  Loop <--> Provider["LLM Client"]
+  Loop <--> Registry["coreTools"]
+  Registry --> Tools["tools/ · 11 built-ins"]
+  Registry --> MCP["McpManager"]
+  Tools --> Browser
+  Tools --> Tasks["TaskManager"]
+  Tasks --> Bridge
+  Bridge --> Events["shared/desktopEvents"]
+  Events --> Preload
+```
+
+1. 输入框把草稿、附件和本轮模式交给 [会话状态](../src/store/useAppStore.ts)。发送、排队和插队保留会话归属。工具卡片只展示已有事件。
+2. [预加载层](../electron/preload.ts) 暴露固定的方法和订阅，向页面回传事件内容。请求通过 [IPC 注册入口](../electron/ipc/index.ts) 分发。主窗口重建时，处理器通过服务访问器获取当前窗口、浏览器和 Agent 实例。
+3. [AgentBridge](../electron/agentBridge.ts) 处理审批、重连、任务回调和退出。[AgentLoopEngine](../electron/agent/agentLoop.ts) 编译请求、调用模型、执行工具、接收结果并判断是否继续。子 Agent 使用独立会话。回调按会话路由，在当前轮安全边界合并。
+4. [内置工具注册表](../electron/agent/coreTools.ts) 统一检查停止与插队，然后分发到原生 MCP 或内置实现。工具通过 [ToolExecutionContext](../electron/agent/tools/contracts.ts) 使用会话、任务、审批及浏览器等服务。
+5. [消息组件](../src/components/timeline/) 分开渲染用户消息、流式思考、命令、工具结果和错误。[应用入口](../src/App.tsx) 按需加载设置、浏览器、侧栏和独立预览。命令面板随主界面加载，方便通过键盘立即搜索。面板渲染失败时，用户可以关闭该面板。
+
+## 上下文行为约定
+
+| 位置 | 保留的职责 | 回归检查 |
+| --- | --- | --- |
+| [contextManager.ts](../electron/agent/contextManager.ts) | 编译尾部固定内容、校准用量、摘要中间历史。固定内容随请求重新构建。 | [压缩测试](../tests/compaction.test.mjs) |
+| [compaction.ts](../shared/compaction.ts) | 统一触发值计算。普通自动压缩比较当轮上下文用量与有效模型窗口对应的阈值。 | [设置精度](../tests/context-settings.test.mjs) |
+| [agentLoop.ts](../electron/agent/agentLoop.ts) | 控制摘要时机、阈值变化、上游明确超限及手动压缩。 | [桌面边界](../tests/desktop/compaction.mjs) |
+| [coreTools.ts](../electron/agent/coreTools.ts) | 以固定注册顺序提供工具定义，字段、描述或顺序变化会改变模型输入。 | [序列化与分发](../tests/tool-registry.test.mjs) |
+
+以 512,000 的有效窗口和 90% 比例为例，自动压缩触发值为 460,800。顶栏累计计费用量与当轮上下文用量分开统计。用户主动请求压缩和模型明确返回上下文溢出各有独立处理路径。
+
+## 从哪里扩展
+
+- **新增工具**　参考 [fs.ts](../electron/agent/tools/fs.ts) 在同一模块定义参数和执行函数，在注册表显式登记。审批之后、产生副作用之前重新检查取消状态。补充成功、拒绝、停止和失败用例。只有明确接受模型输入变化时才同步更新序列化测试基准。
+- **新增桌面方法**　先定义 [ZeroDesktopAPI](../shared/contracts/desktop.ts)，随后更新预加载列表与对应领域的 IPC 处理器。新订阅使用 [共享事件名](../shared/desktopEvents.ts)，返回取消订阅函数。文件打开和预览共用工作区授权逻辑。
+- **新增界面**　展示逻辑使用类型和事件。高开销面板在打开时加载。用临时项目验证两种主题、键盘、窄窗口和重启恢复。
+- **新增测试**　纯逻辑使用 `tests/*.test.mjs`。桌面场景加入 [run.mjs](../tests/desktop/run.mjs) 的 `fixtures` 列表。需要真实模型和额度的场景单独加入 `relay`。
+
+## 验证与发布边界
+
+`npm run test:contracts` 检查运行时依赖方向、IPC 方法配对、注册表、审批及压缩行为。`npm test` 运行类型检查、单元测试、生产构建和桌面回归。桌面测试使用隔离目录与本地响应服务。`npm run test:relay:all` 会发送真实模型请求，适合单独联调。
+
+[CI](../.github/workflows/ci.yml) 在 Linux 上运行类型检查、单元测试和构建，再在 macOS 上运行 Electron 场景。工作流只读仓库，无发布步骤。对外分发需按目标平台另行验证安装、签名、升级和系统权限。
+
+## 设计参考
+
+执行循环与工具分工参考 [How Claude Code works](https://code.claude.com/docs/en/how-claude-code-works)。扩展能力与子任务的职责划分参考 [Extend Claude Code](https://code.claude.com/docs/en/features-overview) 和 [Create custom subagents](https://code.claude.com/docs/en/sub-agents)。上图和目录描述 Zero 自身实现，保留 Zero 的尾部锚定和压缩算法。
