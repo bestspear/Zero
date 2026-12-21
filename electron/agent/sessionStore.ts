@@ -407,6 +407,9 @@ export class SessionStore {
             ...(typeof item.lastMeasuredModel === "string" && item.lastMeasuredModel.trim()
               ? { lastMeasuredModel: item.lastMeasuredModel.trim() }
               : {}),
+            ...(typeof item.lastMeasuredProviderId === "string" && item.lastMeasuredProviderId
+              ? { lastMeasuredProviderId: item.lastMeasuredProviderId }
+              : {}),
             middleMessages: messages,
             pendingCallbacks: Array.isArray(item.pendingCallbacks) ? item.pendingCallbacks : [],
             pendingInterjections,

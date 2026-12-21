@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -49,7 +49,7 @@ const {
   savePastedImageToDir,
 } = createRequire(import.meta.url)(outfile);
 
-// Valid 1x1 red PNG (68 bytes)
+// 1x1 PNG
 const TINY_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 const TINY_PNG_DATA_URL = `data:image/png;base64,${TINY_PNG_BASE64}`;
@@ -84,6 +84,52 @@ test("savePastedImageToDir writes pasted images under pasted-images/ and extract
   }
 });
 
+test("clipboard MIME is inferred from actual bytes, rejecting empty, unsupported and damaged input", async () => {
+  const saved = await savePastedImageToDir(bundleDir, {
+    dataBase64: "data:application/octet-stream;base64," + TINY_PNG_BASE64,
+    mimeType: "image/jpeg",
+    suggestedName: "unknown.jpg",
+  });
+  assert.equal(saved.mimeType, "image/png");
+  assert.match(saved.name, /\.png$/);
+  assert.equal(readFileSync(saved.path).toString("base64"), TINY_PNG_BASE64);
+  for (const dataBase64 of [
+    "data:image/png;base64,",
+    "data:image/png;base64,!!!",
+    "data:image/png;base64," + TINY_PNG_BASE64.slice(0, 48),
+    "data:image/svg+xml;base64," + Buffer.from("<svg />").toString("base64"),
+  ]) {
+    await assert.rejects(savePastedImageToDir(bundleDir, { dataBase64 }), /为空|无效|不支持/);
+  }
+  await assert.rejects(
+    savePastedImageToDir(bundleDir, { dataBase64: Buffer.alloc(10 * 1024 * 1024 + 1).toString("base64") }),
+    /10 MB/
+  );
+});
+
+test("current image errors are explicit and broken historical photos do not block a new turn", async () => {
+  const dir = mkdtempSync(join(bundleDir, "images-"));
+  const good = await savePastedImageToDir(dir, { dataBase64: TINY_PNG_DATA_URL });
+  const messages = [
+    { role: "user", content: "past", images: [{ name: "old.png", path: "old.png" }] },
+    { role: "assistant", content: "ok" },
+    { role: "user", content: "now", images: [good] },
+  ];
+  const send = (paths) =>
+    hydrateMultimodalMessages(messages, dir, false, [], { requiredPaths: new Set(paths) });
+  const hydrated = await send([good.path]);
+  assert.equal(hydrated[0].images, undefined);
+  assert.equal(hydrated[2].images[0].base64, TINY_PNG_BASE64);
+  await assert.rejects(send(["not-in-request.png"]), /缺少图片/);
+  await assert.rejects(send(Array.from({ length: 9 }, (_, i) => i + ".png")), /最多发送 8 张/);
+  writeFileSync(good.path, "not really a PNG");
+  await assert.rejects(send([good.path]), /损坏|格式/);
+  truncateSync(good.path, 10 * 1024 * 1024 + 1);
+  await assert.rejects(send([good.path]), /10 MB/);
+  rmSync(good.path);
+  await assert.rejects(send([good.path]), /不存在或无法读取/);
+});
+
 test("hydrateMultimodalMessages hydrates allowedExtraDirs without mutating originals and caps at 8 images", async () => {
   const storageDir = mkdtempSync(join(tmpdir(), "zero-hydrate-storage-"));
   const workspaceDir = mkdtempSync(join(tmpdir(), "zero-hydrate-ws-"));
@@ -110,7 +156,11 @@ test("hydrateMultimodalMessages hydrates allowedExtraDirs without mutating origi
         role: "user",
         content: "missing file + 6 more",
         images: [
-          { path: join(storageDir, "pasted-images", "does-not-exist.png"), name: "missing.png", mimeType: "image/png" },
+          {
+            path: join(storageDir, "pasted-images", "does-not-exist.png"),
+            name: "missing.png",
+            mimeType: "image/png",
+          },
           ...savedPaths.slice(4).map((s) => ({ path: s.path, name: s.name, mimeType: s.mimeType })),
         ],
         timestamp: 3,
@@ -118,12 +168,9 @@ test("hydrateMultimodalMessages hydrates allowedExtraDirs without mutating origi
     ];
 
     // allowOutsideRoot = false, but storageDir/pasted-images is explicitly in allowedExtraDirs!
-    const hydrated = await hydrateMultimodalMessages(
-      originalMessages,
-      workspaceDir,
-      false,
-      [join(storageDir, "pasted-images")]
-    );
+    const hydrated = await hydrateMultimodalMessages(originalMessages, workspaceDir, false, [
+      join(storageDir, "pasted-images"),
+    ]);
 
     // Originals must NEVER be mutated with base64
     for (const img of originalMessages[0].images) assert.equal(img.base64, undefined);
@@ -216,7 +263,9 @@ test("restoreInputs and restorePrompt support image-only queued messages without
         {
           id: "q-img-only",
           prompt: "",
-          attachments: [{ id: "a1", name: "shot.png", path: "/tmp/shot.png", kind: "image", mimeType: "image/png" }],
+          attachments: [
+            { id: "a1", name: "shot.png", path: "/tmp/shot.png", kind: "image", mimeType: "image/png" },
+          ],
           createdAt: 100,
           mode: "planning",
         },
@@ -246,10 +295,22 @@ test("restoreInputs and restorePrompt support image-only queued messages without
   assert.equal(restored.draftsByConversation.c1.attachments.length, 1);
 });
 
-async function runBridgeWithMockProtocol({ protocol, model, prompt, responseBody, responseContentType = "application/json" }) {
+async function runBridgeWithMockProtocol({
+  protocol,
+  model,
+  prompt,
+  responseBody,
+  responseContentType = "application/json",
+  externalFile = false,
+  grantFile = false,
+  steer = false,
+  priorImages = 0,
+  expected = "run_completed",
+}) {
   const userDataDir = mkdtempSync(join(tmpdir(), `zero-mm-${protocol}-`));
   const workspaceDir = mkdtempSync(join(tmpdir(), `zero-mm-ws-${protocol}-`));
   const capturedBodies = [];
+  let interruptFirst;
 
   const srv = createServer((req, res) => {
     const chunks = [];
@@ -260,6 +321,10 @@ async function runBridgeWithMockProtocol({ protocol, model, prompt, responseBody
         capturedBodies.push({ url: req.url, body: JSON.parse(text) });
       } catch {
         capturedBodies.push({ url: req.url, body: text });
+      }
+      if (capturedBodies.length === 1 && interruptFirst) {
+        interruptFirst();
+        return;
       }
       res.writeHead(200, { "Content-Type": responseContentType });
       res.end(responseBody);
@@ -302,7 +367,8 @@ async function runBridgeWithMockProtocol({ protocol, model, prompt, responseBody
       executeTool: async () => ({ ok: false, error: "unused" }),
     };
 
-    const bridge = new AgentBridge(mockWin, mockBrowser);
+    const selectedFiles = new Set();
+    const bridge = new AgentBridge(mockWin, mockBrowser, selectedFiles);
     try {
       bridge.upsertProvider({
         id: `prov-${protocol}`,
@@ -317,6 +383,32 @@ async function runBridgeWithMockProtocol({ protocol, model, prompt, responseBody
       // Explicitly test with fullAccess: false to prove pasted-images/ hydrates safely!
       bridge.updateConfig({ fullAccess: false, autoApprove: true, thinkingEnabled: false });
 
+      const image = {
+        id: "att-img-1",
+        name: savedImg.name,
+        path: savedImg.path,
+        kind: "image",
+        mimeType: savedImg.mimeType,
+      };
+      if (externalFile) {
+        image.path = join(userDataDir, "selection.jpg");
+        writeFileSync(image.path, Buffer.from(TINY_PNG_BASE64, "base64"));
+        if (grantFile) selectedFiles.add(realpathSync(image.path));
+      }
+      const attachments = steer ? [] : [image];
+      if (steer) {
+        for (let i = 0; i < priorImages; i++) {
+          const path = join(workspaceDir, i + ".gif");
+          writeFileSync(path, Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64"));
+          attachments.push({ ...image, id: "prior-" + i, path, mimeType: "image/gif" });
+        }
+        interruptFirst = () =>
+          bridge.interjectSession("conv-" + protocol, {
+            id: "new-image",
+            prompt: "",
+            attachments: [image],
+          });
+      }
       await bridge.startRun({
         runId: `run-${protocol}`,
         conversationId: `conv-${protocol}`,
@@ -325,23 +417,18 @@ async function runBridgeWithMockProtocol({ protocol, model, prompt, responseBody
         mode: "fast",
         providerId: `prov-${protocol}`,
         model,
-        attachments: [
-          {
-            id: "att-img-1",
-            name: savedImg.name,
-            path: savedImg.path,
-            kind: "image",
-            mimeType: savedImg.mimeType,
-          },
-        ],
+        attachments,
         locale: "zh-CN",
       });
 
+      let timeout;
       const terminal = await Promise.race([
         donePromise,
-        new Promise((_, rej) => setTimeout(() => rej(new Error("timeout waiting for run")), 8000)),
-      ]);
-      assert.equal(terminal.type, "run_completed", `unexpected terminal event: ${JSON.stringify(terminal)}`);
+        new Promise((_, rej) => {
+          timeout = setTimeout(() => rej(new Error("timeout waiting for run")), 8000);
+        }),
+      ]).finally(() => clearTimeout(timeout));
+      assert.equal(terminal.type, expected, `unexpected terminal event: ${JSON.stringify(terminal)}`);
 
       bridge.dispose();
       const sessionsRaw = readFileSync(join(storageDir, "sessions.json"), "utf8");
@@ -387,6 +474,40 @@ test("End-to-end OpenAI-compatible multimodal request sends image_url data URI (
   const imgPart = userMsg.content.find((p) => p.type === "image_url");
   assert.ok(textPart && textPart.text.includes("请查看并分析附带的图片"));
   assert.equal(imgPart?.image_url?.url, TINY_PNG_DATA_URL);
+});
+
+test("manually picked external images are transmitted in restricted mode with their real MIME", async () => {
+  const params = {
+    protocol: "openai",
+    model: "test-model",
+    prompt: "check",
+    externalFile: true,
+    responseBody: JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
+  };
+  const blocked = await runBridgeWithMockProtocol({ ...params, expected: "run_error" });
+  assert.equal(blocked.capturedBodies.length, 0);
+  assert.match(blocked.events.find((e) => e.type === "run_error").message, /权限/);
+  const sent = await runBridgeWithMockProtocol({ ...params, grantFile: true });
+  const user = sent.capturedBodies[0].body.messages.find((m) => m.role === "user");
+  assert.equal(user.content.find((p) => p.type === "image_url").image_url.url, TINY_PNG_DATA_URL);
+});
+
+test("an image-only interjection reaches the replacement request even after a full image batch", async () => {
+  const { events, capturedBodies } = await runBridgeWithMockProtocol({
+    protocol: "openai",
+    model: "test-model",
+    prompt: "first",
+    steer: true,
+    priorImages: 8,
+    responseBody: JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
+  });
+  assert.equal(capturedBodies.length, 2);
+  assert.equal(events.filter((e) => e.type === "interjection_absorbed").length, 1);
+  const user = capturedBodies[1].body.messages.find((m) => m.role === "user");
+  const images = user.content.filter((p) => p.type === "image_url");
+  assert.equal(images.length, 8);
+  assert.equal(images.at(-1).image_url.url, TINY_PNG_DATA_URL);
+  assert.ok(images.slice(0, -1).every((p) => p.image_url.url.startsWith("data:image/gif;")));
 });
 
 test("End-to-end Anthropic multimodal request sends native base64 image block", async () => {

@@ -91,6 +91,7 @@ function writeWebConfig(cfg: AgentConfig): AgentConfig {
 
 export const FALLBACK_CORE_TOOLS: CoreToolInfo[] = [
   { name: "browser", description: "共享 Session 浏览器全操控（WebView + Headless）", parameters: {} },
+  { name: "artifact", description: "创建或更新当前会话的计划、报告、说明文档与代码产物", parameters: {} },
   { name: "fs", description: "工作区文件读写、编辑、检索与目录管理", parameters: {} },
   { name: "computer", description: "本机系统信息、剪贴板、应用、通知与桌面截图", parameters: {} },
   { name: "skill", description: "三层渐进式 Skill 列举、按需读取与提示词触发创建", parameters: {} },
@@ -272,7 +273,9 @@ export const agentDesktopBridge = {
     if (!window.zeroDesktop) {
       return writeWebConfig({ ...readWebConfig(), ...patch });
     }
-    return (await window.zeroDesktop.agent.updateConfig(patch)) ?? DEFAULT_AGENT_CONFIG;
+    const config = await window.zeroDesktop.agent.updateConfig(patch);
+    if (!config) throw new Error("Agent configuration unavailable");
+    return config;
   },
   upsertProvider: async (provider: ProviderConfig): Promise<AgentConfig> => {
     if (!window.zeroDesktop) {
@@ -289,7 +292,9 @@ export const agentDesktopBridge = {
         activeModelId: cur.activeModelId ?? (firstEnabled ? firstEnabled.id : null),
       });
     }
-    return (await window.zeroDesktop.agent.upsertProvider(provider)) ?? DEFAULT_AGENT_CONFIG;
+    const config = await window.zeroDesktop.agent.upsertProvider(provider);
+    if (!config) throw new Error("Agent configuration unavailable");
+    return config;
   },
   deleteProvider: async (providerId: string): Promise<AgentConfig> => {
     if (!window.zeroDesktop) {

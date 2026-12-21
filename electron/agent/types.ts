@@ -39,6 +39,8 @@ export interface ResolvedLlmConfig {
 }
 
 export interface AgentConfig {
+  /** Monotonic IPC snapshot order within this process, never persisted. */
+  revision?: number;
   /** Persisted config schema version for automatic forward migration */
   schemaVersion?: number;
   /** All user-configured model providers */
@@ -194,6 +196,8 @@ export interface AgentSessionRecord {
   lastMeasuredEstimatedTokens?: number;
   /** Model ID associated with lastMeasuredPromptTokens (prevents cross-model tokenizer drift) */
   lastMeasuredModel?: string;
+  /** Model identifiers can be shared by several unrelated endpoints. */
+  lastMeasuredProviderId?: string;
   middleMessages: MiddleMessage[];
   pendingCallbacks: CallbackEnvelope[];
   pendingInterjections?: PendingInterjection[];
@@ -223,6 +227,8 @@ export interface ContextBreakdown {
   totalTokens: number;
   /** Whether totalTokens is calibrated against live API prompt_tokens or purely locally estimated */
   tokenSource?: "api" | "estimated";
+  /** The API measurement used to project a different outgoing prompt. */
+  calibratedFromTokens?: number;
   contextWindowTokens: number;
   /** Configured auto-compaction trigger ratio (0.10 - 0.98) */
   compactionThreshold?: number;

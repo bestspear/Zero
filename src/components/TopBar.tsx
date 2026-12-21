@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
   Folder,
+  Gauge,
   Loader2,
   PanelLeftOpen,
   PanelRightClose,
@@ -37,6 +38,12 @@ export const TopBar: React.FC = () => {
 
   const activeConv = conversations.find((c) => c.id === activeConversationId);
   const sessionUsage = usageSnapshot?.sessionTotals?.[activeConversationId];
+  const context = useAppStore((s) => s.contextByConversation[activeConversationId]);
+  const restoreContext = useAppStore((s) => s.restoreContextSnapshot);
+  const needsContext = !context && activeConv?.status === "idle" && Boolean(activeConv.messages?.length);
+  useEffect(() => {
+    if (needsContext) void restoreContext(activeConversationId);
+  }, [activeConversationId, needsContext, restoreContext]);
   const budgetExceeded = Boolean(
     (usageSnapshot?.billing.dailyBudgetUsd &&
       usageSnapshot.todaySummary.costUsd >= usageSnapshot.billing.dailyBudgetUsd) ||
@@ -181,16 +188,32 @@ export const TopBar: React.FC = () => {
         </div>
       )}
 
-      {/* Right: Live Usage/Billing Pill + Side Pane Toggle */}
+      {/* Current prompt occupancy and the cumulative usage ledger are separate. */}
       <div className="flex shrink-0 items-center gap-1">
+        {context?.compactionTriggerTokens && (
+          <button
+            type="button"
+            onClick={() => setSidePaneTab("trace")}
+            title={
+              (isZh ? "上下文占用 " : "Context ") + context.totalTokens.toLocaleString() +
+              " / " + context.contextWindowTokens.toLocaleString() +
+              (isZh ? " · 自动压缩触发 " : " · Auto-compact at ") +
+              context.compactionTriggerTokens.toLocaleString() + " tokens"
+            }
+            className="no-drag hidden h-7 items-center gap-1 rounded-lg px-1.5 text-[11px] tabular-nums text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] @[800px]:inline-flex"
+          >
+            <Gauge size={14} />
+            {isZh ? "上下文" : "Context"} {Math.floor(context.totalTokens * 100 / context.contextWindowTokens)}%
+          </button>
+        )}
         <button
           type="button"
           onClick={() => openSettingsTab("usage")}
           title={
             sessionUsage && usageSnapshot
               ? isZh
-                ? `本会话：${formatCost(sessionUsage.costUsd, usageSnapshot.billing)} · ${formatTokensCompact(sessionUsage.totalTokens)} tokens · ${formatBytesCompact(sessionUsage.totalBytes)} 流量 · ${sessionUsage.requests} 次调用（点击查看计费与流量统计）`
-                : `Session: ${formatCost(sessionUsage.costUsd, usageSnapshot.billing)} · ${formatTokensCompact(sessionUsage.totalTokens)} tokens · ${formatBytesCompact(sessionUsage.totalBytes)} traffic · ${sessionUsage.requests} calls (click for Usage & Billing)`
+                ? `本会话累计 ${formatCost(sessionUsage.costUsd, usageSnapshot.billing)} · ${formatTokensCompact(sessionUsage.totalTokens)} tokens · ${formatBytesCompact(sessionUsage.totalBytes)} 流量 · ${sessionUsage.requests} 次调用（点击查看计费与流量统计）`
+                : `Session total ${formatCost(sessionUsage.costUsd, usageSnapshot.billing)} · ${formatTokensCompact(sessionUsage.totalTokens)} tokens · ${formatBytesCompact(sessionUsage.totalBytes)} traffic · ${sessionUsage.requests} calls (click for Usage & Billing)`
               : isZh
                 ? "计费与流量统计"
                 : "Usage & Billing"
@@ -206,7 +229,7 @@ export const TopBar: React.FC = () => {
             <>
               <span>{formatCost(sessionUsage.costUsd, usageSnapshot.billing)}</span>
               <span className="opacity-35">·</span>
-              <span>{formatTokensCompact(sessionUsage.totalTokens)}</span>
+              <span>{isZh ? "累计" : "Total"} {formatTokensCompact(sessionUsage.totalTokens)}</span>
             </>
           ) : (
             <span className="font-sans text-[11.5px]">{isZh ? "统计" : "Usage"}</span>

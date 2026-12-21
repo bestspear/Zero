@@ -48,6 +48,7 @@ function thinkingBudgetTokens(effort: ThinkingEffort): number {
  * HTTP 400/422 probes on subsequent loop iterations once a model steps down.
  */
 const thinkingCapabilityCache = new Map<string, number>();
+const unsupportedStreamUsage = new Set<string>();
 
 function thinkingCacheKey(
   provider: string,
@@ -58,29 +59,31 @@ function thinkingCacheKey(
   return `${provider}::${baseUrl}::${model}::${effort}`;
 }
 
+// Emergency compaction mutates saved history. Only an explicit model input
+// or context-window rejection justifies bypassing the user's trigger.
 export function isContextOverflowError(errText: string): boolean {
-  return /(context_length|maximum context|max.?context|too many tokens|token.?limit|prompt is too long|input is too long|exceeds the context|exceeds maximum|request too large|payload too large|上下文长度|超过最大|超出.*限制|HTTP 413|\(413\))/i.test(
-    errText
-  );
+  if (isAuthOrQuotaError(errText)) return false;
+  if (/\b(?:context_(?:length|window|limit)_exceeded|prompt_too_long|input_too_long|input_token_limit_exceeded)\b/i.test(errText)) return true;
+  const text = errText.replace(/[_-]+/g, " ");
+  // An invalid output setting is not made valid by shortening the input.
+  if (/\b(?:max (?:completion |output )?tokens|output tokens?|completion tokens?|output length)\b.{0,30}\b(?:exceeds?|exceeded|greater than|too large|too high)\b/i.test(text) ||
+      /输出(?:令牌|长度|上限|\s*tokens?).{0,12}(?:超过|超出|过大)/i.test(text)) return false;
+  return [
+    /\b(?:prompt|input)(?: length| text)? (?:is )?too long\b/i,
+    /\b(?:maximum |max )?context (?:length|window|limit|size)(?: of [\d,]+(?: tokens)?)? (?:has been |is )?(?:exceeded|too (?:long|large))\b/i,
+    /\b(?:exceeds?|exceeded|longer than|greater than|over) (?:the |this model's )?(?:maximum |max |available )?context (?:length|window|limit|size)\b/i,
+    /\b(?:maximum|max) context (?:length|window|size) (?:is |of )?[\d,]+[\s\S]{0,140}\b(?:you requested|your messages resulted in|resulted in|please reduce|input tokens?)\b/i,
+    /\b(?:input|prompt) (?:token count|tokens?|length|token limit)\b.{0,80}\b(?:exceeds?|exceeded|longer than|greater than|too (?:long|large|many))\b/i,
+    /\btoo many (?:input|prompt) tokens\b/i,
+    /(?:上下文|输入文本|输入令牌|输入长度|提示词|输入\s*tokens?)(?:长度|数量|窗口)?.{0,24}(?:超出|超过|超限|过长|过多)/i,
+    /(?:超出|超过)(?:了)?(?:模型的?)?(?:最大)?(?:上下文|输入长度|提示词长度)/,
+    /(?:context|prompt) (?:length|window|tokens?).{0,32}is too (?:long|large)/i,
+  ].some((pattern) => pattern.test(text));
 }
 
 function isAuthOrQuotaError(errText: string): boolean {
   return /(rate.?limit|quota|insufficient|unauthorized|invalid.?api.?key|authentication|forbidden|billing|payment|\(401\)|\(402\)|\(403\)|\(429\))/i.test(
     errText
-  );
-}
-
-/**
- * Matches opaque HTTP 400/422 `invalid_request` errors (e.g. MiniMax `mm-trace-id`
- * `{"error":{"code":"invalid_request","message":"invalid request"}}`) that provide no
- * field-level hint — often triggered by unsupported thinking params, oversized `max_tokens`,
- * or exceeding a model's real server-side context window.
- */
-export function isOpaqueInvalidRequest400(errText: string): boolean {
-  if (isAuthOrQuotaError(errText)) return false;
-  return (
-    /\((400|422)\)/.test(errText) &&
-    /(invalid_request|invalid request|bad_request|bad request)/i.test(errText)
   );
 }
 
@@ -1004,6 +1007,8 @@ async function callOpenAiCompatible(
   );
   const cachedStart = Math.min(thinkingCapabilityCache.get(cacheKey) ?? 0, ladder.length - 1);
 
+  const usageKey = JSON.stringify([config.providerId, url, config.model]);
+  let requestUsage = config.provider === "openai" && !unsupportedStreamUsage.has(usageKey);
   const buildBody = (
     candidate: OpenAiThinkingCandidate,
     clampMaxTokens = false,
@@ -1027,6 +1032,7 @@ async function callOpenAiCompatible(
         omitReasoningContent,
       }),
       stream: true,
+      ...(requestUsage ? { stream_options: { include_usage: true } } : {}),
     };
 
     if (isOpenAiReasoningSeries) {
@@ -1094,6 +1100,18 @@ async function callOpenAiCompatible(
       handle.abortRequest
     ).catch(() => "");
     handle.cleanup();
+    // Older compatible endpoints can reject this optional field. Retry
+    // the same model and thinking tier once, without changing its history.
+    if (
+      requestUsage && (lastStatus === 400 || lastStatus === 422) &&
+      /stream[_. ]?options|include[_. ]?usage/i.test(lastErrText) &&
+      !isAuthOrQuotaError(lastErrText) && !isContextOverflowError(lastErrText)
+    ) {
+      requestUsage = false;
+      unsupportedStreamUsage.add(usageKey);
+      idx -= 1;
+      continue;
+    }
     // If boosted max_tokens was rejected (explicitly or via opaque 400 invalid_request),
     // retry the SAME thinking tier once with user's configured maxOutputTokens before stepping down.
     const boostedMaxTokens =
@@ -1221,7 +1239,7 @@ async function callOpenAiCompatible(
       const errMsg =
         typeof json.error === "string"
           ? json.error
-          : json.error.message || JSON.stringify(json.error);
+          : [json.error.code, json.error.message || JSON.stringify(json.error)].filter(Boolean).join(" ");
       throw new LlmStreamError(`LLM API error: ${errMsg.slice(0, 400)}`);
     }
     const msg = json.choices?.[0]?.message;
@@ -1307,19 +1325,21 @@ async function callOpenAiCompatible(
       if (chunk.error) {
         const message = typeof chunk.error === "string"
           ? chunk.error
-          : chunk.error.message || JSON.stringify(chunk.error);
+          : [chunk.error.code, chunk.error.message || JSON.stringify(chunk.error)].filter(Boolean).join(" ");
         throw new LlmStreamError(`LLM stream error: ${message.slice(0, 400)}`);
       }
 
     if (chunk.usage) {
+      // Providers may split prompt and completion metrics over several chunks.
+      // Empty final counters must not discard a real prompt measurement.
+      const { prompt_tokens, completion_tokens, total_tokens } = chunk.usage;
       const cached =
         chunk.usage.prompt_tokens_details?.cached_tokens ?? chunk.usage.prompt_cache_hit_tokens;
-      usage = {
-        promptTokens: chunk.usage.prompt_tokens,
-        completionTokens: chunk.usage.completion_tokens,
-        ...(typeof cached === "number" ? { cachedPromptTokens: cached } : {}),
-        ...(typeof chunk.usage.total_tokens === "number" ? { totalTokens: chunk.usage.total_tokens } : {}),
-      };
+      usage ??= {};
+      if (typeof prompt_tokens === "number" && prompt_tokens > 0) usage.promptTokens = prompt_tokens;
+      if (typeof completion_tokens === "number") usage.completionTokens = completion_tokens;
+      if (typeof cached === "number") usage.cachedPromptTokens = cached;
+      if (typeof total_tokens === "number") usage.totalTokens = total_tokens;
     }
 
     const firstChoice = chunk.choices?.[0];

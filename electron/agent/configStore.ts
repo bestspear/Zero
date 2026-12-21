@@ -2,35 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentConfig, ProviderConfig, ResolvedLlmConfig } from "./types";
 
-export const MAX_CONTEXT_WINDOW_TOKENS = 1_000_000;
-export const MIN_COMPACTION_THRESHOLD = 0.1;
-export const MAX_COMPACTION_THRESHOLD = 0.98;
-export const CURRENT_CONFIG_SCHEMA_VERSION = 2;
+import {
+  MAX_CONTEXT_WINDOW_TOKENS,
+  MIN_COMPACTION_THRESHOLD,
+  MAX_COMPACTION_THRESHOLD,
+} from "../../shared/compaction";
 
-/**
- * Single authoritative calculation for the auto-compaction token trigger across
- * ConfigStore, ContextManager, AgentLoop, and UI displays.
- */
-export function computeCompactionTriggerTokens(
-  contextWindowTokens: number,
-  compactionThreshold: number
-): number {
-  const safeWindow = Math.max(
-    4096,
-    Math.min(
-      MAX_CONTEXT_WINDOW_TOKENS,
-      Math.round(Number.isFinite(contextWindowTokens) ? contextWindowTokens : 200_000)
-    )
-  );
-  const safeRatio = Math.max(
-    MIN_COMPACTION_THRESHOLD,
-    Math.min(
-      MAX_COMPACTION_THRESHOLD,
-      Number.isFinite(compactionThreshold) ? compactionThreshold : 0.78
-    )
-  );
-  return Math.max(1024, Math.round(safeWindow * safeRatio));
-}
+export * from "../../shared/compaction";
+export const CURRENT_CONFIG_SCHEMA_VERSION = 2;
 
 const LEGACY_RESTRICTIVE_CONSTRAINT =
   "所有文件读写与命令执行必须限定在当前项目工作区内，破坏性操作前必须明确确认。";
@@ -61,6 +40,7 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
 export class ConfigStore {
   private filePath: string;
   private config: AgentConfig;
+  private revision = 0;
 
   constructor(storageDir: string) {
     fs.mkdirSync(storageDir, { recursive: true });
@@ -272,15 +252,16 @@ export class ConfigStore {
     }
   }
 
-  private persist() {
+  private persist(next: AgentConfig) {
     const tmpPath = `${this.filePath}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(this.config, null, 2), "utf8");
+    fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2), "utf8");
     fs.renameSync(tmpPath, this.filePath);
   }
 
   getConfig(): AgentConfig {
     return {
       ...this.config,
+      revision: this.revision,
       providers: this.config.providers.map((p) => ({
         ...p,
         models: p.models.map((m) => ({ ...m })),
@@ -374,8 +355,12 @@ export class ConfigStore {
       }
     }
 
+    // Commit only after the atomic rename. A failed disk write must leave
+    // both running sessions and the preferences screen on the previous values.
+    delete next.revision;
+    this.persist(next);
     this.config = next;
-    this.persist();
+    this.revision += 1;
     return this.getConfig();
   }
 

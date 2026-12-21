@@ -11,7 +11,7 @@ export class ElectronAgentRuntime implements AgentRuntime {
   readonly id = "electron-ipc-bridge" as const;
   readonly name = "Zero Agent Loop (Electron)";
   readonly description =
-    "Full Agent Loop with 5 pinned core modules, progressive 3-layer Skills, LLM compaction, 9 core tools, and subagent/command callbacks.";
+    "Full Agent Loop with 5 pinned core modules, progressive 3-layer Skills, LLM compaction, core tools, and subagent/command callbacks.";
 
   async startRun(
     request: AgentRunRequest,

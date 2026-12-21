@@ -21,11 +21,13 @@ import {
 } from "./browserEngine";
 import { attachContextMenu, setContextMenuLocale } from "./contextMenu";
 import {
+  checkWorkspaceFiles,
   previewWorkspaceFile,
   resolvePreviewFilePath,
   savePastedImageToDir,
 } from "./filePreviewService";
 import {
+  findWorkspaceFilesByName,
   getDefaultWorkspace,
   listWorkspaceDir,
   readWorkspaceFile,
@@ -35,6 +37,9 @@ import {
 let mainWindow: BrowserWindow | null = null;
 let browserEngine: BrowserEngine | null = null;
 let agentBridge: AgentBridge | null = null;
+// Only the exact files the user picked in a native dialog. These grants
+// don't extend to Agent tools, sibling files, or a subsequent window.
+const selectedPreviewFiles = new Set<string>();
 
 // Hydrate PATH from user's login shell on macOS/Linux so Finder/Dock-launched Zero.app
 // can locate Homebrew, nvm, volta, bun, uvx/uv, cargo, go, and user-installed Node/Python tools.
@@ -243,7 +248,7 @@ function createMainWindow() {
   attachContextMenu(mainWindow.webContents, () => mainWindow);
 
   browserEngine = new BrowserEngine(mainWindow);
-  agentBridge = new AgentBridge(mainWindow, browserEngine);
+  agentBridge = new AgentBridge(mainWindow, browserEngine, selectedPreviewFiles);
 
   browserEngine.onStateChange((snapshot) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -297,6 +302,7 @@ function createMainWindow() {
   }
 
   mainWindow.on("closed", () => {
+    selectedPreviewFiles.clear();
     // Dispose agentBridge FIRST so in-flight browser tool calls abort cleanly before browserEngine tears down
     agentBridge?.dispose();
     browserEngine?.dispose();
@@ -331,12 +337,18 @@ function registerIpcHandlers() {
   });
   ipcMain.handle("workspace:pickFiles", async (_e, defaultPath?: string, title?: string) => {
     if (!mainWindow || mainWindow.isDestroyed()) return [];
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const owner = mainWindow;
+    const result = await dialog.showOpenDialog(owner, {
       title: title || "选择文件",
       defaultPath,
       properties: ["openFile", "multiSelections"],
     });
-    return result.canceled ? [] : result.filePaths;
+    if (result.canceled) return [];
+    await Promise.all(result.filePaths.map(async (file) => {
+      const canonical = await fs.promises.realpath(file).catch(() => null);
+      if (canonical && owner === mainWindow && !owner.isDestroyed()) selectedPreviewFiles.add(canonical);
+    }));
+    return result.filePaths;
   });
   ipcMain.handle("workspace:listDir", (_e, root: string, relPath?: string | null) =>
     listWorkspaceDir(root, relPath)
@@ -345,12 +357,22 @@ function registerIpcHandlers() {
     readWorkspaceFile(root, relPath, Boolean(agentBridge?.getConfig()?.fullAccess))
   );
   const pastedImagesDir = path.join(app.getPath("userData"), "zero-agent-data", "pasted-images");
+  const previewAccess = () => ({
+    allowOutsideRoot: Boolean(agentBridge?.getConfig()?.fullAccess),
+    allowedExtraDirs: [pastedImagesDir],
+    selectedFiles: selectedPreviewFiles,
+  });
+  ipcMain.handle("workspace:checkFiles", (_e, root: string, paths: string[]) =>
+    checkWorkspaceFiles(root, paths, previewAccess())
+  );
+  ipcMain.handle("workspace:findByName", (_e, root: string, name: string) =>
+    findWorkspaceFilesByName(root, name)
+  );
   ipcMain.handle(
     "workspace:previewFile",
     (_e, root: string, targetPath: string, options?: { line?: number; endLine?: number }) =>
       previewWorkspaceFile(root, targetPath, {
-        allowOutsideRoot: Boolean(agentBridge?.getConfig()?.fullAccess),
-        allowedExtraDirs: [pastedImagesDir],
+        ...previewAccess(),
         line: options?.line,
         endLine: options?.endLine,
       })
@@ -605,15 +627,17 @@ function registerIpcHandlers() {
     }
     return Promise.resolve();
   });
+  const resolveShellTarget = (root: string, targetPath: string) => {
+    const { allowOutsideRoot, allowedExtraDirs, selectedFiles } = previewAccess();
+    return resolvePreviewFilePath(root, targetPath, allowOutsideRoot, allowedExtraDirs, selectedFiles);
+  };
   ipcMain.handle("shell:openPath", async (_e, root: string, targetPath: string) => {
-    const allowOutsideRoot = Boolean(agentBridge?.getConfig()?.fullAccess);
-    const { targetCanon } = await resolvePreviewFilePath(root, targetPath, allowOutsideRoot, [pastedImagesDir]);
+    const { targetCanon } = await resolveShellTarget(root, targetPath);
     const errMsg = await shell.openPath(targetCanon);
     return { ok: !errMsg, error: errMsg || undefined };
   });
   ipcMain.handle("shell:showItemInFolder", async (_e, root: string, targetPath: string) => {
-    const allowOutsideRoot = Boolean(agentBridge?.getConfig()?.fullAccess);
-    const { targetCanon } = await resolvePreviewFilePath(root, targetPath, allowOutsideRoot, [pastedImagesDir]);
+    const { targetCanon } = await resolveShellTarget(root, targetPath);
     shell.showItemInFolder(targetCanon);
     return { ok: true };
   });

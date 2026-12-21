@@ -21,9 +21,7 @@ export interface DetectedFilePath {
   category: DetectedFileCategory;
 }
 
-export type PathTextSegment =
-  | { type: "text"; value: string }
-  | { type: "file"; file: DetectedFilePath };
+export type PathTextSegment = { type: "text"; value: string } | { type: "file"; file: DetectedFilePath };
 
 const EXTENSION_CATEGORY: Record<string, DetectedFileCategory> = {
   // Images
@@ -241,7 +239,7 @@ const AMBIGUOUS_BARE_TOKENS = new Set([
 
 export function getFileCategory(extOrName: string): DetectedFileCategory {
   const clean = extOrName.replace(/^\./, "").toLowerCase();
-  return EXTENSION_CATEGORY[clean] ?? "text";
+  return Object.hasOwn(EXTENSION_CATEGORY, clean) ? EXTENSION_CATEGORY[clean] : "text";
 }
 
 function extractLineRange(input: string): {
@@ -296,228 +294,167 @@ function getExtension(baseName: string): string {
   return baseName.slice(dot + 1).toLowerCase();
 }
 
-/**
- * Validate whether a candidate string (e.g. inline code span or link target)
- * represents a real local file path.
- */
+/** A Markdown destination is an encoded URL. A plain code span can name a file
+ * with a literal # or %, so do not decode it as an URL. */
 export function parseFilePathRef(
   rawInput: string,
-  options: { allowBareFilename?: boolean } = {}
+  options: { allowBareFilename?: boolean; markdownLink?: boolean } = {}
 ): DetectedFilePath | null {
-  const allowBareFilename = options.allowBareFilename ?? true;
-  const trimmed = rawInput.trim();
-  if (!trimmed || trimmed.length > 512) return null;
-  if (/[\r\n\t]/.test(trimmed)) return null;
-
-  // Exclude external URLs & email addresses
-  if (/^(https?:|ftp:|mailto:|ws:|wss:|data:|javascript:|vbscript:)/i.test(trimmed)) {
+  if (typeof rawInput !== "string") return null;
+  const raw = rawInput.trim();
+  if (!raw || raw.length > 4096 || /[\u0000-\u001f]/.test(raw)) return null;
+  let target = raw;
+  if (/^(["'`]).*\1$/.test(target)) target = target.slice(1, -1);
+  const fileUri = /^file:\//i.test(target);
+  if (fileUri) {
+    // Only local file URIs are valid. Do not reinterpret the host as a folder.
+    if (/^file:\/\/(?!localhost\/|\/)/i.test(target)) return null;
+    target = target.replace(/^file:(?:\/\/(?:localhost)?)?/i, "").replace(/^\/(?=[a-z]:[\\/])/i, "");
+  } else if (
+    /^\/\/|^\\\\|^[a-z][\w+.-]*:(?!\d+(?::\d+|-\d+)?$)/i.test(target) &&
+    !/^[a-z]:[\\/]/i.test(target)
+  ) {
     return null;
   }
-  if (/^[^\s/\\]+@[^\s/\\]+\.[A-Za-z]{2,}$/.test(trimmed)) {
-    return null;
-  }
 
-  // Handle file:// URI
-  let working = trimmed;
-  let isFileUri = false;
-  if (/^file:\/\//i.test(working)) {
-    isFileUri = true;
-    working = working.replace(/^file:\/\/localhost/i, "").replace(/^file:\/\//i, "");
-    if (/^\/[a-zA-Z]:[\\/]/.test(working)) {
-      working = working.slice(1);
-    }
-    if (working.includes("%")) {
-      try {
-        working = decodeURIComponent(working);
-      } catch {
-        // Keep raw if malformed
-      }
+  const isLink = options.markdownLink || fileUri;
+  // Preserve line anchors, discard other link fragments and cache-busting queries.
+  // Parse the suffix BEFORE decoding so a literal %23 in a name is not a fragment.
+  if (isLink) target = target.replace(/#(?!L\d+(?:-L?\d+)?$).*$/i, "").replace(/\?[^#]*/, "");
+  const { pathPart, line, endLine } = extractLineRange(target);
+  let cleaned = pathPart.trim();
+  if (isLink && cleaned.includes("%")) {
+    try {
+      cleaned = decodeURIComponent(cleaned);
+    } catch {
+      // An unescaped % in a filename is legal.
     }
   }
+  if (!cleaned || /[\u0000-\u001f]/.test(cleaned) || /[\\/]$/.test(cleaned)) return null;
+  if (/(?:^|[\\/])(?:\.{3,}|…)[\\/]/.test(cleaned)) return null;
+  if (!isLink) {
+    if (/[*?<>"|{}`^]|\$[\w({]|(?:^|\s)[;&!]|\[\w+-\w+\]/.test(cleaned)) return null;
+    // Shell snippets such as "cat result.md" and "node ./scripts/build.js"
+    // have a real extension but are never the name of the output file.
+    if (
+      /^(?:[-+]|(?:cat|cd|cp|mv|rm|ls|chmod|touch|mkdir|head|tail|less|more|grep|rg|find|echo|open|curl|wget|git|npm|npx|pnpm|yarn|node|deno|bun|bash|sh|zsh|python\d*(?:\.\d+)?|pip|java|go|ruby|cargo|read|write|edit|delete|source|import|from|export|sudo|docker)\s)/i.test(
+        cleaned
+      )
+    )
+      return null;
+    if (/(?:^|\s)(?:\w+=|--?\w)|\s(?:\.\.?|~)?\/|\s[\w.]+:\/\/|^[\d]+[.)]\s|^[^\\/]+：/.test(cleaned))
+      return null;
+    if (/^[^\s/\\]+@[^\s/\\]+\.[A-Za-z]{2,}$/.test(cleaned)) return null;
+  }
 
-  const { pathPart, line, endLine } = extractLineRange(working);
-  const cleaned = pathPart.trim();
-  if (!cleaned) return null;
-  // Directory-only paths ending with slash are not file previews
-  if (cleaned.endsWith("/") || cleaned.endsWith("\\")) return null;
-  // Reject shell flags, glob patterns, or code expressions
-  if (/[*?<>"|{}()[\];$&!~`^]/.test(cleaned.replace(/^~/, ""))) return null;
-
-  const hasPathSep =
-    cleaned.startsWith("/") ||
-    cleaned.startsWith("~/") ||
-    cleaned.startsWith("./") ||
-    cleaned.startsWith("../") ||
-    /^[A-Za-z]:[\\/]/.test(cleaned) ||
-    cleaned.includes("/") ||
-    cleaned.includes("\\");
-
-  if (!hasPathSep && !allowBareFilename) return null;
-
+  const hasPathSep = /[\\/]/.test(cleaned);
+  if (!hasPathSep && options.allowBareFilename === false) return null;
   const baseName = getBaseName(cleaned);
   if (!baseName || baseName === "." || baseName === "..") return null;
-
   const lowerBase = baseName.toLowerCase();
   const ext = getExtension(baseName);
-
-  // Reject ambiguous bare names like `console.log`, `next.js`, `res.json`, `process.env`
-  if (!hasPathSep && AMBIGUOUS_BARE_TOKENS.has(lowerBase)) {
-    return null;
-  }
-
-  // For paths without `file://`, require either a recognized file extension or a well-known extensionless filename
-  if (!isFileUri) {
-    const knownExt = Boolean(ext && EXTENSION_CATEGORY[ext]);
-    const knownSpecial =
-      KNOWN_EXTENSIONLESS_FILENAMES.has(lowerBase) || lowerBase.startsWith(".env.");
-
-    if (!knownExt && !knownSpecial) {
+  if (!isLink) {
+    if (!hasPathSep && AMBIGUOUS_BARE_TOKENS.has(lowerBase)) return null;
+    if (
+      !Object.hasOwn(EXTENSION_CATEGORY, ext) &&
+      !KNOWN_EXTENSIONLESS_FILENAMES.has(lowerBase) &&
+      !lowerBase.startsWith(".env.")
+    )
       return null;
-    }
-
-    // For relative paths with slashes (not starting with /, ~/, ./, ../, or Drive:\),
-    // guard against false positives like `foo/bar.com` (already excluded by knownExt) or `a/b`
-    if (hasPathSep && !cleaned.startsWith("/") && !cleaned.startsWith("~/") && !cleaned.startsWith("./") && !cleaned.startsWith("../") && !/^[A-Za-z]:[\\/]/.test(cleaned)) {
-      // Disallow leading dots-only or weird double slashes like `http://` remnants
-      if (cleaned.includes("://") || cleaned.startsWith(":")) return null;
-    }
+    if (cleaned.includes("://") || cleaned.startsWith(":")) return null;
   }
 
-  const category = ext ? getFileCategory(ext) : "text";
   return {
-    raw: trimmed,
+    raw,
     path: cleaned,
     ...(line !== undefined ? { line } : {}),
     ...(endLine !== undefined ? { endLine } : {}),
     extension: ext ? `.${ext}` : "",
-    category,
+    category: ext ? getFileCategory(ext) : "text",
   };
 }
 
-/**
- * Scanner regex used to tokenize plain prose into text + detected file paths.
- * Branch 1 & 2 match URLs and emails FIRST so they are preserved untouched as plain text.
- * Branch 3 matches `file://` URIs.
- * Branch 4 matches explicit absolute / home / Windows / dot-relative paths ending in an extension (+ optional :line / #Lline)
- *          or well-known extensionless dotfiles (Dockerfile, Makefile, .env, etc.), cleanly stopping before glued CJK prose.
- * Branch 5 matches multi-segment relative paths (`dir/sub/file.ext:10-20`).
- * Branch 6 matches bare filenames (`report.pdf`, `App.tsx:42`).
- */
+/** A document link is relative to its containing folder, not to the chat
+ * selected when the user later opens the link. Leave '..' for the filesystem. */
+export function relativeToDocument(filePath: string, baseDir?: string): string {
+  if (!baseDir || baseDir === "." || /^(?:[\\/]|~[\\/]|[a-z]:[\\/])/i.test(filePath)) return filePath;
+  return `${baseDir.replace(/[\\/]+$/, "")}/${filePath.replace(/^\.[\\/]/, "")}`;
+}
+
+/** Keep the scan bounded and anchored at a token boundary. Otherwise a long
+ * unbroken console log or data URL can be retried at every single byte. */
 const SEG_CHAR = String.raw`[^\s<>()[\]"'\x60,;:!?，。；：！？（）【】《》「」『』/\\]`;
 const LOC_SUFFIX = String.raw`(?::\d+(?:-\d+|:\d+)?|#L\d+(?:-L?\d+)?)?`;
-const END_BOUNDARY = String.raw`(?![A-Za-z0-9_.\\/-])`;
+const END_BOUNDARY = String.raw`(?![A-Za-z0-9_+\\/-]|\.[\w.])`;
 const SPECIAL_BASENAME = String.raw`(?:Dockerfile|Makefile|Gemfile|Procfile|Rakefile|LICENSE|README|CHANGELOG|\.gitignore|\.gitattributes|\.dockerignore|\.npmignore|\.editorconfig|\.env(?:\.[A-Za-z0-9_-]+)?)`;
+const FILENAME = String.raw`(?:${SEG_CHAR}+?\.[A-Za-z0-9]{1,10}|${SPECIAL_BASENAME})${LOC_SUFFIX}${END_BOUNDARY}`;
+const START_BOUNDARY = String.raw`(?<![A-Za-z0-9_@./\\:%$=+~*?}\]\-…])`;
+const ROOT = String.raw`(?:/|~/|\.\.?/|[A-Za-z]:[\\/])`;
 
 const SAFE_PROSE_REGEX = new RegExp(
   [
-    String.raw`(?<url>(?:https?|ftp|wss?|mailto|data):[^\s<>()[\]"'）】，。；：]+)`,
+    String.raw`(?<url>(?:https?|ftp|wss?|mailto|data|sandbox):[^\s<>"'）】，。；：]+)`,
     String.raw`(?<email>[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})`,
-    String.raw`(?<fileUri>file:\/\/[^\s<>()[\]"'）】，。；：]+)`,
-    String.raw`(?<explicitPath>(?:\/|~\/|\.\.?\/|[A-Za-z]:[\\/])(?:${SEG_CHAR}+[\\/])*?(?:${SEG_CHAR}+?\.[A-Za-z0-9]{1,10}${LOC_SUFFIX}${END_BOUNDARY}|${SPECIAL_BASENAME}${LOC_SUFFIX}${END_BOUNDARY}))`,
-    String.raw`(?<relPath>(?:[A-Za-z0-9_.-]+(?:[\\/]${SEG_CHAR}+)*?[\\/](?:${SEG_CHAR}+?\.[A-Za-z0-9]{1,10}${LOC_SUFFIX}${END_BOUNDARY}|${SPECIAL_BASENAME}${LOC_SUFFIX}${END_BOUNDARY})))`,
-    String.raw`(?<bareFile>[A-Za-z0-9_][A-Za-z0-9_.-]*\.[A-Za-z0-9]{1,10}${LOC_SUFFIX}${END_BOUNDARY})`,
-  ].join("|"),
-  "g"
+    String.raw`(?<fileUri>file:/[^\s<>"'）】，。；：]+)`,
+    // Quoted paths can contain spaces, brackets and characters which delimit prose.
+    String.raw`(?<quoted>"[^"\n]{1,4096}"|'[^'\n]{1,4096}'|“[^”\n]{1,4096}”|「[^」\n]{1,4096}」)`,
+    String.raw`(?<explicitPath>${ROOT}(?:${SEG_CHAR}+[\\/])*?${FILENAME})`,
+    String.raw`(?<relPath>(?:[\w.-]+|(?<!\p{Script=Han})[\p{Script=Han}\d_-]+)(?:[\\/]${SEG_CHAR}+)*?[\\/]${FILENAME})`,
+    // Paths starting with a folder may also contain spaces or parentheses.
+    String.raw`(?<spacedPath>(?:${ROOT}|[\w.-]+[\\/])[^\n<>"'\x60,;:!?，。；：！？【】《》「」『』]{1,512}?\.[A-Za-z0-9]{1,10}${LOC_SUFFIX}${END_BOUNDARY})`,
+    String.raw`(?<bareFile>(?:(?:[A-Za-z0-9_][\w.-]*|(?<!\p{Script=Han})[\p{Script=Han}\d_-]+)(?:[ ]?(?:\([^()\n]{1,120}\)|（[^（）\n]{1,120}）))?\.[A-Za-z0-9]{1,10}|\.(?:gitignore|gitattributes|dockerignore|npmignore|editorconfig|env(?:\.[\w-]+)?))${LOC_SUFFIX}${END_BOUNDARY})`,
+  ]
+    .map((pattern) => START_BOUNDARY + pattern)
+    .join("|"),
+  "giu"
 );
 
-const TRAILING_PUNCT_RE = /[.,;:!?'"）)】】》」』]+$/;
+const TRAILING_PUNCT_RE = /[.,;:!?'"）)】》」』]+$/;
 
-function trimTrailingPunctuation(token: string): { core: string; trailing: string } {
-  // Preserve trailing :line / #Lline; strip trailing sentence punctuation
-  let core = token;
-  let trailing = "";
-  while (core.length > 0) {
-    const m = core.match(TRAILING_PUNCT_RE);
-    if (!m) break;
-    trailing = m[0] + trailing;
-    core = core.slice(0, -m[0].length);
-  }
-  return { core, trailing };
-}
-
-/**
- * Split a plain text node (inside paragraphs, list items, table cells, blockquotes)
- * into alternating text and clickable detected file path segments.
- */
+/** Scan prose without truncating a mixed Chinese/English folder name to
+ * /file.ext, or treating trailing sentence punctuation as part of the path. */
 export function splitTextWithFilePaths(text: string): PathTextSegment[] {
-  if (!text || text.length < 3) {
-    return [{ type: "text", value: text }];
-  }
-
+  if (!text || text.length < 3) return [{ type: "text", value: text }];
   const segments: PathTextSegment[] = [];
   let lastIndex = 0;
 
   SAFE_PROSE_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null;
-
-  const pushText = (val: string) => {
-    if (!val) return;
-    const prev = segments[segments.length - 1];
-    if (prev && prev.type === "text") {
-      prev.value += val;
-    } else {
-      segments.push({ type: "text", value: val });
-    }
-  };
-
   while ((match = SAFE_PROSE_REGEX.exec(text)) !== null) {
-    const full = match[0];
-    const start = match.index;
-    const end = start + full.length;
     const groups = match.groups || {};
-
-    // Skip URLs and emails as plain text
-    if (groups.url || groups.email) {
-      pushText(text.slice(lastIndex, end));
-      lastIndex = end;
-      continue;
+    // CommonMark leaves links with unescaped spaces as plain text. Skip the
+    // label even in that case, so only the destination becomes a file chip.
+    if (groups.url || groups.email || text.startsWith("](", SAFE_PROSE_REGEX.lastIndex)) continue;
+    let start = match.index;
+    let core = match[0];
+    if (groups.quoted) {
+      core = core.slice(1, -1);
+      start++;
+    } else {
+      if (groups.bareFile && text[SAFE_PROSE_REGEX.lastIndex] === "(") continue;
+      if (groups.fileUri) core = core.replace(TRAILING_PUNCT_RE, "");
+      // In "例如/Users/name/..." a prose prefix can look like a folder.
+      const glued =
+        core.match(
+          /^[\p{Script=Han}]+(?=\/(?:Users|home|tmp|var|etc|private|Volumes|mnt|opt|usr|root)\/)/u
+        ) ??
+        core.match(
+          /^(?:(?:已经|这次|请|已|另)?(?:查看|生成|更新|输出|写入|保存|参考|详见|参见|请见|见|和|与|以及|还有|另见))(?=\p{Script=Han})/u
+        );
+      if (glued) {
+        start += glued[0].length;
+        core = core.slice(glued[0].length);
+      }
     }
-
-    // Check preceding character boundary to avoid slicing identifiers/URLs/paths in half
-    const prevChar = start > 0 ? text[start - 1] : "";
-    if (groups.explicitPath && /[A-Za-z0-9_.:/-]/.test(prevChar)) {
-      pushText(text.slice(lastIndex, end));
-      lastIndex = end;
-      continue;
-    }
-    if ((groups.relPath || groups.bareFile) && /[A-Za-z0-9_@./\\:-]/.test(prevChar)) {
-      pushText(text.slice(lastIndex, end));
-      lastIndex = end;
-      continue;
-    }
-
-    const { core, trailing } = trimTrailingPunctuation(full);
-    const nextChar = text[end - trailing.length] || "";
-
-    // Reject method invocations like `console.log(` or `res.json(`
-    if (groups.bareFile && nextChar === "(") {
-      pushText(text.slice(lastIndex, end));
-      lastIndex = end;
-      continue;
-    }
-
     const parsed = parseFilePathRef(core, { allowBareFilename: true });
-    if (!parsed) {
-      pushText(text.slice(lastIndex, end));
-      lastIndex = end;
-      continue;
-    }
-
-    if (start > lastIndex) {
-      pushText(text.slice(lastIndex, start));
-    }
+    if (!parsed) continue;
+    if (start > lastIndex) segments.push({ type: "text", value: text.slice(lastIndex, start) });
     segments.push({ type: "file", file: parsed });
-    if (trailing) {
-      pushText(trailing);
-    }
-    lastIndex = end;
+    lastIndex = start + core.length;
   }
 
-  if (lastIndex < text.length) {
-    pushText(text.slice(lastIndex));
-  }
-
-  return segments.length > 0 ? segments : [{ type: "text", value: text }];
+  if (lastIndex < text.length) segments.push({ type: "text", value: text.slice(lastIndex) });
+  return segments;
 }
 
 /** Format a compact display label for a file chip inside conversation prose */

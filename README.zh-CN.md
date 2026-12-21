@@ -22,6 +22,9 @@
 
 ## 核心特性
 
+- **上下文压缩** — 在「设置 → 上下文与约束」中设置默认窗口及触发比例，或直接填写当前模型的触发 token 数来调整共用比例。单独设置过窗口的模型使用自己的窗口。点击顶栏「上下文」查看当前用量与触发值，旁边的「累计」统计整个会话的计费用量。模型明确报告上下文超限时会单独标记应急压缩。
+- **会话产物** — 右侧卡片汇总当前会话及子任务的文档和文件。点击文档可读正文、查看源码或复制，点击文件在独立预览页打开。悬停在已完成的回复上可选择「保存为产物」。文档和已保存的回复保存在本机会话中，文件预览读取磁盘上的当前版本。
+- **图文输入** — 选择支持图片的模型后，按 `⌘V` 或 `Ctrl+V` 粘贴截图，也可以拖入图片或点击「添加图片」。输入框上方会立即显示缩略图，点击可放大，点 × 可移除。支持单独发图、图文混发、排队和插队。每条消息最多 8 张，每张最多 10 MB。模型请求最多携带 8 张图片，优先保留本次提交的图片。
 - **尾部锚定固定上下文 + ~99% KV Cache 命中率** — 传统 Agent 把会动态变化的计划塞在开头 `systemPrompt`，在 200K+ 长会话中既容易被距离衰减稀释注意力，又会在每次更新 Plan 时打穿整条前缀缓存。Zero 将开头缩减为 13 token 绝对静态身份声明 + 纯追加历史前缀，每轮 Loop 将 5+1 永不压缩的核心模块**临时锚定拼接在序列最尾部**（*硬性约束*、*用户原始问题*、*当前执行 Plan*、*渐进式 Skill*、*MCP 目录* + *核心 Tools*），达到阈值（最高 **1M tokens**）时仅压缩中间工作历史。
 - **输入排队发送 & 运行中插队上下文串联** — Agent 运行期间可随时继续输入：按 `Enter` 自动加入当前会话的 FIFO 待发队列（支持一键**插队 / 编辑 / 删除**，任务结束后自动顺次发送）；按 `⌘↵` 或点击**「插队」**可直接将新指令在协议安全边界注入正在运行的 Loop，自动串联历史上下文并同步钉入尾部 `<pinned_core_context>`，由 Agent 自主决定继续调整、替换或清空当前 Plan。
 - **无步数上限自主循环 + Agent 主导计划演进 + 底部 Plan 精确同步** — 不硬性截断步数；新轮次与插队期间保留现有计划交由 Agent 自主决策方向（`plan.set` / `update` / `add` / `remove` / `clear`），结合引擎级 **Plan Completion Gate** 与底部常驻「当前目标」栏，精确区分运行中/已暂停/已完成/跳过/失败状态，彻底杜绝状态失真或假转圈。
@@ -52,7 +55,7 @@ flowchart LR
     Bridge["AgentBridge (IPC 调度层)"]
     Loop["AgentLoopEngine\n自主循环与子 Agent 引擎"]
     Ctx["ContextManager\n尾部锚定核心模块\n+ LLM 智能压缩"]
-    Tools["10 大核心工具 + 原生 MCP 调度"]
+    Tools["11 大核心工具 + 原生 MCP 调度"]
     Tasks["TaskManager\n20 分钟巡检与异步回调"]
     Store["SessionStore · SkillStore · ConfigStore"]
     Browser["BrowserEngine\npersist:zero-browser\nWebView ⇄ Headless 共享会话"]
@@ -126,12 +129,13 @@ Zero 通过将每次请求拆分为 **「绝对不变的缓存前缀」+「每�
 | **尾部 · 模块 6** | 核心调度能力 + 在途并发任务态 | 永不压缩 | 约 80 tokens 极简并发/多 Agent 调度提示（按权限裁剪）+ 运行中命令/子 Agent 实时快照，防止长链路单线程惯性与重复派发 |
 | **尾部 · 条件加载** | Skill 编写协议 / Loop 推进提示 | 临时按需 | 仅在新增 Skill、断点恢复、多步未建 Plan 时动态拼接 |
 
-### 内置核心工具（10 个）
+### 内置核心工具（11 个）
 
 | 工具名 | 能力说明 |
 | --- | --- |
 | `browser` | 完整操控内置 Chromium（`navigate`、`snapshot`、`click`、`type`、`scroll`、`evaluate`、`screenshot`、`cookies`、`network`、`console` 及 WebView/Headless 标签页管理） |
 | `fs` | 文件读写与检索（`list`、`read`、`write`、`edit`、`search`、`mkdir`、`delete`） |
+| `artifact` | 在会话内创建或更新计划、报告、说明文档和代码，单篇正文最多 512 KiB |
 | `exec` | 进程组托管的命令执行，支持流式输出、后台运行与 20 分钟巡检回调 |
 | `computer` | 本机系统操作（系统信息、剪贴板读写、应用切换/启动、系统通知、截屏、按键） |
 | `plan` | 动态维护执行计划（`set`、单条/批量 `update`、`add`、`remove`、`clear`），配合 Plan Completion Gate 防止跳步提前结束 |
@@ -206,7 +210,7 @@ zero/
 │   └── agent/
 │       ├── agentLoop.ts        # 自主循环引擎、快照恢复与子 Agent 调度
 │       ├── contextManager.ts   # 核心上下文编译、Token 估算与 LLM 摘要压缩
-│       ├── coreTools.ts        # 10 大精简核心工具与原生 MCP 分发器
+│       ├── coreTools.ts        # 11 大精简核心工具与原生 MCP 分发器
 │       ├── llmClient.ts        # 多协议流式模型客户端与思考模式适配
 │       ├── mcpManager.ts       # Streamable HTTP / SSE / Stdio MCP 客户端
 │       ├── taskManager.ts      # 长任务追踪、20 分钟巡检与会话回调

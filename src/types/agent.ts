@@ -5,6 +5,7 @@ export type AgentMode = "planning" | "fast" | "auto";
 export type RuntimeAdapterId = "electron-ipc-bridge";
 
 export type SidePaneTab =
+  | "preview"
   | "commands"
   | "subagents"
   | "changes"
@@ -18,12 +19,14 @@ export type SidePaneTabKind = SidePaneTab | "launcher";
 export interface SidePaneTabItem {
   id: string;
   kind: SidePaneTabKind;
-  /** Optional custom tab label (e.g. specific subagent title); falls back to module name */
+  /** Optional custom tab label (e.g. specific subagent title or preview filename); falls back to module name */
   title?: string;
   subagentId?: string;
   commandTaskId?: string;
   filePath?: string;
-  artifactId?: string;
+  previewTarget?: FilePreviewTarget;
+  /** Restore the originating page when closing a file preview. */
+  returnTabId?: string;
 }
 
 export interface WorkspaceInfo {
@@ -136,6 +139,12 @@ export interface FilePreviewPayload {
   archiveEntries?: FilePreviewArchiveEntry[];
   hexPreview?: string;
   oversizedReason?: string;
+}
+
+export interface FileCheck {
+  path: string;
+  status: "ready" | "missing" | "directory" | "denied" | "outside" | "broken" | "workspace" | "invalid" | "error";
+  absolutePath?: string;
 }
 
 export interface FilePreviewTarget {
@@ -269,6 +278,7 @@ export interface AssistantMessage {
 export type TimelineMessage = UserMessage | AssistantMessage;
 
 export interface ArtifactDocument {
+  sourceLabel?: string;
   id: string;
   conversationId: string;
   title: string;
@@ -529,6 +539,8 @@ export interface FetchModelsResult {
 }
 
 export interface AgentConfig {
+  /** Monotonic IPC snapshot order within this process, never persisted. */
+  revision?: number;
   providers: ProviderConfig[];
   activeProviderId: string | null;
   activeModelId: string | null;
@@ -575,6 +587,8 @@ export interface ContextBreakdown {
   estimatedTotalTokens?: number;
   totalTokens: number;
   tokenSource?: "api" | "estimated";
+  /** The API measurement used to project a different outgoing prompt. */
+  calibratedFromTokens?: number;
   contextWindowTokens: number;
   compactionThreshold?: number;
   compactionTriggerTokens?: number;

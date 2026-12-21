@@ -1,37 +1,25 @@
+import { compactionPercent, computeCompactionTriggerTokens } from "../../shared/compaction";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   AtSign,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Code2,
-  Copy,
-  ExternalLink,
   Eye,
-  File,
-  FileArchive,
   FileCode2,
-  FileJson,
-  FileSpreadsheet,
-  FileText,
-  Film,
   Folder,
   FolderOpen,
   GitBranch,
   GitCompareArrows,
   Globe,
-  Image as ImageIcon,
   Loader2,
   Maximize2,
-  Music,
   Package,
   PanelRightClose,
   Plug,
   Plus,
-  Presentation,
   RefreshCw,
   Search,
   SlidersHorizontal,
@@ -40,12 +28,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import {
-  browserBridge,
-  openPathWithSystem,
-  previewWorkspaceFile,
-  revealPathInFolder,
-} from "../services/desktopBridge";
+import { parseFilePathRef } from "../utils/filePathDetector";
+import { usePreviewSearch } from "../store/usePreviewSearch";
+import { browserBridge } from "../services/desktopBridge";
 import {
   commandHistory,
   conversationCommands,
@@ -53,23 +38,23 @@ import {
   isSubagentWaitingApproval,
   resolveRootConversationId,
 } from "../store/conversationActivity";
-import { collectSessionArtifacts, type SessionArtifactItem } from "../store/sessionArtifacts";
+import { fileIssue, fileIssueLabel, useCurrentSessionFiles } from "../store/useSessionFiles";
 import { useAppStore, useI18n } from "../store/useAppStore";
 import type {
   FileEntry,
-  FilePreviewPayload,
   SidePaneTab,
   SidePaneTabItem,
   SubagentViewState,
 } from "../types/agent";
-import type { DetectedFileCategory } from "../utils/filePathDetector";
 import { BrowserPane } from "./BrowserPane";
-import { FilePreviewBody } from "./FilePreviewBody";
-import { MarkdownRenderer } from "./MarkdownRenderer";
+import { ArtifactsTab } from "./SessionFiles";
+import { isImageFilePath } from "./AttachmentThumbnail";
 import { PinnedGoalDock } from "./PinnedGoalDock";
+import { PreviewSidePane } from "./PreviewSidePane";
 import { AssistantBlockRenderer } from "./TimelineBlocks";
 
 const TAB_ICONS: Record<SidePaneTab, React.FC<{ className?: string }>> = {
+  preview: Eye,
   commands: Terminal,
   subagents: GitBranch,
   changes: GitCompareArrows,
@@ -471,554 +456,124 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
   );
 };
 
-function getArtifactCatIcon(cat: DetectedFileCategory) {
-  switch (cat) {
-    case "image":
-      return ImageIcon;
-    case "spreadsheet":
-      return FileSpreadsheet;
-    case "data":
-      return FileJson;
-    case "archive":
-      return FileArchive;
-    case "audio":
-      return Music;
-    case "video":
-      return Film;
-    case "presentation":
-      return Presentation;
-    case "pdf":
-    case "document":
-    case "markdown":
-      return FileText;
-    case "code":
-      return FileCode2;
-    default:
-      return File;
-  }
-}
-
-const ArtifactsTab: React.FC = () => {
+function DirectoryStatus({ path }: { path: string }) {
+  const error = useAppStore((s) => s.directoryErrors[path]);
+  const entries = useAppStore((s) => s.dirCache[path]);
+  const loadDir = useAppStore((s) => s.loadDir);
+  const zh = useAppStore((s) => s.locale === "zh-CN");
   const t = useI18n();
-  const locale = useAppStore((s) => s.locale);
-  const isZh = locale === "zh-CN";
-  const conversations = useAppStore((s) => s.conversations);
-  const activeConversationId = useAppStore((s) => s.activeConversationId);
-  const diffsByConversation = useAppStore((s) => s.diffsByConversation);
-  const subagentsById = useAppStore((s) => s.subagentsById);
-  const workspacePath = useAppStore((s) => s.workspace.path);
-  const artifacts = useAppStore((s) => s.artifacts);
-  const activeArtifactId = useAppStore((s) => s.activeArtifactId);
-  const openArtifact = useAppStore((s) => s.openArtifact);
-  const openFilePreview = useAppStore((s) => s.openFilePreview);
-  const addAttachment = useAppStore((s) => s.addAttachment);
-  const approveArtifactFeedback = useAppStore((s) => s.approveArtifactFeedback);
-
-  const [rawView, setRawView] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [filterKind, setFilterKind] = useState<"all" | "media" | "docs" | "data" | "code">("all");
-  const [filePreview, setFilePreview] = useState<FilePreviewPayload | null>(null);
-  const [loadingPreview, setLoadingPreview] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-  const [reloadSeq, setReloadSeq] = useState(0);
-  const chipStripRef = useHorizontalWheelScroll();
-
-  const activeConv = useMemo(
-    () => conversations.find((c) => c.id === activeConversationId),
-    [conversations, activeConversationId]
-  );
-  const effectiveRoot = activeConv?.workspacePath || workspacePath;
-  const diffs = diffsByConversation[activeConversationId] ?? [];
-
-  const allItems = useMemo(
-    () =>
-      collectSessionArtifacts({
-        conversation: activeConv,
-        diffs,
-        subagentsById,
-        artifacts,
-        workspacePath: effectiveRoot,
-      }),
-    [activeConv, diffs, subagentsById, artifacts, effectiveRoot]
-  );
-
-  useEffect(() => {
-    setFilterKind("all");
-  }, [activeConversationId]);
-
-  const categoryCounts = useMemo(() => {
-    let media = 0;
-    let docs = 0;
-    let data = 0;
-    let code = 0;
-    for (const item of allItems) {
-      if (item.category === "image" || item.category === "audio" || item.category === "video") {
-        media++;
-      } else if (
-        item.category === "markdown" ||
-        item.category === "pdf" ||
-        item.category === "document" ||
-        item.category === "presentation" ||
-        item.category === "text"
-      ) {
-        docs++;
-      } else if (
-        item.category === "spreadsheet" ||
-        item.category === "data" ||
-        item.category === "archive"
-      ) {
-        data++;
-      } else {
-        code++;
-      }
-    }
-    return { media, docs, data, code };
-  }, [allItems]);
-
-  const availableFilters = useMemo(() => {
-    const opts: Array<{ key: "all" | "media" | "docs" | "data" | "code"; label: string; count: number }> = [
-      { key: "all", label: isZh ? "全部" : "All", count: allItems.length },
-    ];
-    if (categoryCounts.media > 0) opts.push({ key: "media", label: isZh ? "图片/媒体" : "Media", count: categoryCounts.media });
-    if (categoryCounts.docs > 0) opts.push({ key: "docs", label: isZh ? "文档/报告" : "Docs", count: categoryCounts.docs });
-    if (categoryCounts.data > 0) opts.push({ key: "data", label: isZh ? "表格/数据" : "Data", count: categoryCounts.data });
-    if (categoryCounts.code > 0) opts.push({ key: "code", label: isZh ? "代码" : "Code", count: categoryCounts.code });
-    return opts;
-  }, [allItems.length, categoryCounts, isZh]);
-
-  const filteredItems = useMemo(() => {
-    if (filterKind === "all") return allItems;
-    return allItems.filter((item) => {
-      if (filterKind === "media") {
-        return item.category === "image" || item.category === "audio" || item.category === "video";
-      }
-      if (filterKind === "docs") {
-        return (
-          item.category === "markdown" ||
-          item.category === "pdf" ||
-          item.category === "document" ||
-          item.category === "presentation" ||
-          item.category === "text"
-        );
-      }
-      if (filterKind === "data") {
-        return item.category === "spreadsheet" || item.category === "data" || item.category === "archive";
-      }
-      return item.category === "code";
-    });
-  }, [allItems, filterKind]);
-
-  const activeItem: SessionArtifactItem | null = useMemo(() => {
-    const pool = filteredItems.length > 0 ? filteredItems : allItems;
-    if (activeArtifactId) {
-      const exact = pool.find(
-        (it) => it.id === activeArtifactId || it.artifactId === activeArtifactId
-      );
-      if (exact) return exact;
-    }
-    return pool[0] ?? null;
-  }, [activeArtifactId, filteredItems, allItems]);
-
-  const backingDoc =
-    activeItem?.artifactId ? (artifacts[activeItem.artifactId] ?? null) : null;
-
-  useEffect(() => {
-    if (!activeItem?.filePath || backingDoc) {
-      setFilePreview(null);
-      setLoadingPreview(false);
-      setPreviewError(null);
-      return;
-    }
-    let cancelled = false;
-    setLoadingPreview(true);
-    setPreviewError(null);
-    setFilePreview(null);
-
-    void previewWorkspaceFile(effectiveRoot, activeItem.filePath)
-      .then((res) => {
-        if (!cancelled) {
-          setFilePreview(res);
-          setLoadingPreview(false);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setPreviewError(err instanceof Error ? err.message : String(err));
-          setLoadingPreview(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [activeItem?.filePath, backingDoc, effectiveRoot, reloadSeq]);
-
-  if (allItems.length === 0 || !activeItem) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center px-6 text-center text-[var(--text-muted)]">
-        <Package className="mb-2.5 h-8 w-8 opacity-40" />
-        <p className="text-[13px] font-medium text-[var(--text-secondary)]">
-          {t.sidePane.artifacts.emptyTitle}
-        </p>
-        <p className="mt-1 text-[12px]">
-          {isZh
-            ? "当前会话生成或修改的文件、图片、报告、表格与文档产物会自动汇总在此，支持直接预览。"
-            : t.sidePane.artifacts.emptyDesc}
-        </p>
-      </div>
-    );
-  }
-
-  const handleCopy = async () => {
-    try {
-      const toCopy = backingDoc
-        ? backingDoc.content
-        : filePreview?.absolutePath || activeItem.filePath || activeItem.name;
-      await navigator.clipboard.writeText(toCopy);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1400);
-    } catch {
-      // ignore clipboard denial
-    }
-  };
-
-  const sourceTag =
-    activeItem.source === "document"
-      ? isZh
-        ? "文档"
-        : "Doc"
-      : activeItem.source === "created"
-        ? isZh
-          ? "新建"
-          : "Created"
-        : activeItem.source === "screenshot"
-          ? isZh
-            ? "截图"
-            : "Screenshot"
-          : activeItem.source === "edited"
-            ? isZh
-              ? "修改"
-              : "Edited"
-            : isZh
-              ? "输出产物"
-              : "Output";
-
+  const reason = error && fileIssue(error);
   return (
-    <div className="flex h-full flex-col">
-      {/* Artifact Switcher Strip (wheel-scrollable) */}
-      <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-2.5 py-2">
-        <div className="flex items-center justify-between gap-2">
-          <div
-            ref={chipStripRef}
-            className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+    <div className="flex items-center gap-2 px-3 py-3 text-xs text-[var(--text-muted)]">
+      {reason ? (
+        <>
+          <span role="alert">
+            {reason === "missing"
+              ? zh
+                ? "目录不存在或已移走"
+                : "Folder no longer exists"
+              : reason === "denied" || reason === "outside"
+                ? fileIssueLabel(reason, zh)
+                : zh
+                  ? "无法读取目录"
+                  : "Unable to read folder"}
+          </span>
+          <button
+            type="button"
+            onClick={() => void loadDir(path)}
+            className="shrink-0 rounded bg-[var(--bg-subtle)] px-2 py-1 hover:bg-[var(--bg-hover)]"
           >
-            {filteredItems.map((item) => {
-              const Icon = getArtifactCatIcon(item.category);
-              const selected = item.id === activeItem.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => openArtifact(item.id)}
-                  title={item.filePath || item.name}
-                  className={`inline-flex max-w-[180px] shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 font-mono text-[11px] transition ${
-                    selected
-                      ? "border-[var(--border-focus)] bg-[var(--bg-active)] font-medium text-[var(--accent-text)]"
-                      : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  <Icon className="h-3 w-3 shrink-0 opacity-80" />
-                  <span className="truncate">{item.name}</span>
-                </button>
-              );
-            })}
-          </div>
-          <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
-            {filteredItems.length}/{allItems.length}
-          </span>
-        </div>
-
-        {/* Category Filter Pills when session spans 2+ artifact categories */}
-        {availableFilters.length > 2 && (
-          <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[10.5px]">
-            {availableFilters.map((f) => (
-              <button
-                key={f.key}
-                type="button"
-                onClick={() => setFilterKind(f.key)}
-                className={`rounded-md px-1.5 py-0.5 transition ${
-                  filterKind === f.key
-                    ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
-                    : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
-                }`}
-              >
-                {f.label} ({f.count})
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Active Artifact Metadata & Quick Actions Bar */}
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/40 px-3 py-1.5">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-            {sourceTag}
-          </span>
-          <span
-            className="min-w-0 truncate font-mono text-[11.5px] text-[var(--text-primary)]"
-            title={activeItem.filePath || activeItem.name}
-          >
-            {activeItem.filePath || activeItem.name}
-          </span>
-          {activeItem.sourceLabel && (
-            <span className="hidden shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] xl:inline">
-              {activeItem.sourceLabel}
-            </span>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1">
-          {backingDoc ? (
-            <>
-              <button
-                type="button"
-                onClick={() => setRawView((v) => !v)}
-                title={rawView ? t.sidePane.artifacts.renderedPreview : t.sidePane.artifacts.rawMarkdown}
-                className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                {rawView ? <Eye className="h-3.5 w-3.5" /> : <Code2 className="h-3.5 w-3.5" />}
-              </button>
-              <button
-                type="button"
-                onClick={handleCopy}
-                title={t.sidePane.artifacts.copyMarkdown}
-                className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-              </button>
-            </>
-          ) : (
-            activeItem.filePath && (
-              <>
-                <button
-                  type="button"
-                  onClick={() =>
-                    openFilePreview({
-                      path: activeItem.filePath!,
-                      workspacePath: effectiveRoot,
-                    })
-                  }
-                  title={isZh ? "放大弹窗预览" : "Expand preview"}
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <Maximize2 className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    addAttachment({
-                      id: `att-${activeItem.filePath}`,
-                      name: activeItem.name,
-                      path: activeItem.filePath!,
-                      kind: activeItem.category === "image" ? "image" : "file",
-                    })
-                  }
-                  title={isZh ? "引用到输入框 (@)" : "Attach to composer"}
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <AtSign className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void revealPathInFolder(
-                      effectiveRoot,
-                      filePreview?.absolutePath || activeItem.filePath!
-                    )
-                  }
-                  title={isZh ? "在访达中显示" : "Reveal in Finder"}
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void openPathWithSystem(
-                      effectiveRoot,
-                      filePreview?.absolutePath || activeItem.filePath!
-                    )
-                  }
-                  title={isZh ? "用系统默认应用打开" : "Open with Default App"}
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCopy}
-                  title={isZh ? "复制路径" : "Copy path"}
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setReloadSeq((n) => n + 1)}
-                  title={isZh ? "刷新预览" : "Refresh"}
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                </button>
-              </>
-            )
-          )}
-        </div>
-      </div>
-
-      {/* Feedback Banner for In-Memory ArtifactDocuments */}
-      {backingDoc?.requestFeedback && (
-        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--accent-soft)]/60 px-3.5 py-2 text-[12px]">
-          <span className="text-[var(--text-secondary)]">
-            {backingDoc.feedbackStatus === "approved"
-              ? t.sidePane.artifacts.planApproved
-              : t.sidePane.artifacts.reviewBeforeExec}
-          </span>
-          {backingDoc.feedbackStatus === "approved" ? (
-            <span className="inline-flex shrink-0 items-center gap-1 font-medium text-emerald-400">
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              {t.sidePane.artifacts.approved}
-            </span>
-          ) : (
-            <button
-              type="button"
-              onClick={() => approveArtifactFeedback(backingDoc.id)}
-              className="shrink-0 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-fg)] transition hover:opacity-90"
-            >
-              {t.sidePane.artifacts.proceed}
-            </button>
-          )}
-        </div>
+            {zh ? "重试" : "Retry"}
+          </button>
+        </>
+      ) : entries ? (
+        t.sidePane.files.emptyDir
+      ) : zh ? (
+        "正在读取目录…"
+      ) : (
+        "Loading folder…"
       )}
-
-      {/* Rich Content Viewer */}
-      <div className="min-h-0 flex-1 overflow-hidden">
-        {backingDoc ? (
-          <div className="h-full overflow-y-auto px-5 py-4">
-            {rawView ? (
-              <pre className="font-mono text-[12px] leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap">
-                {backingDoc.content}
-              </pre>
-            ) : (
-              <MarkdownRenderer content={backingDoc.content} />
-            )}
-          </div>
-        ) : loadingPreview ? (
-          <div className="flex h-full items-center justify-center gap-2 text-[12.5px] text-[var(--text-muted)]">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            <span>{isZh ? "正在读取并解析产物…" : "Loading and parsing artifact…"}</span>
-          </div>
-        ) : previewError ? (
-          <div className="flex h-full flex-col items-center justify-center gap-2.5 p-6 text-center">
-            <AlertTriangle className="h-6 w-6 text-amber-400 opacity-80" />
-            <div className="max-w-sm space-y-1">
-              <p className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                {isZh ? "无法读取该产物文件" : "Unable to load artifact file"}
-              </p>
-              <p className="break-all font-mono text-[11px] text-[var(--text-muted)]">
-                {activeItem.filePath}
-              </p>
-              <p className="text-[11.5px] text-rose-400">{previewError}</p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setReloadSeq((n) => n + 1)}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-[11.5px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              {isZh ? "重试加载" : "Retry"}
-            </button>
-          </div>
-        ) : filePreview ? (
-          <FilePreviewBody
-            payload={filePreview}
-            workspaceRoot={effectiveRoot}
-            isZh={isZh}
-            compact
-            renderMarkdown={(md) => <MarkdownRenderer content={md} />}
-          />
-        ) : null}
-      </div>
     </div>
   );
-};
+}
 
 const FileTreeNode: React.FC<{ entry: FileEntry; depth: number }> = ({ entry, depth }) => {
   const t = useI18n();
   const expandedDirs = useAppStore((s) => s.expandedDirs);
   const dirCache = useAppStore((s) => s.dirCache);
   const toggleDir = useAppStore((s) => s.toggleDir);
-  const openFileInPane = useAppStore((s) => s.openFileInPane);
-  const selectedFilePath = useAppStore((s) => s.selectedFilePath);
+  const openFilePreview = useAppStore((s) => s.openFilePreview);
+  const root = useAppStore((s) => s.workspace.path);
   const addAttachment = useAppStore((s) => s.addAttachment);
 
   const isExpanded = !!expandedDirs[entry.path];
   const children = dirCache[entry.path] ?? [];
-  const isSelected = selectedFilePath === entry.path;
+
+  const attach = async () => {
+    const { activeConversationId } = useAppStore.getState();
+    const checked = await window.zeroDesktop?.workspace.checkFiles(root, [entry.path]).catch(() => []);
+    if (useAppStore.getState().activeConversationId !== activeConversationId) return;
+    if (checked?.[0]?.status !== "ready") {
+      openFilePreview({ path: entry.path, workspacePath: root });
+      return;
+    }
+    addAttachment(
+      {
+        id: "att-" + entry.path,
+        name: entry.name,
+        path: entry.path,
+        kind: isImageFilePath(entry.path) ? "image" : "file",
+      },
+      activeConversationId
+    );
+  };
 
   return (
     <div>
       <div
         style={{ paddingLeft: `${depth * 14 + 8}px` }}
-        onClick={() => {
-          if (entry.isDir) {
-            void toggleDir(entry.path);
-          } else {
-            void openFileInPane(entry.path);
-          }
-        }}
-        className={`group flex cursor-pointer items-center justify-between rounded-md py-1 pr-2 text-[12.5px] transition ${
-          isSelected
-            ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
-            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        }`}
+        className="group flex items-center justify-between rounded-md py-1 pr-2 text-[12.5px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
       >
-        <div className="flex min-w-0 items-center gap-1.5">
-          {entry.isDir ? (
-            <>
-              {isExpanded ? (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-60" />
-              )}
-              {isExpanded ? (
-                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-              ) : (
-                <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-              )}
-            </>
-          ) : (
-            <>
-              <span className="w-3.5 shrink-0" />
-              <FileCode2 className="h-3.5 w-3.5 shrink-0 opacity-65" />
-            </>
-          )}
-          <span className="truncate">{entry.name}</span>
-        </div>
+        <button
+          type="button"
+          title={entry.path}
+          aria-expanded={entry.isDir ? isExpanded : undefined}
+          onClick={() =>
+            entry.isDir
+              ? void toggleDir(entry.path)
+              : openFilePreview({ path: entry.path, workspacePath: root })
+          }
+          className="flex min-w-0 flex-1 items-center text-left"
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            {entry.isDir ? (
+              <>
+                {isExpanded ? (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                )}
+                {isExpanded ? (
+                  <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+                ) : (
+                  <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                )}
+              </>
+            ) : (
+              <>
+                <span className="w-3.5 shrink-0" />
+                <FileCode2 className="h-3.5 w-3.5 shrink-0 opacity-65" />
+              </>
+            )}
+            <span className="truncate">{entry.name}</span>
+          </div>
+        </button>
 
         {!entry.isDir && (
           <button
             type="button"
             title={t.sidePane.files.attachToComposer}
-            onClick={(e) => {
-              e.stopPropagation();
-              addAttachment({
-                id: `att-${entry.path}`,
-                name: entry.name,
-                path: entry.path,
-                kind: "file",
-              });
-            }}
+            onClick={attach}
             className="rounded p-0.5 text-[var(--text-muted)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--bg-subtle)] hover:text-[var(--accent-text)]"
           >
             <AtSign className="h-3 w-3" />
@@ -1028,6 +583,7 @@ const FileTreeNode: React.FC<{ entry: FileEntry; depth: number }> = ({ entry, de
 
       {entry.isDir && isExpanded && (
         <div>
+          {!children.length && <DirectoryStatus path={entry.path} />}
           {children.map((child) => (
             <FileTreeNode key={child.path} entry={child} depth={depth + 1} />
           ))}
@@ -1039,151 +595,50 @@ const FileTreeNode: React.FC<{ entry: FileEntry; depth: number }> = ({ entry, de
 
 const FilesTab: React.FC = () => {
   const t = useI18n();
-  const locale = useAppStore((s) => s.locale);
-  const isZh = locale === "zh-CN";
   const workspace = useAppStore((s) => s.workspace);
-  const dirCache = useAppStore((s) => s.dirCache);
-  const refreshWorkspace = useAppStore((s) => s.refreshWorkspace);
-  const selectedFilePath = useAppStore((s) => s.selectedFilePath);
-  const selectedFileContent = useAppStore((s) => s.selectedFileContent);
-  const selectedFilePreview = useAppStore((s) => s.selectedFilePreview);
-  const loadingFile = useAppStore((s) => s.loadingFile);
-  const addAttachment = useAppStore((s) => s.addAttachment);
-  const openFilePreview = useAppStore((s) => s.openFilePreview);
-
-  const rootEntries = dirCache[""] ?? [];
+  const entries = useAppStore((s) => s.dirCache[""]);
+  const refresh = useAppStore((s) => s.refreshWorkspace);
+  useEffect(() => {
+    void refresh();
+  }, [workspace.path, refresh]);
 
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3 py-2">
-        <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+    <section aria-label={t.sidePane.tabs.files} className="flex h-full min-h-0 flex-col">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3 py-2">
+        <span
+          title={workspace.path}
+          className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]"
+        >
           {workspace.name}/
         </span>
         <button
           type="button"
-          onClick={() => void refreshWorkspace()}
+          onClick={() => void refresh()}
           title={t.sidePane.files.refreshTree}
-          className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           <RefreshCw className="h-3.5 w-3.5" />
         </button>
       </div>
-
-      <div
-        className={`overflow-y-auto px-1.5 py-2 ${
-          selectedFilePath ? "h-[36%] border-b border-[var(--border-subtle)]" : "flex-1"
-        }`}
-      >
-        {rootEntries.length > 0 ? (
-          rootEntries.map((entry) => (
-            <FileTreeNode key={entry.path} entry={entry} depth={0} />
-          ))
+      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-2">
+        {entries?.length ? (
+          entries.map((entry) => <FileTreeNode key={entry.path} entry={entry} depth={0} />)
         ) : (
-          <div className="px-3 py-4 text-[12px] text-[var(--text-muted)]">
-            {t.sidePane.files.emptyDir}
-          </div>
+          <DirectoryStatus path="" />
         )}
       </div>
-
-      {selectedFilePath && (
-        <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-surface)]/40">
-          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-1.5">
-            <span className="truncate font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
-              {selectedFilePath}
-            </span>
-            <div className="flex shrink-0 items-center gap-1">
-              <button
-                type="button"
-                onClick={() =>
-                  openFilePreview({
-                    path: selectedFilePath,
-                    workspacePath: workspace.path,
-                  })
-                }
-                title={isZh ? "放大预览" : "Expand preview"}
-                className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <Maximize2 className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  addAttachment({
-                    id: `att-${selectedFilePath}`,
-                    name: selectedFilePath.split("/").pop() || selectedFilePath,
-                    path: selectedFilePath,
-                    kind:
-                      selectedFilePreview?.kind === "image" || selectedFilePreview?.kind === "svg"
-                        ? "image"
-                        : "file",
-                  })
-                }
-                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-text)] transition hover:bg-[var(--bg-active)]"
-              >
-                <AtSign className="h-3 w-3" />
-                {t.sidePane.files.mention}
-              </button>
-            </div>
-          </div>
-
-          <div className="min-h-0 flex-1 overflow-hidden">
-            {loadingFile ? (
-              <div className="flex items-center gap-2 p-3 text-[12px] text-[var(--text-muted)]">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                {t.sidePane.files.readingFile}
-              </div>
-            ) : selectedFilePreview && selectedFilePreview.path === selectedFilePath ? (
-              <FilePreviewBody
-                payload={selectedFilePreview}
-                workspaceRoot={workspace.path}
-                isZh={isZh}
-                compact
-                renderMarkdown={(md) => <MarkdownRenderer content={md} />}
-              />
-            ) : !selectedFileContent || selectedFileContent.path !== selectedFilePath ? (
-              <div className="flex items-center gap-2 p-3 text-[12px] text-[var(--text-muted)]">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                {t.sidePane.files.readingFile}
-              </div>
-            ) : selectedFileContent.isBinary ? (
-              <div className="p-3 text-[12px] text-[var(--text-muted)]">
-                {t.sidePane.files.binaryNotice(selectedFileContent.size)}
-              </div>
-            ) : (
-              <div className="h-full overflow-auto p-3 font-mono text-[11.5px] leading-relaxed">
-                {selectedFileContent.truncated && (
-                  <div className="mb-2 rounded-md border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 font-sans text-[11px] text-amber-700 dark:text-amber-300">
-                    {t.common.close === "关闭"
-                      ? `文件较大（${(selectedFileContent.size / 1024).toFixed(0)} KB），预览已截断显示前部内容。`
-                      : `Large file (${(selectedFileContent.size / 1024).toFixed(0)} KB) — preview truncated.`}
-                  </div>
-                )}
-                <table className="w-full border-collapse">
-                  <tbody>
-                    {selectedFileContent.content.split("\n").map((line, idx) => (
-                      <tr key={idx} className="hover:bg-[var(--bg-hover)]">
-                        <td className="w-9 pr-3 text-right align-top text-[var(--text-muted)] select-none opacity-60">
-                          {idx + 1}
-                        </td>
-                        <td className="whitespace-pre text-[var(--text-primary)]">{line}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-    </div>
+    </section>
   );
 };
 
 const ChangesTab: React.FC = () => {
   const t = useI18n();
+  const locale = useAppStore((s) => s.locale);
+  const isZh = locale === "zh-CN";
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const diffsByConversation = useAppStore((s) => s.diffsByConversation);
   const activeChangePath = useAppStore((s) => s.activeChangePath);
+  const openFilePreview = useAppStore((s) => s.openFilePreview);
   const diffs = diffsByConversation[activeConversationId] ?? [];
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
@@ -1221,10 +676,15 @@ const ChangesTab: React.FC = () => {
               focused ? "border-[var(--border-focus)]" : "border-[var(--border-subtle)]"
             }`}
           >
-          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2">
-            <span className="truncate font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2">
+            <button
+              type="button"
+              onClick={() => openFilePreview({ path: diff.filePath })}
+              title={isZh ? "在右侧独立预览窗口打开完整文件" : "Open full file in independent preview tab"}
+              className="min-w-0 truncate text-left font-mono text-[11.5px] font-medium text-[var(--text-primary)] hover:underline"
+            >
               {diff.filePath}
-            </span>
+            </button>
             <span className="shrink-0 font-mono text-[11px]">
               <span className="text-emerald-400">+{diff.additions}</span>{" "}
               <span className="text-rose-400">-{diff.deletions}</span>
@@ -1542,6 +1002,12 @@ const TraceTab: React.FC = () => {
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const isZh = locale === "zh-CN";
   const isBusy = activeConvStatus !== "idle";
+  const threshold = contextBreakdown?.compactionThreshold;
+  const pct = threshold === undefined ? 0 : compactionPercent(threshold);
+  const trigger = contextBreakdown && threshold !== undefined
+    ? contextBreakdown.compactionTriggerTokens ??
+      computeCompactionTriggerTokens(contextBreakdown.contextWindowTokens, threshold)
+    : 0;
 
   return (
     <div className="flex h-full flex-col">
@@ -1555,13 +1021,11 @@ const TraceTab: React.FC = () => {
               </span>
               {contextBreakdown.tokenSource && (
                 <span className="rounded bg-[var(--bg-subtle)] px-1 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
-                  {contextBreakdown.tokenSource === "api"
-                    ? isZh
-                      ? "API 实测"
-                      : "API"
-                    : isZh
-                      ? "本地估算"
-                      : "Est."}
+                  {contextBreakdown.tokenSource !== "api"
+                    ? (isZh ? "本地估算" : "Est.")
+                    : contextBreakdown.calibratedFromTokens
+                      ? (isZh ? "API 校准估算" : "API-adjusted est.")
+                      : (isZh ? "API 实测" : "API")}
                 </span>
               )}
             </div>
@@ -1595,19 +1059,8 @@ const TraceTab: React.FC = () => {
             />
             {typeof contextBreakdown.compactionThreshold === "number" && (
               <div
-                title={
-                  isZh
-                    ? `自动压缩触发线：${Math.round(contextBreakdown.compactionThreshold * 100)}% (${(
-                        contextBreakdown.compactionTriggerTokens ??
-                        Math.round(
-                          contextBreakdown.contextWindowTokens * contextBreakdown.compactionThreshold
-                        )
-                      ).toLocaleString()} tokens)`
-                    : `Auto-compaction threshold: ${Math.round(contextBreakdown.compactionThreshold * 100)}%`
-                }
-                style={{
-                  left: `${Math.min(99, Math.max(1, Math.round(contextBreakdown.compactionThreshold * 100)))}%`,
-                }}
+                title={`${isZh ? "自动压缩触发线" : "Auto-compaction threshold"} ${pct}% (${trigger.toLocaleString()} tokens)`}
+                style={{ left: `${pct}%` }}
                 className="absolute top-0 bottom-0 w-[1.5px] bg-amber-500/80"
               />
             )}
@@ -1615,15 +1068,7 @@ const TraceTab: React.FC = () => {
           {typeof contextBreakdown.compactionThreshold === "number" && (
             <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-[var(--text-muted)]">
               <span>
-                {isZh ? "自动压缩触发" : "Auto-compact"}:{" "}
-                {Number((contextBreakdown.compactionThreshold * 100).toFixed(1))}% ·{" "}
-                {(
-                  contextBreakdown.compactionTriggerTokens ??
-                  Math.round(
-                    contextBreakdown.contextWindowTokens * contextBreakdown.compactionThreshold
-                  )
-                ).toLocaleString()}{" "}
-                tokens
+                {isZh ? "自动压缩触发" : "Auto-compact"} {pct}% · {trigger.toLocaleString()} tokens
               </span>
               {contextBreakdown.compactionCount > 0 && (
                 <span>
@@ -1751,7 +1196,7 @@ function detectNavigableUrl(raw: string): string | null {
     const hasPortOrPath = Boolean(hostMatch[2] || hostMatch[3]);
     const tld = host.slice(host.lastIndexOf(".") + 1).toLowerCase();
     // Avoid hijacking local code/config filenames like package.json or App.tsx as https:// URLs
-    if (!hasPortOrPath && (tld.length < 2 || NON_URL_FILE_EXTS.has(tld))) {
+    if (!hasPortOrPath && (tld.length < 2 || NON_URL_FILE_EXTS.has(tld) || parseFilePathRef(trimmed))) {
       return null;
     }
     return `https://${trimmed}`;
@@ -1767,7 +1212,6 @@ const LauncherTabView: React.FC = () => {
   const openSidePaneModule = useAppStore((s) => s.openSidePaneModule);
   const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
   const openCommandInSidePane = useAppStore((s) => s.openCommandInSidePane);
-  const openFileInPane = useAppStore((s) => s.openFileInPane);
   const setBrowserFullView = useAppStore((s) => s.setBrowserFullView);
   const loadSubagentsForConversation = useAppStore((s) => s.loadSubagentsForConversation);
   const refreshRunningTasks = useAppStore((s) => s.refreshRunningTasks);
@@ -1775,9 +1219,7 @@ const LauncherTabView: React.FC = () => {
   const runningTasks = useAppStore((s) => s.runningTasks);
   const subagentsById = useAppStore((s) => s.subagentsById);
   const diffsByConversation = useAppStore((s) => s.diffsByConversation);
-  const artifacts = useAppStore((s) => s.artifacts);
   const workspace = useAppStore((s) => s.workspace);
-  const dirCache = useAppStore((s) => s.dirCache);
   const browserState = useAppStore((s) => s.browserState);
   const contextBreakdown = useAppStore(
     (s) => s.contextByConversation[activeConversationId] ?? null
@@ -1822,21 +1264,7 @@ const LauncherTabView: React.FC = () => {
   const diffs = diffsByConversation[activeConversationId] ?? [];
   const totalAdds = diffs.reduce((acc, d) => acc + d.additions, 0);
   const totalDels = diffs.reduce((acc, d) => acc + d.deletions, 0);
-  const activeConvForLauncher = useMemo(
-    () => conversations.find((c) => c.id === activeConversationId),
-    [conversations, activeConversationId]
-  );
-  const convArtifactCount = useMemo(
-    () =>
-      collectSessionArtifacts({
-        conversation: activeConvForLauncher,
-        diffs,
-        subagentsById,
-        artifacts,
-        workspacePath: activeConvForLauncher?.workspacePath || workspace.path,
-      }).length,
-    [activeConvForLauncher, diffs, subagentsById, artifacts, workspace.path]
-  );
+  const convArtifactCount = useCurrentSessionFiles().ready.length;
 
   const q = query.trim().toLowerCase();
   const detectedUrl = useMemo(() => detectNavigableUrl(query), [query]);
@@ -1844,6 +1272,13 @@ const LauncherTabView: React.FC = () => {
   const coreActions = useMemo(
     () =>
       [
+        {
+          id: "preview" as SidePaneTab,
+          label: isZh ? "文件预览" : "Preview",
+          keywords: "preview view image pdf doc markdown code 预览 图片 文档 文件",
+          meta: null,
+          onSelect: () => openSidePaneModule("preview"),
+        },
         {
           id: "changes" as SidePaneTab,
           label: isZh ? "代码变更" : "Review",
@@ -1859,7 +1294,7 @@ const LauncherTabView: React.FC = () => {
         },
         {
           id: "files" as SidePaneTab,
-          label: isZh ? "打开文件" : "Open File",
+          label: isZh ? "文件浏览器" : "Files",
           keywords: "open file explorer tree workspace 文件 目录",
           meta: (
             <span className="max-w-[120px] truncate font-mono text-[11px] text-[var(--text-muted)]">
@@ -1894,7 +1329,7 @@ const LauncherTabView: React.FC = () => {
         },
         {
           id: "artifacts" as SidePaneTab,
-          label: isZh ? "产物文档" : "Artifacts",
+          label: isZh ? "会话产物" : "Artifacts",
           keywords: "artifacts docs report plan markdown 产物 文档 报告",
           meta:
             convArtifactCount > 0 ? (
@@ -1998,22 +1433,12 @@ const LauncherTabView: React.FC = () => {
     [allTaskEntries, q]
   );
 
-  const matchingFiles = useMemo(() => {
-    if (!q) return [];
-    const seen = new Set<string>();
-    const results: FileEntry[] = [];
-    for (const entries of Object.values(dirCache)) {
-      for (const entry of entries) {
-        if (entry.isDir || seen.has(entry.path)) continue;
-        if (entry.name.toLowerCase().includes(q) || entry.path.toLowerCase().includes(q)) {
-          seen.add(entry.path);
-          results.push(entry);
-          if (results.length >= 6) return results;
-        }
-      }
-    }
-    return results;
-  }, [dirCache, q]);
+  const fileSearch = usePreviewSearch(
+    workspace.path,
+    detectedUrl ? "" : query.trim(),
+    Boolean(parseFilePathRef(query))
+  );
+  const matchingFiles = fileSearch.result?.files ?? [];
 
   const openUrlInBrowser = async (url: string) => {
     const activeBrowserTab = browserState.tabs.find(
@@ -2048,9 +1473,7 @@ const LauncherTabView: React.FC = () => {
       openCommandInSidePane(taskEntries[0].taskId);
       return;
     }
-    if (matchingFiles.length > 0) {
-      void openFileInPane(matchingFiles[0].path);
-    }
+    if (q) fileSearch.submit();
   };
 
   const totalBgTaskCount = allTaskEntries.length;
@@ -2135,6 +1558,17 @@ const LauncherTabView: React.FC = () => {
         )}
 
         {/* Matching Workspace Files when Searching */}
+        {fileSearch.isPath && (
+          <button type="button" className="mt-4 w-full break-all rounded-lg px-2.5 py-2 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+            onClick={() => fileSearch.select(query.trim())}>
+            {isZh ? "按路径打开" : "Open path"} {query.trim()}
+          </button>
+        )}
+        {fileSearch.searching && (
+          <p role="status" className="mt-4 px-2.5 text-xs text-[var(--text-muted)]">
+            {isZh ? "正在搜索项目文件…" : "Searching project files…"}
+          </p>
+        )}
         {matchingFiles.length > 0 && (
           <div className="mt-5">
             <div className="flex items-center gap-2 px-2.5 pb-1.5 text-[12px] font-medium text-[var(--text-muted)]">
@@ -2148,7 +1582,7 @@ const LauncherTabView: React.FC = () => {
                 <button
                   key={file.path}
                   type="button"
-                  onClick={() => void openFileInPane(file.path)}
+                  onClick={() => fileSearch.select(file.path)}
                   className="group flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
                   <span className="flex min-w-0 items-center gap-2.5">
@@ -2273,6 +1707,25 @@ const LauncherTabView: React.FC = () => {
   );
 };
 
+function SessionArtifactsShortcut() {
+  const count = useCurrentSessionFiles().ready.length;
+  const openArtifact = useAppStore((s) => s.openArtifact);
+  const zh = useAppStore((s) => s.locale === "zh-CN");
+  const title = zh ? "查看会话产物" : "View session artifacts";
+  return (
+    <button
+      type="button"
+      onClick={() => openArtifact(null)}
+      aria-label={title}
+      title={title}
+      className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] tabular-nums text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+    >
+      <Package size={14} />
+      {count}
+    </button>
+  );
+}
+
 export const SidePane: React.FC = () => {
   const t = useI18n();
   const locale = useAppStore((s) => s.locale);
@@ -2293,6 +1746,10 @@ export const SidePane: React.FC = () => {
   const activeConversationId = useAppStore((s) => s.activeConversationId);
 
   const tabStripRef = useHorizontalWheelScroll();
+  const selectedTab = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    selectedTab.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeSidePaneTabId, sidePaneOpen, browserFullView]);
 
   if (!sidePaneOpen || browserFullView) return null;
 
@@ -2350,6 +1807,7 @@ export const SidePane: React.FC = () => {
       >
         <div
           ref={tabStripRef}
+          role="tablist"
           className="no-drag flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
           {sidePaneTabs.map((tab) => {
@@ -2361,9 +1819,19 @@ export const SidePane: React.FC = () => {
               <div
                 key={tab.id}
                 role="tab"
+                ref={isActive ? selectedTab : undefined}
+                aria-label={label}
+                tabIndex={0}
+                onKeyDown={event => {
+                  if (event.currentTarget !== event.target) return;
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    activateSidePaneTab(tab.id);
+                  }
+                }}
                 aria-selected={isActive}
                 onClick={() => activateSidePaneTab(tab.id)}
-                title={label}
+                title={tab.previewTarget ? [tab.previewTarget.workspacePath, tab.previewTarget.path].filter(Boolean).join(" · ") : label}
                 className={`group inline-flex max-w-[168px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full py-1 pr-1.5 pl-2.5 text-[12px] transition select-none ${
                   isActive
                     ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)] shadow-[inset_0_0_0_1px_var(--border-subtle)]"
@@ -2394,6 +1862,9 @@ export const SidePane: React.FC = () => {
             );
           })}
 
+        </div>
+        <div className="no-drag flex shrink-0 items-center gap-1">
+          <SessionArtifactsShortcut />
           <button
             type="button"
             onClick={addSidePaneLauncherTab}
@@ -2403,9 +1874,6 @@ export const SidePane: React.FC = () => {
           >
             <Plus className="h-4 w-4" />
           </button>
-        </div>
-
-        <div className="no-drag flex shrink-0 items-center gap-1">
           {activeTab?.kind === "browser" && (
             <button
               type="button"
@@ -2430,7 +1898,8 @@ export const SidePane: React.FC = () => {
       </div>
 
       <div className="min-h-0 flex-1">
-        {(!activeTab || activeTab.kind === "launcher") && <LauncherTabView />}
+        {(!activeTab || activeTab.kind === "launcher") && <LauncherTabView key={activeConversationId} />}
+        {activeTab?.kind === "preview" && <PreviewSidePane key={activeTab.id} tab={activeTab} />}
         {activeTab?.kind === "commands" && <CommandsTab />}
         {activeTab?.kind === "subagents" && (
           <SubagentsTab tabSubagentId={activeTab.subagentId} />

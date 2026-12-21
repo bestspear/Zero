@@ -1,3 +1,4 @@
+import { computeCompactionTriggerTokens, MAX_CONTEXT_WINDOW_TOKENS } from "../../shared/compaction";
 import { create } from "zustand";
 import { resolveRootConversationId } from "./conversationActivity";
 import { changeComposer, composerFor, restoreInputs, restorePrompt, setQueueHold, type ComposerInput } from "./conversationInput";
@@ -10,8 +11,6 @@ import {
   getDefaultWorkspace,
   listWorkspaceDir,
   pickWorkspaceFolder,
-  previewWorkspaceFile,
-  readWorkspaceFile,
 } from "../services/desktopBridge";
 import type {
   AgentConfig,
@@ -28,9 +27,7 @@ import type {
   CoreToolInfo,
   DiffPayload,
   FetchModelsResult,
-  FileContent,
   FileEntry,
-  FilePreviewPayload,
   FilePreviewTarget,
   LlmProvider,
   McpServerStatus,
@@ -76,7 +73,7 @@ const electronRuntime = new ElectronAgentRuntime();
 // can NEVER be double-subscribed even under React.StrictMode double-mounts or HMR reloads.
 let activeAgentUnsub: (() => void) | null = null;
 let activeBrowserUnsub: (() => void) | null = null;
-let openFileRequestSeq = 0;
+const pendingDirectoryReads = new Map<string, symbol>();
 
 // Bounded set of cancelled runIds so late in-flight IPC events from a stopped run can NEVER
 // auto-dequeue queued prompts, resurrect dead approval cards, hijack a newer run, or stick TopBar.
@@ -85,6 +82,7 @@ const cancellingConversationIds = new Set<string>();
 const resumingConversationIds = new Set<string>();
 const cancelledInterjectionIds = new Set<string>();
 let activeModelUpdateSeq = 0;
+let modelWindowWrite = Promise.resolve();
 function markInterjectionCancelled(interjectionId: string) {
   if (!interjectionId) return;
   cancelledInterjectionIds.add(interjectionId);
@@ -470,7 +468,47 @@ function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function upsertSidePaneTab(
+function extractPreviewTabTitle(filePath: string): string {
+  const clean = filePath.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  return clean.split("/").filter(Boolean).pop() || clean || "Preview";
+}
+
+// A relative file name is meaningful only in the project it came from.
+// Keep the original target for IPC, including literal # and % characters.
+function previewKey(target?: FilePreviewTarget) {
+  if (!target?.path) return "";
+  let file = target.path.replace(/\\/g, "/");
+  if (/^file:\//i.test(file)) {
+    try {
+      const url = new URL(file);
+      if (!url.hostname && !/%2f|%5c/i.test(url.pathname)) {
+        file = decodeURIComponent(url.pathname).replace(/^\/(?=[a-z]:\/)/i, "");
+      }
+    } catch {
+      // Leave malformed URLs to the reader, which can report a path error.
+    }
+  }
+  const root = (target.workspacePath || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const absolute = /^(?:\/|~\/|[a-z]:\/|file:\/\/)/i.test(file)
+    ? file
+    : root + "/" + file;
+  return JSON.stringify([root, absolute.replace(/\/(?:\.\/)+/g, "/")]);
+}
+
+function scopedTarget(s: AppState, target: FilePreviewTarget) {
+  const conversation = s.conversations.find(c => c.id === s.activeConversationId);
+  return { ...target, workspacePath: target.workspacePath || conversation?.workspacePath || s.workspace.path };
+}
+
+export function replyArtifactId(conversationId: string, messageId: string) {
+  return `reply:${conversationId}:${messageId}`;
+}
+
+export function responseText(message: AssistantMessage) {
+  return message.blocks.filter((b) => b.kind === "text").map((b) => b.content).join("\n\n");
+}
+
+export function upsertSidePaneTab(
   tabs: SidePaneTabItem[],
   activeTabId: string | null,
   sidePaneWidth: number,
@@ -480,7 +518,7 @@ function upsertSidePaneTab(
     subagentId?: string;
     commandTaskId?: string;
     filePath?: string;
-    artifactId?: string;
+    previewTarget?: FilePreviewTarget;
   }
 ): {
   sidePaneOpen: true;
@@ -490,26 +528,36 @@ function upsertSidePaneTab(
   browserFullView: false;
   sidePaneWidth: number;
 } {
-  const nextWidth = kind === "browser" && sidePaneWidth < 520 ? 540 : sidePaneWidth;
+  const nextWidth =
+    kind === "browser" && sidePaneWidth < 520
+      ? 540
+      : kind === "preview" && sidePaneWidth < 480
+        ? 520
+        : sidePaneWidth;
 
-  // Deduplicate smartly: specific subagents get their own closable tab; modules reuse their tab
+  // The preview index, file tree and each document have independent lifetimes.
+  const previewPathKey = previewKey(opts?.previewTarget);
+  const opener = previewPathKey && activeTabId && tabs.find(t => t.id === activeTabId && t.kind !== "launcher");
   const existingIdx = tabs.findIndex((t) => {
     if (t.kind !== kind) return false;
-    if (kind === "subagents" && opts?.subagentId) {
-      return t.subagentId === opts.subagentId;
-    }
+    if (kind === "subagents" && opts?.subagentId) return t.subagentId === opts.subagentId;
+    if (kind === "preview") return previewKey(t.previewTarget) === previewPathKey;
     return true;
   });
+
+  const resolvedTitle =
+    opts?.title || (kind === "preview" && previewPathKey ? extractPreviewTabTitle(opts!.previewTarget!.path) : undefined);
 
   if (existingIdx !== -1) {
     const existing = tabs[existingIdx];
     const updated: SidePaneTabItem = {
       ...existing,
-      ...(opts?.title ? { title: opts.title } : {}),
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
       ...(opts?.subagentId ? { subagentId: opts.subagentId } : {}),
       ...(opts?.commandTaskId !== undefined ? { commandTaskId: opts.commandTaskId } : {}),
       ...(opts?.filePath !== undefined ? { filePath: opts.filePath } : {}),
-      ...(opts?.artifactId !== undefined ? { artifactId: opts.artifactId } : {}),
+      ...(opts?.previewTarget ? { previewTarget: opts.previewTarget, filePath: opts.previewTarget.path } : {}),
+      ...(opener && opener.id !== existing.id ? { returnTabId: opener.id } : {}),
     };
     const nextTabs = tabs.map((t, i) => (i === existingIdx ? updated : t));
     return {
@@ -525,11 +573,12 @@ function upsertSidePaneTab(
   const created: SidePaneTabItem = {
     id: makeId("sptab"),
     kind,
-    title: opts?.title,
+    title: resolvedTitle,
     subagentId: opts?.subagentId,
     commandTaskId: opts?.commandTaskId,
-    filePath: opts?.filePath,
-    artifactId: opts?.artifactId,
+    filePath: opts?.filePath ?? opts?.previewTarget?.path,
+    previewTarget: opts?.previewTarget,
+    ...(opener ? { returnTabId: opener.id } : {}),
   };
 
   // Replace currently active launcher tab in-place (Antigravity / Chrome new-tab behavior)
@@ -539,6 +588,16 @@ function upsertSidePaneTab(
     nextTabs = tabs.map((t, i) => (i === activeIdx ? created : t));
   } else {
     nextTabs = [...tabs, created];
+  }
+
+  // Keep preview tab count bounded (max 10 independent preview tabs; evict oldest inactive preview tab)
+  const MAX_PREVIEW_TABS = 10;
+  const previewTabs = nextTabs.filter((t) => t.kind === "preview" && t.previewTarget);
+  if (previewTabs.length > MAX_PREVIEW_TABS) {
+    const dropCandidate = previewTabs.find((t) => t.id !== created.id);
+    if (dropCandidate) {
+      nextTabs = nextTabs.filter((t) => t.id !== dropCandidate.id);
+    }
   }
 
   return {
@@ -648,7 +707,7 @@ function syncContextWindowOnBreakdowns(
     if (!existing) continue;
     const resolved = resolveConversationModel(conv, config);
     const targetWindow = resolved?.effectiveContextWindowTokens ?? (config.contextWindowTokens || 200_000);
-    const targetTrigger = Math.max(1024, Math.round(targetWindow * threshold));
+    const targetTrigger = computeCompactionTriggerTokens(targetWindow, threshold);
     if (
       existing.contextWindowTokens !== targetWindow ||
       existing.compactionThreshold !== threshold ||
@@ -665,6 +724,18 @@ function syncContextWindowOnBreakdowns(
     }
   }
   return changed ? next : current;
+}
+
+// Settings writes return complete snapshots. A slower IPC response must
+// never restore an earlier budget or override a more recent model selection.
+function applyConfigSnapshot(state: AppState, config: AgentConfig) {
+  if ((state.agentConfig?.revision ?? 0) > (config.revision ?? 0)) return {};
+  return {
+    agentConfig: config,
+    contextByConversation: syncContextWindowOnBreakdowns(
+      state.conversations, config, state.contextByConversation
+    ),
+  };
 }
 
 function hasUsableModel(conv: Conversation, config: AgentConfig | null) {
@@ -981,9 +1052,16 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
           typeof doc === "object" &&
           typeof doc.conversationId === "string" &&
           convIdSet.has(doc.conversationId) &&
-          typeof doc.content === "string"
+          typeof doc.content === "string" && doc.content.trim()
         ) {
-          artifacts[aid] = doc;
+          artifacts[aid] = {
+            ...doc,
+            id: aid,
+            sourceLabel: typeof doc.sourceLabel === "string" ? doc.sourceLabel : undefined,
+            title: typeof doc.title === "string" && doc.title.trim() ? doc.title : aid,
+            summary: typeof doc.summary === "string" ? doc.summary : "",
+            kind: ["plan", "report", "walkthrough", "code"].includes(doc.kind) ? doc.kind : "report",
+          };
         }
       }
     }
@@ -1097,20 +1175,19 @@ function flushPersistNow(state: AppState) {
     window.localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(payload));
   };
 
-  try {
-    writeWithLimits(8000, true);
-  } catch {
-    // QuotaExceededError fallback: progressively trim cached tool output blobs so conversations & projects always save
+  // Keep the prior snapshot intact if even the compact form exceeds quota.
+  // Never truncate a saved document or silently report that it was saved.
+  let failed = true;
+  for (const limit of [8000, 1200, 200]) {
     try {
-      writeWithLimits(1200, false);
+      writeWithLimits(limit, limit === 8000);
+      failed = false;
+      break;
     } catch {
-      try {
-        writeWithLimits(200, false);
-      } catch {
-        // Storage completely unavailable
-      }
+      // Retry with smaller tool logs, then surface a recoverable warning.
     }
   }
+  if (failed !== state.workspaceSaveFailed) useAppStore.setState({ workspaceSaveFailed: failed });
 }
 
 function schedulePersist(state: AppState) {
@@ -1150,16 +1227,15 @@ interface AppState {
   density: "comfortable" | "compact";
 
   // Multi-Project & Workspace State
+  workspaceSaveFailed: boolean;
+  retryWorkspaceSave: () => void;
   defaultWorkspacePath: string;
   projects: Project[];
   activeProjectId: string;
   workspace: WorkspaceInfo;
   dirCache: Record<string, FileEntry[]>;
+  directoryErrors: Record<string, string>;
   expandedDirs: Record<string, boolean>;
-  selectedFilePath: string | null;
-  selectedFileContent: FileContent | null;
-  selectedFilePreview: FilePreviewPayload | null;
-  loadingFile: boolean;
 
   // Conversations & Agent State
   conversations: Conversation[];
@@ -1242,6 +1318,7 @@ interface AppState {
   connectMcpServer: (idOrName: string) => Promise<void>;
   disconnectMcpServer: (idOrName: string) => Promise<void>;
   removeMcpServer: (idOrName: string) => Promise<void>;
+  restoreContextSnapshot: (conversationId: string) => Promise<void>;
   compactActiveSession: () => Promise<void>;
   refreshBrowserSession: () => Promise<void>;
   runBrowserTool: (
@@ -1271,7 +1348,7 @@ interface AppState {
       subagentId?: string;
       commandTaskId?: string;
       filePath?: string;
-      artifactId?: string;
+      previewTarget?: FilePreviewTarget;
     }
   ) => void;
   setBrowserFullView: (full: boolean) => void;
@@ -1290,6 +1367,7 @@ interface AppState {
   exportUsageReport: (format: "json" | "csv", range?: UsageTimeRange) => Promise<string>;
   setAddProjectModalOpen: (open: boolean) => void;
   openFilePreview: (target: FilePreviewTarget) => void;
+  openFilePreviewModal: (target: FilePreviewTarget) => void;
   closeFilePreview: () => void;
   setIsResizingLayout: (resizing: boolean) => void;
 
@@ -1301,10 +1379,6 @@ interface AppState {
   removeProject: (projectId: string) => void;
   loadDir: (relPath?: string) => Promise<void>;
   toggleDir: (relPath: string) => Promise<void>;
-  openFileInPane: (
-    relPath: string,
-    options?: { line?: number; endLine?: number }
-  ) => Promise<void>;
   refreshWorkspace: () => Promise<void>;
 
   // Conversation Actions
@@ -1322,6 +1396,7 @@ interface AppState {
 
   // Artifact Actions
   openArtifact: (artifactId?: string | null) => void;
+  saveResponseArtifact: (messageId: string) => void;
   approveArtifactFeedback: (artifactId: string) => void;
 
   // Real Agent Loop Dispatch, Input Queueing & Mid-Run Interjection
@@ -1397,6 +1472,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   isResizingLayout: false,
   density: persisted.density ?? "comfortable",
 
+  workspaceSaveFailed: false,
+  retryWorkspaceSave: () => flushPersistNow(get()),
   defaultWorkspacePath: initialDefaultPath,
   projects: persisted.projects,
   activeProjectId: initialActiveProject.id,
@@ -1405,16 +1482,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     path: initialActiveProject.path,
   },
   dirCache: {},
+  directoryErrors: {},
   expandedDirs: {},
-  selectedFilePath: null,
-  selectedFileContent: null,
-  selectedFilePreview: null,
-  loadingFile: false,
 
   conversations: persisted.conversations,
   activeConversationId: persisted.activeConversationId,
   artifacts: persisted.artifacts,
-  activeArtifactId: Object.keys(persisted.artifacts)[0] ?? null,
+  activeArtifactId: null,
   diffsByConversation: persisted.diffsByConversation,
   eventTrace: [],
 
@@ -1753,31 +1827,17 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   updateAgentConfig: async (patch) => {
     const updated = await agentDesktopBridge.updateConfig(patch);
-    set((s) => ({
-      agentConfig: updated,
-      contextByConversation: syncContextWindowOnBreakdowns(
-        s.conversations,
-        updated,
-        s.contextByConversation
-      ),
-    }));
+    set((s) => applyConfigSnapshot(s, updated));
   },
 
   upsertProvider: async (provider) => {
     const updated = await agentDesktopBridge.upsertProvider(provider);
-    set((s) => ({
-      agentConfig: updated,
-      contextByConversation: syncContextWindowOnBreakdowns(
-        s.conversations,
-        updated,
-        s.contextByConversation
-      ),
-    }));
+    set((s) => applyConfigSnapshot(s, updated));
   },
 
   deleteProvider: async (providerId) => {
     const updated = await agentDesktopBridge.deleteProvider(providerId);
-    set({ agentConfig: updated });
+    set((s) => applyConfigSnapshot(s, updated));
   },
 
   setActiveModel: async (providerId, modelId) => {
@@ -1802,7 +1862,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
     const updated = await agentDesktopBridge.setActiveModel(providerId, modelId);
     if (seq === activeModelUpdateSeq) {
-      set({ agentConfig: updated });
+      set((s) => applyConfigSnapshot(s, updated));
     }
   },
 
@@ -1846,64 +1906,35 @@ export const useAppStore = create<AppState>((set, get) => ({
       agentDesktopBridge.setActiveModel(providerId, modelId),
     ]);
     if (seq === activeModelUpdateSeq && updatedConfig) {
-      set((s) => ({
-        agentConfig: updatedConfig,
-        contextByConversation: syncContextWindowOnBreakdowns(
-          s.conversations,
-          updatedConfig,
-          s.contextByConversation
-        ),
-      }));
+      set((s) => applyConfigSnapshot(s, updatedConfig));
     }
   },
 
   setModelContextWindow: async (providerId, modelId, contextWindowTokens) => {
-    const cfg = get().agentConfig;
-    if (!cfg) return;
-    const provider = cfg.providers.find((p) => p.id === providerId);
-    if (!provider) return;
-    const clamped =
-      typeof contextWindowTokens === "number" && Number.isFinite(contextWindowTokens) && contextWindowTokens >= 4096
-        ? Math.min(1_000_000, Math.round(contextWindowTokens))
-        : undefined;
-    const updatedProvider: ProviderConfig = {
-      ...provider,
-      models: provider.models.map((m) =>
-        m.id === modelId ? { ...m, contextWindowTokens: clamped } : m
-      ),
-    };
-    // Optimistically reflect immediately in UI & context gauge
-    set((s) => {
-      if (!s.agentConfig) return {};
-      const nextConfig: AgentConfig = {
-        ...s.agentConfig,
-        providers: s.agentConfig.providers.map((p) => (p.id === providerId ? updatedProvider : p)),
-      };
-      return {
-        agentConfig: nextConfig,
-        contextByConversation: syncContextWindowOnBreakdowns(
-          s.conversations,
-          nextConfig,
-          s.contextByConversation
+    // A provider save replaces its entire model list. Serialize window edits
+    // so a second quick change starts from the first committed snapshot.
+    const write = modelWindowWrite.then(async () => {
+      const provider = get().agentConfig?.providers.find((p) => p.id === providerId);
+      if (!provider?.models.some((m) => m.id === modelId)) throw new Error("Model not found");
+      const clamped =
+        typeof contextWindowTokens === "number" && Number.isFinite(contextWindowTokens) && contextWindowTokens >= 4096
+          ? Math.min(MAX_CONTEXT_WINDOW_TOKENS, Math.round(contextWindowTokens))
+          : undefined;
+      await get().upsertProvider({
+        ...provider,
+        models: provider.models.map((m) =>
+          m.id === modelId ? { ...m, contextWindowTokens: clamped } : m
         ),
-      };
+      });
     });
-    const updated = await agentDesktopBridge.upsertProvider(updatedProvider);
-    set((s) => ({
-      agentConfig: updated,
-      contextByConversation: syncContextWindowOnBreakdowns(
-        s.conversations,
-        updated,
-        s.contextByConversation
-      ),
-    }));
+    modelWindowWrite = write.catch(() => {});
+    await write;
   },
 
   fetchProviderModels: async (params) => {
     const res = await agentDesktopBridge.fetchProviderModels(params);
-    if (res.config) {
-      set({ agentConfig: res.config });
-    }
+    const config = res.config;
+    if (config) set((s) => applyConfigSnapshot(s, config));
     return res;
   },
 
@@ -1943,6 +1974,22 @@ export const useAppStore = create<AppState>((set, get) => ({
   removeMcpServer: async (idOrName) => {
     const list = await agentDesktopBridge.removeMcpServer(idOrName);
     set({ mcpServers: list });
+  },
+
+  restoreContextSnapshot: async (conversationId) => {
+    const snapshot = await agentDesktopBridge.getContextSnapshot(conversationId).catch(() => null);
+    if (!snapshot) return;
+    set((s) => {
+      // A replayed run or another request may have supplied a fresher measurement.
+      if (s.contextByConversation[conversationId] ||
+          !s.conversations.some((c) => c.id === conversationId && c.status === "idle")) return {};
+      return {
+        contextByConversation: syncContextWindowOnBreakdowns(s.conversations, s.agentConfig, {
+          ...s.contextByConversation,
+          [conversationId]: snapshot,
+        }),
+      };
+    });
   },
 
   compactActiveSession: async () => {
@@ -2104,8 +2151,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         browserFullView: false,
         ...(target.subagentId ? { activeSubagentId: target.subagentId } : {}),
         ...(target.commandTaskId ? { activeCommandTaskId: target.commandTaskId } : {}),
-        ...(target.artifactId ? { activeArtifactId: target.artifactId } : {}),
         ...(target.kind === "browser" && s.sidePaneWidth < 520 ? { sidePaneWidth: 540 } : {}),
+        ...(target.kind === "preview" && s.sidePaneWidth < 480 ? { sidePaneWidth: 520 } : {}),
       };
     }),
   closeSidePaneTab: (tabId) =>
@@ -2124,20 +2171,21 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (s.activeSidePaneTabId !== tabId) {
         return { sidePaneTabs: remaining };
       }
-      const next = remaining[Math.min(idx, remaining.length - 1)];
+      const opener = s.sidePaneTabs[idx].returnTabId;
+      const next = remaining.find(t => t.id === opener) ?? remaining[Math.min(idx, remaining.length - 1)];
       return {
         sidePaneTabs: remaining,
         activeSidePaneTabId: next.id,
         sidePaneTab: next.kind === "launcher" ? null : next.kind,
         ...(next.subagentId ? { activeSubagentId: next.subagentId } : {}),
         ...(next.commandTaskId ? { activeCommandTaskId: next.commandTaskId } : {}),
-        ...(next.artifactId ? { activeArtifactId: next.artifactId } : {}),
       };
     }),
   openSidePaneModule: (kind, opts) =>
-    set((s) =>
-      upsertSidePaneTab(s.sidePaneTabs, s.activeSidePaneTabId, s.sidePaneWidth, kind, opts)
-    ),
+    set((s) => ({
+      ...upsertSidePaneTab(s.sidePaneTabs, s.activeSidePaneTabId, s.sidePaneWidth, kind, opts),
+      ...(kind === "artifacts" ? { activeArtifactId: null } : {}),
+    })),
   setSidePaneTab: (tab) => {
     if (tab === null) {
       get().addSidePaneLauncherTab();
@@ -2223,10 +2271,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         : { addProjectModalOpen: false }
     ),
   openFilePreview: (target) =>
-    set({
-      filePreviewTarget: target,
+    set((s) => ({
+      ...upsertSidePaneTab(s.sidePaneTabs, s.activeSidePaneTabId, s.sidePaneWidth, "preview", {
+        title: extractPreviewTabTitle(target.path),
+        filePath: target.path,
+        previewTarget: scopedTarget(s, target),
+      }),
+      filePreviewTarget: null,
       commandPaletteOpen: false,
-    }),
+    })),
+  openFilePreviewModal: (target) =>
+    set((s) => ({
+      filePreviewTarget: scopedTarget(s, target),
+      commandPaletteOpen: false,
+    })),
   closeFilePreview: () => set({ filePreviewTarget: null }),
   setIsResizingLayout: (resizing) => set({ isResizingLayout: resizing }),
 
@@ -2262,10 +2320,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeProjectId: id,
       workspace: { name: project.name, path: project.path },
       dirCache: {},
+      directoryErrors: {},
       expandedDirs: {},
-      selectedFilePath: null,
-      selectedFileContent: null,
-      selectedFilePreview: null,
     }));
 
     get().createConversation(id);
@@ -2288,16 +2344,16 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     set({
       activeProjectId: proj.id,
-      ...(projectConv ? { activeConversationId: projectConv.id } : {}),
+      ...(projectConv && projectConv.id !== state.activeConversationId
+        ? { activeConversationId: projectConv.id, activeArtifactId: null }
+        : {}),
       workspace: { name: proj.name, path: proj.path },
       browserFullView: false,
       ...(pathChanged
         ? {
             dirCache: {},
+            directoryErrors: {},
             expandedDirs: {},
-            selectedFilePath: null,
-            selectedFileContent: null,
-            selectedFilePreview: null,
           }
         : {}),
     });
@@ -2399,8 +2455,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const nextTabs = state.sidePaneTabs.filter(
       (t) =>
-        (!t.subagentId || !deletedSubIds.has(t.subagentId)) &&
-        (!t.artifactId || Boolean(nextArtifacts[t.artifactId]))
+        !t.subagentId || !deletedSubIds.has(t.subagentId)
     );
     const activeTabStillValid = nextTabs.some((t) => t.id === state.activeSidePaneTabId);
 
@@ -2418,7 +2473,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       pendingInterjectionsByConversation: nextPending,
       artifacts: nextArtifacts,
       activeArtifactId:
-        state.activeArtifactId && nextArtifacts[state.activeArtifactId]
+        state.activeArtifactId && nextArtifacts[state.activeArtifactId]?.conversationId === nextActiveConvId
           ? state.activeArtifactId
           : null,
       subagentsById: nextSubs,
@@ -2435,25 +2490,34 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? state.sidePaneTab
         : (nextTabs[0]?.kind === "launcher" ? null : (nextTabs[0]?.kind ?? null)),
       dirCache: {},
+      directoryErrors: {},
       expandedDirs: {},
-      selectedFilePath: null,
-      selectedFileContent: null,
-      selectedFilePreview: null,
     });
     void get().loadDir("");
   },
 
   loadDir: async (relPath = "") => {
     const targetPath = get().workspace.path;
+    const token = Symbol();
+    pendingDirectoryReads.set(relPath, token);
+    const isCurrent = () => get().workspace.path === targetPath && pendingDirectoryReads.get(relPath) === token;
     try {
       const entries = await listWorkspaceDir(targetPath, relPath || undefined);
-      // Drop stale response if user switched projects while listing was in flight
-      if (get().workspace.path !== targetPath) return;
-      set((s) => ({
-        dirCache: { ...s.dirCache, [relPath]: entries },
-      }));
-    } catch {
-      // Directory unavailable
+      if (!isCurrent()) return;
+      set((s) => {
+        const directoryErrors = { ...s.directoryErrors };
+        delete directoryErrors[relPath];
+        return { dirCache: { ...s.dirCache, [relPath]: entries }, directoryErrors };
+      });
+    } catch (err) {
+      if (!isCurrent()) return;
+      set((s) => {
+        const dirCache = { ...s.dirCache };
+        delete dirCache[relPath];
+        return { dirCache, directoryErrors: { ...s.directoryErrors, [relPath]: String(err) } };
+      });
+    } finally {
+      if (pendingDirectoryReads.get(relPath) === token) pendingDirectoryReads.delete(relPath);
     }
   },
 
@@ -2467,90 +2531,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  openFileInPane: async (relPath, options) => {
-    const reqSeq = ++openFileRequestSeq;
-    const targetRoot = get().workspace.path;
-    set((s) => ({
-      ...upsertSidePaneTab(s.sidePaneTabs, s.activeSidePaneTabId, s.sidePaneWidth, "files", {
-        filePath: relPath,
-      }),
-      selectedFilePath: relPath,
-      selectedFilePreview: null,
-      loadingFile: true,
-    }));
-    try {
-      let preview: FilePreviewPayload | null = null;
-      try {
-        preview = await previewWorkspaceFile(targetRoot, relPath, options);
-      } catch {
-        preview = null;
-      }
-
-      if (preview) {
-        if (reqSeq !== openFileRequestSeq || get().workspace.path !== targetRoot) return;
-        const legacyContent: FileContent = {
-          path: preview.path,
-          content: preview.text ?? "",
-          truncated: Boolean(preview.truncated),
-          isBinary: preview.kind === "binary",
-          size: preview.size,
-          lineCount: preview.lineCount ?? 0,
-        };
-        set((s) => ({
-          selectedFilePath: preview!.path,
-          selectedFileContent: legacyContent,
-          selectedFilePreview: preview,
-          loadingFile: false,
-          sidePaneTabs: s.sidePaneTabs.map((tb) =>
-            tb.kind === "files" && tb.filePath === relPath
-              ? { ...tb, filePath: preview!.path }
-              : tb
-          ),
-        }));
-        return;
-      }
-
-      const content = await readWorkspaceFile(targetRoot, relPath);
-      if (reqSeq !== openFileRequestSeq || get().workspace.path !== targetRoot) return;
-      // Sync `selectedFilePath` to the canonical normalized `content.path` (fixes infinite spinner on `./relative` links)
-      set((s) => ({
-        selectedFilePath: content.path,
-        selectedFileContent: content,
-        selectedFilePreview: null,
-        loadingFile: false,
-        sidePaneTabs: s.sidePaneTabs.map((tb) =>
-          tb.kind === "files" && tb.filePath === relPath
-            ? { ...tb, filePath: content.path }
-            : tb
-        ),
-      }));
-    } catch (err) {
-      if (reqSeq !== openFileRequestSeq || get().workspace.path !== targetRoot) return;
-      set({
-        selectedFileContent: {
-          path: relPath,
-          content:
-            get().locale === "zh-CN"
-              ? `无法读取文件：${String(err)}`
-              : `Unable to read file: ${String(err)}`,
-          truncated: false,
-          isBinary: false,
-          size: 0,
-          lineCount: 1,
-        },
-        selectedFilePreview: null,
-        loadingFile: false,
-      });
-    }
-  },
-
   refreshWorkspace: async () => {
+    const root = get().workspace.path;
     const expanded = Object.keys(get().expandedDirs).filter(
       (k) => get().expandedDirs[k]
     );
-    set({ dirCache: {} });
+    set({ dirCache: {}, directoryErrors: {} });
     await get().loadDir("");
-    await Promise.all(expanded.map((dir) => get().loadDir(dir)));
+    if (get().workspace.path === root) await Promise.all(expanded.map((dir) => get().loadDir(dir)));
   },
 
   createConversation: (projectId) => {
@@ -2583,6 +2571,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({
       conversations: [conv, ...s.conversations],
       activeConversationId: id,
+      activeArtifactId: null,
       activeProjectId: targetProject.id,
       browserFullView: false,
       projects: s.projects.map((p) =>
@@ -2592,10 +2581,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       ...(pathChanged
         ? {
             dirCache: {},
+            directoryErrors: {},
             expandedDirs: {},
-            selectedFilePath: null,
-            selectedFileContent: null,
-            selectedFilePreview: null,
           }
         : {}),
     }));
@@ -2614,23 +2601,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       state.projects.find((p) => p.id === conv.projectId) || state.projects[0];
     const pathChanged = proj.path !== state.workspace.path;
 
-    const convArtifacts = Object.values(state.artifacts)
-      .filter((a) => a.conversationId === id)
-      .sort((a, b) => b.updatedAt - a.updatedAt);
-
     set({
       activeConversationId: id,
       activeProjectId: proj.id,
       browserFullView: false,
       workspace: { name: proj.name, path: proj.path },
-      activeArtifactId: convArtifacts[0]?.id ?? state.activeArtifactId,
+      activeArtifactId: id === state.activeConversationId ? state.activeArtifactId : null,
       ...(pathChanged
         ? {
             dirCache: {},
+            directoryErrors: {},
             expandedDirs: {},
-            selectedFilePath: null,
-            selectedFileContent: null,
-            selectedFilePreview: null,
           }
         : {}),
     });
@@ -2693,8 +2674,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       const nextTabs = s.sidePaneTabs.filter(
         (t) =>
-          (!t.subagentId || !deletedSubIds.has(t.subagentId)) &&
-          (!t.artifactId || Boolean(nextArtifacts[t.artifactId]))
+          !t.subagentId || !deletedSubIds.has(t.subagentId)
       );
       const activeTabStillValid = nextTabs.some((t) => t.id === s.activeSidePaneTabId);
 
@@ -2707,7 +2687,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         resumableSessions: nextResumable,
         artifacts: nextArtifacts,
         activeArtifactId:
-          s.activeArtifactId && nextArtifacts[s.activeArtifactId]
+          s.activeConversationId !== id && s.activeArtifactId && nextArtifacts[s.activeArtifactId]
             ? s.activeArtifactId
             : null,
         subagentsById: nextSubs,
@@ -2755,9 +2735,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           ...(pathChanged
             ? {
                 dirCache: {},
+                directoryErrors: {},
                 expandedDirs: {},
-                selectedFilePath: null,
-                selectedFileContent: null,
               }
             : {}),
         };
@@ -2778,9 +2757,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...(pathChanged
           ? {
               dirCache: {},
+              directoryErrors: {},
               expandedDirs: {},
-              selectedFilePath: null,
-              selectedFileContent: null,
             }
           : {}),
       };
@@ -2810,16 +2788,39 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   openArtifact: (artifactId) => {
     set((s) => ({
-      ...upsertSidePaneTab(s.sidePaneTabs, s.activeSidePaneTabId, s.sidePaneWidth, "artifacts", {
-        ...(artifactId ? { artifactId } : {}),
-      }),
-      ...(artifactId !== undefined ? { activeArtifactId: artifactId } : {}),
+      ...upsertSidePaneTab(s.sidePaneTabs, s.activeSidePaneTabId, s.sidePaneWidth, "artifacts"),
+      activeArtifactId: artifactId ?? null,
     }));
+  },
+
+  saveResponseArtifact: (messageId) => {
+    const state = get();
+    const conv = state.conversations.find((c) => c.id === state.activeConversationId);
+    const msg = conv?.messages.find((m) => m.id === messageId);
+    if (!conv || msg?.role !== "assistant" || msg.status !== "done") return;
+    const id = replyArtifactId(conv.id, messageId);
+    if (!state.artifacts[id]) {
+      const content = responseText(msg).trim();
+      if (!content) return;
+      const heading = content.match(/^#{1,6}\s+(.+)$/m)?.[1] ?? content.split("\n", 1)[0];
+      const title = heading.replace(/^[>#\s]+|[*`]/g, "").trim().slice(0, 52) || conv.title;
+      const doc: ArtifactDocument = {
+        id,
+        conversationId: conv.id,
+        kind: "report",
+        title,
+        content,
+        summary: "",
+        updatedAt: Date.now(),
+      };
+      set({ artifacts: { ...state.artifacts, [id]: doc } });
+    }
+    get().openArtifact(id);
   },
 
   approveArtifactFeedback: (artifactId) => {
     const artifact = get().artifacts[artifactId];
-    if (!artifact) return;
+    if (artifact?.conversationId !== get().activeConversationId) return;
     set((s) => ({
       artifacts: {
         ...s.artifacts,
@@ -3433,7 +3434,39 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => {
       const nextTrace = [event, ...state.eventTrace].slice(0, 250);
       let nextArtifacts = state.artifacts;
-      let nextActiveArtifactId = state.activeArtifactId;
+      // Documents belong to the root session. Creating one never replaces the open preview.
+      const recordArtifact = (
+        e: Extract<AgentEvent, { type: "artifact_upserted" }>,
+        conversationId: string,
+        msg: AssistantMessage,
+        sourceLabel?: string
+      ): AssistantMessage => {
+        const doc: ArtifactDocument = {
+          id: e.id,
+          conversationId,
+          sourceLabel,
+          title: e.title,
+          kind: e.kind,
+          summary: e.summary,
+          content: e.content,
+          updatedAt: e.timestamp,
+          requestFeedback: e.requestFeedback,
+          feedbackStatus: e.requestFeedback ? "pending" : undefined,
+        };
+        nextArtifacts = { ...nextArtifacts, [doc.id]: doc };
+        const ref: AssistantBlock = {
+          kind: "artifact_ref",
+          id: `art-ref-${doc.id}`,
+          artifactId: doc.id,
+          title: doc.title,
+          artifactKind: doc.kind,
+          summary: doc.summary,
+        };
+        const blocks = msg.blocks.some((b) => b.id === ref.id)
+          ? msg.blocks.map((b) => (b.id === ref.id ? ref : b))
+          : [...msg.blocks, ref];
+        return { ...msg, blocks };
+      };
       let nextSidePaneOpen = state.sidePaneOpen;
       let nextSidePaneTab = state.sidePaneTab;
       let nextSidePaneTabs = state.sidePaneTabs;
@@ -3447,10 +3480,13 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       if (event.type === "context_updated") {
         if (state.conversations.some(c => c.id === event.conversationId && c.activeRunId === event.runId)) {
-          nextContextByConv = {
-            ...nextContextByConv,
-            [event.conversationId]: event.breakdown,
-          };
+          // A completion or replay can carry the budget from before a
+          // settings change. Keep the measurement, show the live trigger.
+          nextContextByConv = syncContextWindowOnBreakdowns(
+            state.conversations,
+            state.agentConfig,
+            { ...nextContextByConv, [event.conversationId]: event.breakdown }
+          );
         }
       }
 
@@ -3661,6 +3697,12 @@ export const useAppStore = create<AppState>((set, get) => ({
                 },
               ],
             };
+            break;
+
+          case "artifact_upserted":
+            if (rootConvId && !cancelledRunIds.has(event.runId)) {
+              nextSub = { ...nextSub, messages: [recordArtifact(event, rootConvId, msg, sub.title)] };
+            }
             break;
 
           case "tool_completed":
@@ -3896,6 +3938,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               : state.activeSubagentId;
 
         return {
+          artifacts: nextArtifacts,
           subagentsById: { ...state.subagentsById, [subId]: nextSub },
           activeSubagentId: nextActiveSubId,
           sidePaneOpen: nextSidePaneOpen,
@@ -4321,61 +4364,9 @@ export const useAppStore = create<AppState>((set, get) => ({
 
           case "artifact_upserted": {
             if (isStaleRunEvent) return conv;
-            const doc: ArtifactDocument = {
-              id: event.id,
-              conversationId: conv.id,
-              title: event.title,
-              kind: event.kind,
-              summary: event.summary,
-              content: event.content,
-              requestFeedback: event.requestFeedback,
-              feedbackStatus: event.requestFeedback ? "pending" : undefined,
-              updatedAt: event.timestamp,
-            };
-            nextArtifacts = { ...nextArtifacts, [doc.id]: doc };
-            if (conv.id === state.activeConversationId) {
-              nextActiveArtifactId = doc.id;
-              const tabRes = upsertSidePaneTab(
-                nextSidePaneTabs,
-                nextActiveSidePaneTabId,
-                nextSidePaneWidth,
-                "artifacts",
-                { artifactId: doc.id }
-              );
-              nextSidePaneOpen = tabRes.sidePaneOpen;
-              nextSidePaneTab = tabRes.sidePaneTab;
-              nextSidePaneTabs = tabRes.sidePaneTabs;
-              nextActiveSidePaneTabId = tabRes.activeSidePaneTabId;
-              nextSidePaneWidth = tabRes.sidePaneWidth;
-              nextBrowserFullView = false;
-            }
-
-            const refBlockId = `art-ref-${doc.id}`;
             return {
               ...conv,
-              messages: updateAssistant((msg) => ({
-                ...msg,
-                blocks: upsertBlock(
-                  msg.blocks,
-                  refBlockId,
-                  () => ({
-                    kind: "artifact_ref",
-                    id: refBlockId,
-                    artifactId: doc.id,
-                    title: doc.title,
-                    artifactKind: doc.kind,
-                    summary: doc.summary,
-                  }),
-                  () => ({
-                    kind: "artifact_ref",
-                    id: refBlockId,
-                    artifactId: doc.id,
-                    title: doc.title,
-                    artifactKind: doc.kind,
-                    summary: doc.summary,
-                  })
-                ),
-              })),
+              messages: updateAssistant((msg) => recordArtifact(event, conv.id, msg)),
             };
           }
 
@@ -4609,7 +4600,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         conversations: nextConversations,
         artifacts: nextArtifacts,
-        activeArtifactId: nextActiveArtifactId,
         sidePaneOpen: nextSidePaneOpen,
         sidePaneTab: nextSidePaneTab,
         sidePaneTabs: nextSidePaneTabs,
@@ -4653,9 +4643,9 @@ useAppStore.subscribe((state, prev) => {
   ) {
     return;
   }
-  // Queue transitions must survive an abrupt shutdown even while another
+  // Queues and new artifacts must survive an abrupt shutdown even while another
   // conversation is streaming and its ordinary history writes are throttled.
-  if (state.queuedMessagesByConversation !== prev.queuedMessagesByConversation) {
+  if (state.queuedMessagesByConversation !== prev.queuedMessagesByConversation || state.artifacts !== prev.artifacts) {
     flushPersistNow(state);
   } else {
     schedulePersist(state);

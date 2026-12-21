@@ -22,6 +22,9 @@
 
 ## Highlights
 
+- **Context compaction** — Set the default window and shared trigger ratio in **Settings → Context & Rules**. Entering a token count sets the shared ratio using the current model's effective window. Individual model windows take precedence. Open **Context** in the header to see current usage and the trigger. **Total** shows cumulative billable usage. Explicit upstream context overflows are labeled separately.
+- **Session artifacts** — The right-hand card lists documents and files from the current conversation and its subagents. Open a document to read or copy its source, or open a file in its own preview tab. Hover over a completed reply to choose **Save as artifact**. Documents and saved replies stay in local session storage. File previews read the current copy on disk.
+- **Image input** — Choose a vision model and paste a screenshot with `⌘V` or `Ctrl+V`, drop images into the composer, or click **Attach images**. Thumbnails appear above the input. Click one to preview it or use × to remove it. Send images alone or with text, queue them, or steer a running task. Each message accepts up to 8 images of up to 10 MB each. Model requests include up to 8 images, prioritizing the current turn.
 - **Tail-Anchored Pinned Context & ~99% KV Cache Reuse** — Instead of stuffing mutable plans and rules at token 0 (where 200K+ histories dilute attention and every plan edit invalidates the entire prefix cache), Zero keeps an immutable 13-token `systemPrompt` + append-only history prefix, and **ephemerally anchors all 5+1 never-compressed core modules right at the tail** on every loop iteration (*Hard Constraints*, *Original User Request*, *Current Plan*, *Progressive Skills*, *MCP Directory*, plus *Core Tools*). When context approaches the configured budget (up to **1M tokens**), only middle working history is summarized by the LLM.
 - **Input Queueing & Mid-Run Interjection with Context Continuity** — Keep typing while an agent is running: press `Enter` to queue follow-up prompts FIFO (with one-click **Steer / Edit / Remove** controls in the queue tray and automatic dispatch on completion), or press `⌘↵` / click **Steer** to interject directly into the active run at the next protocol-safe turn boundary. Interjections chain seamlessly into both working history and tail-pinned `<pinned_core_context>`, letting the **Agent** decide whether to update, replace, or clear the active plan.
 - **Unlimited Loop + Agent-Owned Plan Sync + Plan Completion Gate** — No artificial step caps. Existing plans stay preserved across queued turns and mid-run interjections so the agent explicitly owns plan direction (`plan.set` / `update` / `add` / `remove` / `clear`), backed by an engine-level **Plan Completion Gate** and a bottom goal dock whose progress, skipped/failed counts, and running/paused indicators stay strictly synced with backend state.
@@ -52,7 +55,7 @@ flowchart LR
     Bridge["AgentBridge (IPC)"]
     Loop["AgentLoopEngine\nUnlimited Loop + Subagents"]
     Ctx["ContextManager\nTail-Anchored Pinned Core\n+ LLM Compaction"]
-    Tools["Core Tools (10) + Native MCP"]
+    Tools["Core Tools (11) + Native MCP"]
     Tasks["TaskManager\n20-min Watchdog + Callbacks"]
     Store["SessionStore · SkillStore · ConfigStore"]
     Browser["BrowserEngine\npersist:zero-browser\nWebView ⇄ Headless"]
@@ -132,6 +135,7 @@ Zero solves both simultaneously by splitting each LLM request into an **immutabl
 | --- | --- |
 | `browser` | Full control over built-in Chromium (`navigate`, `snapshot`, `click`, `type`, `scroll`, `evaluate`, `screenshot`, `cookies`, `network`, `console`, WebView/Headless tabs) |
 | `fs` | File operations (`list`, `read`, `write`, `edit`, `search`, `mkdir`, `delete`) |
+| `artifact` | Create or update a plan, report, walkthrough or code document in the session (up to 512 KiB per body) |
 | `exec` | Tracked shell execution with process-group cleanup, live streaming output, background mode, and 20-minute watchdog checkpoints |
 | `computer` | Local OS utilities (`info`, clipboard, active/open app, notifications, screenshot, keystroke) |
 | `plan` | Dynamic execution plan updates (`set`, single/batch `update`, `add`, `remove`, `clear`) enforced by Plan Completion Gate |
@@ -206,7 +210,7 @@ zero/
 │   └── agent/
 │       ├── agentLoop.ts        # Unlimited agent loop, snapshot resume & subagent runner
 │       ├── contextManager.ts   # Pinned core compiler, token estimator & LLM compaction
-│       ├── coreTools.ts        # 10 lean core tools + native MCP dispatcher
+│       ├── coreTools.ts        # 11 lean core tools + native MCP dispatcher
 │       ├── llmClient.ts        # Multi-protocol streaming LLM client + thinking support
 │       ├── mcpManager.ts       # Streamable HTTP / SSE / Stdio MCP JSON-RPC client
 │       ├── taskManager.ts      # Long-task tracker, 20-min watchdog & session callbacks

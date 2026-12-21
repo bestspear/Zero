@@ -1,3 +1,4 @@
+import { MAX_VISION_IMAGES_PER_REQUEST } from "../../shared/modelInput";
 import { computeCompactionTriggerTokens } from "./configStore";
 import type { McpManager } from "./mcpManager";
 import { sanitizeMiddleMessages } from "./messageSanitizer";
@@ -256,31 +257,34 @@ function serializeMiddleMessage(m: MiddleMessage): string {
   return `ASSISTANT: ${m.content}${tc}`;
 }
 
-function estimateMiddleMessageTokens(m: MiddleMessage): number {
-  let tokens = estimateTokens(serializeMiddleMessage(m)) + 8;
-  // Multimodal images typically consume ~800-1400 vision tokens each across OpenAI/Anthropic/Gemini
-  if (m.role === "user" && m.images && m.images.length > 0) {
-    tokens += m.images.length * 1000;
-  }
-  // Reasoning providers (DeepSeek/Kimi/MiniMax/GLM/Qwen & Anthropic) replay thinking blocks
-  // on assistant tool-calling turns; include them in budget accounting so compaction triggers on time.
-  if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
-    if (m.thinking) {
-      tokens += estimateTokens(m.thinking);
-    }
-    if (m.anthropicThinkingBlocks && m.anthropicThinkingBlocks.length > 0) {
-      for (const blk of m.anthropicThinkingBlocks) {
-        const text =
-          typeof blk.thinking === "string"
-            ? blk.thinking
-            : typeof blk.data === "string"
-              ? blk.data
-              : "";
-        if (text) tokens += estimateTokens(text);
+// Count only the history actually replayed by the wire adapters. Completed
+// OpenAI tool chains drop reasoning, Anthropic replays signed blocks (not
+// their duplicate text), and image hydration has one cap per request.
+function estimateHistoryTokens(messages: MiddleMessage[], config: ContextConfig): number {
+  let tokens = 0;
+  let imageCount = 0;
+  let currentChain = messages.at(-1)?.role !== "assistant";
+  const openAiReasoning =
+    config.provider !== "anthropic" && config.provider !== "gemini" &&
+    !config.baseUrl?.toLowerCase().includes("api.openai.com");
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    tokens += estimateTokens(serializeMiddleMessage(m)) + 8;
+    if (m.role === "user") {
+      imageCount += m.images?.length ?? 0;
+      currentChain = false;
+    } else if (m.role === "assistant") {
+      if (config.provider === "anthropic" && config.thinkingEnabled) {
+        for (const block of m.anthropicThinkingBlocks ?? []) {
+          const text = block.thinking ?? block.data;
+          if (typeof text === "string") tokens += estimateTokens(text);
+        }
+      } else if (openAiReasoning && currentChain && m.toolCalls?.length && m.thinking) {
+        tokens += estimateTokens(m.thinking);
       }
     }
   }
-  return tokens;
+  return tokens + Math.min(imageCount, MAX_VISION_IMAGES_PER_REQUEST) * 1000;
 }
 
 export type ContextConfig = Pick<
@@ -288,6 +292,10 @@ export type ContextConfig = Pick<
   "contextWindowTokens" | "compactionThreshold" | "hardConstraints"
 > & {
   model?: string;
+  provider?: AgentConfig["providers"][number]["protocol"];
+  providerId?: string;
+  baseUrl?: string;
+  thinkingEnabled?: boolean;
   autoApprove?: boolean;
   fullAccess?: boolean;
 };
@@ -459,16 +467,14 @@ export class ContextManager {
       });
     }
 
-    let middleHistoryTokens = 0;
-    for (const m of session.middleMessages) {
-      rawMessages.push(m);
-      middleHistoryTokens += estimateMiddleMessageTokens(m);
-    }
+    for (const m of session.middleMessages) rawMessages.push(m);
 
     // Guarantee 100% wire-protocol validity across ALL providers (closes any dangling toolCalls,
     // bridges tool->user transitions, merges consecutive user/assistant turns, removes orphan tools).
     // Byte-identical no-op on healthy histories so ~99% KV cache hit rate is preserved!
     const messages: MiddleMessage[] = sanitizeMiddleMessages(rawMessages).messages;
+    // A prior summary is a separate item in the breakdown, included only once.
+    const middleHistoryTokens = Math.max(0, estimateHistoryTokens(messages, config) - compactedSummaryTokens);
 
     // Ephemerally anchor ALL never-compressed fixed modules at the tail right next to
     // the latest prompt / loop cue (NEVER mutating `session.middleMessages`!).
@@ -540,21 +546,22 @@ export class ContextManager {
       typeof session.lastMeasuredEstimatedTokens === "number" &&
       Number.isFinite(session.lastMeasuredEstimatedTokens) &&
       session.lastMeasuredEstimatedTokens > 0 &&
-      (!config.model ||
-        !session.lastMeasuredModel ||
-        session.lastMeasuredModel === config.model);
+      (!config.model || session.lastMeasuredModel === config.model) &&
+      (!config.providerId || session.lastMeasuredProviderId === config.providerId);
 
     let totalTokens = estimatedTotalTokens;
     let tokenSource: "api" | "estimated" = "estimated";
     if (hasValidApiCalibration) {
       const measured = session.lastMeasuredPromptTokens!;
       const baseEst = session.lastMeasuredEstimatedTokens!;
-      const ratio = Math.max(0.75, Math.min(2.8, measured / baseEst));
+      // Anchor both directions at the actual measurement. A bounded rate
+      // for *new* text must never rescale the whole prompt when it shrinks.
       const deltaEst = estimatedTotalTokens - baseEst;
-      totalTokens =
-        deltaEst >= 0
-          ? Math.max(1, Math.round(measured + deltaEst * ratio))
-          : Math.max(1, Math.round(estimatedTotalTokens * ratio));
+      const growthRate = Math.max(0.75, Math.min(2.8, measured / baseEst));
+      const projected = deltaEst < 0
+        ? measured * (estimatedTotalTokens / baseEst)
+        : measured + deltaEst * growthRate;
+      totalTokens = Math.max(1, Math.round(projected));
       tokenSource = "api";
     }
 
@@ -577,6 +584,7 @@ export class ContextManager {
       estimatedTotalTokens,
       totalTokens,
       tokenSource,
+      calibratedFromTokens: hasValidApiCalibration ? session.lastMeasuredPromptTokens : undefined,
       contextWindowTokens: config.contextWindowTokens,
       compactionThreshold: config.compactionThreshold,
       compactionTriggerTokens,
@@ -727,6 +735,7 @@ export class ContextManager {
     session.lastMeasuredPromptTokens = undefined;
     session.lastMeasuredEstimatedTokens = undefined;
     session.lastMeasuredModel = undefined;
+    session.lastMeasuredProviderId = undefined;
 
     const after = this.compile(session, config, coreTools);
     return {
@@ -823,6 +832,7 @@ export class ContextManager {
     session.lastMeasuredPromptTokens = undefined;
     session.lastMeasuredEstimatedTokens = undefined;
     session.lastMeasuredModel = undefined;
+    session.lastMeasuredProviderId = undefined;
 
     const after = this.compile(session, config, coreTools);
     return {

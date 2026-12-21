@@ -38,6 +38,7 @@ const {
   ConfigStore,
   callLlm,
   fetchProviderModels,
+  isContextOverflowError,
   sanitizeMiddleMessages,
   validateMessageProtocol,
 } = createRequire(import.meta.url)(outfile);
@@ -389,12 +390,18 @@ test("premature OpenAI SSE EOF (empty drop and truncated tool JSON) automaticall
     if (attempt === 2) {
       // Disconnected mid-tool-call arguments without [DONE] or finish_reason
       return streamingResponse(
-        sse(delta({ tool_calls: [{ index: 0, id: "tc-1", function: { name: "fs", arguments: '{"action":"re' } }] }))
+        sse(
+          delta({
+            tool_calls: [{ index: 0, id: "tc-1", function: { name: "fs", arguments: '{"action":"re' } }],
+          })
+        )
       );
     }
     return streamingResponse(
       sse(
-        delta({ tool_calls: [{ index: 0, id: "tc-1", function: { name: "fs", arguments: '{"action":"read"}' } }] }),
+        delta({
+          tool_calls: [{ index: 0, id: "tc-1", function: { name: "fs", arguments: '{"action":"read"}' } }],
+        }),
         { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
         "[DONE]"
       )
@@ -472,4 +479,53 @@ test("stream inactivity timeout triggers onRetry with hadPartialOutput and recov
   assert.equal(retries[0].reason, "stream timeout");
   assert.equal(retries[0].hadPartialOutput, true);
   assert.equal(res.text, "full answer");
+});
+
+test("only explicit prompt or context errors allow automatic overflow recovery", () => {
+  for (const message of [
+    "context_length_exceeded",
+    "Maximum context length exceeded",
+    "The input token count (210459) exceeds the maximum number of tokens allowed (200000).",
+    "This model's maximum context length is 128000 tokens. However, you requested 134561 tokens.",
+    "prompt is too long: 201001 tokens > 200000 maximum",
+    "上下文长度超过模型最大值",
+    "输入长度超出限制",
+  ])
+    assert.equal(isContextOverflowError(message), true, message);
+  for (const message of [
+    "LLM API error (400): invalid_request",
+    "LLM API error (422): bad request",
+    "HTTP 413 payload too large",
+    "Exceeded monthly token limit",
+    "token limit per minute exceeded",
+    "rate_limit_exceeded: too many input tokens per minute",
+    "max_tokens exceeds the maximum context length",
+    "max_completion_tokens exceeds maximum output length",
+    "invalid context_length parameter",
+    "Unknown parameter: tools[2].type",
+    "image size exceeds maximum",
+    "请求体超过最大长度",
+    "输出长度超过最大上下文",
+    "余额超出限制",
+  ])
+    assert.equal(isContextOverflowError(message), false, message);
+});
+
+test("stream usage rejection retries once without that field and preserves prompt and thinking options", async (t) => {
+  const bodies = [];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    const body = JSON.parse(init.body);
+    bodies.push(body);
+    if (body.stream_options)
+      return Response.json({ error: { message: "Unknown field stream_options" } }, { status: 422 });
+    return streamingResponse(sse(delta({ content: "OK" }), "[DONE]"));
+  });
+  const opts = { providerId: "strict-sse", model: "mock-qwen3" };
+  assert.equal((await chat(opts)).text, "OK");
+  assert.equal((await chat(opts)).text, "OK");
+  assert.equal(bodies.length, 3);
+  const { stream_options, ...initial } = bodies[0];
+  assert.equal(stream_options.include_usage, true);
+  assert.deepEqual(bodies[1], initial);
+  assert.deepEqual(bodies[2], initial);
 });

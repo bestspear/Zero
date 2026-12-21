@@ -72,7 +72,7 @@ export class AgentBridge {
     }
   >();
 
-  constructor(mainWindow: BrowserWindow, browserEngine: BrowserEngine) {
+  constructor(mainWindow: BrowserWindow, browserEngine: BrowserEngine, selectedFiles?: ReadonlySet<string>) {
     this.mainWindow = mainWindow;
     const storageDir = path.join(app.getPath("userData"), "zero-agent-data");
     this.configStore = new ConfigStore(storageDir);
@@ -98,6 +98,7 @@ export class AgentBridge {
       mcpManager: this.mcpManager,
       usageStore: this.usageStore,
       pastedImagesDir: path.join(storageDir, "pasted-images"),
+      selectedFiles,
     });
 
     // Reload replaces the renderer without stopping its agent. Keep events

@@ -13,6 +13,10 @@ const desktopApi = {
       ipcRenderer.invoke("workspace:listDir", root, relPath),
     readFile: (root: string, relPath: string) =>
       ipcRenderer.invoke("workspace:readFile", root, relPath),
+    checkFiles: (root: string, paths: string[]) =>
+      ipcRenderer.invoke("workspace:checkFiles", root, paths),
+    findByName: (root: string, name: string) =>
+      ipcRenderer.invoke("workspace:findByName", root, name),
     previewFile: (
       root: string,
       targetPath: string,

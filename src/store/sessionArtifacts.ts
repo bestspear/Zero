@@ -1,3 +1,4 @@
+import { fromMarkdown } from "mdast-util-from-markdown";
 import type {
   ArtifactDocument,
   AssistantMessage,
@@ -5,21 +6,18 @@ import type {
   DiffPayload,
   SubagentViewState,
   ToolCallBlock,
+  TextBlock,
 } from "../types/agent";
 import {
   getFileCategory,
   parseFilePathRef,
   splitTextWithFilePaths,
   type DetectedFileCategory,
+  type DetectedFilePath,
 } from "../utils/filePathDetector";
-import { conversationSubagents } from "./conversationActivity";
+import { resolveRootConversationId } from "./conversationActivity";
 
-export type SessionArtifactSource =
-  | "document"
-  | "created"
-  | "edited"
-  | "screenshot"
-  | "output";
+export type SessionArtifactSource = "document" | "created" | "edited" | "screenshot" | "output";
 
 export interface SessionArtifactItem {
   id: string;
@@ -30,6 +28,8 @@ export interface SessionArtifactItem {
   name: string;
   category: DetectedFileCategory;
   source: SessionArtifactSource;
+  /** Mentioned as a bare code filename, with no link, tool or directory. */
+  inferredNameOnly?: boolean;
   /** Subagent title when this artifact came from a child subagent */
   sourceLabel?: string;
   additions?: number;
@@ -45,36 +45,29 @@ const SOURCE_PRIORITY: Record<SessionArtifactSource, number> = {
   output: 1,
 };
 
-/** High-signal deliverable categories always surfaced when emitted in assistant output */
-const DELIVERABLE_CATEGORIES = new Set<DetectedFileCategory>([
-  "image",
-  "pdf",
-  "spreadsheet",
-  "document",
-  "presentation",
-  "markdown",
-  "archive",
-  "audio",
-  "video",
-  "data",
-]);
-
-function normalizeArtifactPath(rawPath: string, workspacePath?: string): string {
+export function normalizeArtifactPath(rawPath: string, workspacePath?: string): string {
+  if (typeof rawPath !== "string") return "";
   let cleaned = rawPath.trim().replace(/\\/g, "/");
-  if (/^file:\/\//i.test(cleaned)) {
-    cleaned = cleaned.replace(/^file:\/\/localhost/i, "").replace(/^file:\/\//i, "");
-    if (/^\/[A-Za-z]:\//.test(cleaned)) cleaned = cleaned.slice(1);
-    try {
-      cleaned = decodeURIComponent(cleaned);
-    } catch {
-      // keep raw
-    }
+  if (/^file:\//i.test(cleaned)) {
+    cleaned = parseFilePathRef(cleaned)?.path ?? "";
   }
-  const normRoot = (workspacePath || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!cleaned || cleaned.includes("\0") || /^(?:[a-z][\w+.-]*:\/\/|data:)/i.test(cleaned)) return "";
+  // fs resolves paths relative to the project. Normalize equivalent spellings
+  // before deduplication and deletes, retaining leading ../ and absolute roots.
+  const prefix = cleaned.match(/^(?:[a-z]:\/|\/\/|\/|~\/)/i)?.[0] ?? "";
+  const parts: string[] = [];
+  for (const part of cleaned.slice(prefix.length).split("/")) {
+    if (!part || part === ".") continue;
+    if (part === ".." && parts.length && parts.at(-1) !== "..") parts.pop();
+    else parts.push(part);
+  }
+  if (!parts.length || parts.at(-1) === "..") return "";
+  cleaned = prefix + parts.join("/") + (cleaned.endsWith("/") ? "/" : "");
+  const normRoot =
+    typeof workspacePath === "string" ? workspacePath.trim().replace(/\\/g, "/").replace(/\/+$/, "") : "";
   if (normRoot && (cleaned === normRoot || cleaned.startsWith(`${normRoot}/`))) {
     cleaned = cleaned.slice(normRoot.length).replace(/^\/+/, "");
   }
-  cleaned = cleaned.replace(/^\.\//, "");
   return cleaned;
 }
 
@@ -88,185 +81,147 @@ function extOf(name: string): string {
   return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
-/**
- * Extract candidate file paths mentioned in an assistant markdown response while
- * skipping fenced code blocks (``` ... ```) so example snippets aren't treated as deliverables.
- */
-function extractPathsFromAssistantText(markdown: string): Array<{
-  path: string;
-  category: DetectedFileCategory;
-  explicitDeliverable: boolean;
-}> {
-  if (!markdown || markdown.length < 4) return [];
-
-  // Strip fenced code blocks (```...``` and ~~~...~~~)
-  const stripped = markdown
-    .replace(/```[\s\S]*?```/g, "\n")
-    .replace(/~~~[\s\S]*?~~~/g, "\n");
-
-  const results: Array<{
-    path: string;
-    category: DetectedFileCategory;
-    explicitDeliverable: boolean;
-  }> = [];
-
-  // 1. Markdown links and images: ![alt](target) and [label](target)
-  const mdLinkRe = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
-  let m: RegExpExecArray | null;
-  while ((m = mdLinkRe.exec(stripped)) !== null) {
-    const href = m[1];
-    if (/^(https?:|mailto:|#)/i.test(href)) continue;
-    const parsed = parseFilePathRef(href, { allowBareFilename: true });
-    if (parsed) {
-      results.push({
-        path: parsed.path,
-        category: parsed.category,
-        explicitDeliverable: true,
-      });
-    }
-  }
-
-  // 2. Inline code spans (`path/to/file.ext`)
-  const inlineCodeRe = /`([^`\n]{3,260})`/g;
-  while ((m = inlineCodeRe.exec(stripped)) !== null) {
-    const parsed = parseFilePathRef(m[1], { allowBareFilename: true });
-    if (parsed) {
-      const hasSlash = parsed.path.includes("/") || parsed.path.includes("\\");
-      const ext = parsed.extension.replace(/^\./, "");
-      const isHtml = ext === "html" || ext === "htm";
-      if (DELIVERABLE_CATEGORIES.has(parsed.category) || isHtml || hasSlash) {
-        results.push({
-          path: parsed.path,
-          category: parsed.category,
-          explicitDeliverable: DELIVERABLE_CATEGORIES.has(parsed.category) || isHtml,
-        });
-      }
-    }
-  }
-
-  // 3. Bare paths in plain prose (excluding markdown link targets & backtick spans already processed)
-  const plainProse = stripped
-    .replace(mdLinkRe, " ")
-    .replace(inlineCodeRe, " ");
-  for (const seg of splitTextWithFilePaths(plainProse)) {
-    if (seg.type !== "file") continue;
-    const f = seg.file;
-    const hasSlash = f.path.includes("/") || f.path.includes("\\");
-    const ext = f.extension.replace(/^\./, "");
-    const isHtml = ext === "html" || ext === "htm";
-    if (DELIVERABLE_CATEGORIES.has(f.category) || isHtml || hasSlash) {
-      results.push({
-        path: f.path,
-        category: f.category,
-        explicitDeliverable: DELIVERABLE_CATEGORIES.has(f.category) || isHtml,
-      });
-    }
-  }
-
-  return results;
+interface Reference {
+  rawPath: string;
+  inferredNameOnly?: boolean;
 }
 
-function collectFromToolBlock(
-  block: ToolCallBlock,
-  timestamp: number,
-  workspacePath: string | undefined,
-  sourceLabel: string | undefined,
-  upsertFile: (entry: {
-    rawPath: string;
-    source: SessionArtifactSource;
-    sourceLabel?: string;
-    additions?: number;
-    deletions?: number;
-    updatedAt: number;
-  }) => void
-) {
-  if (block.status !== "success") return;
+const referencesByBlock = new WeakMap<TextBlock, { content: string; references: Reference[] }>();
 
-  // 1. Diff-bearing tool call (fs.write / fs.edit)
-  if (block.diff?.filePath) {
-    const isWrite = block.name === "fs" && block.input?.action === "write";
-    upsertFile({
-      rawPath: block.diff.filePath,
-      source: isWrite ? "created" : "edited",
-      sourceLabel,
-      additions: block.diff.additions,
-      deletions: block.diff.deletions,
-      updatedAt: timestamp,
-    });
-    return;
+/** Use the same Markdown syntax as the chat. A link label, example code block
+ * or URI query is not a second deliverable. Cache the results on immutable
+ * text blocks so streamed updates do not reparse previous responses. */
+function extractPathsFromAssistantText(block: TextBlock): Reference[] {
+  const text = block.content;
+  if (typeof text !== "string" || !/[.\[`/\\]/.test(text)) return [];
+  const cached = referencesByBlock.get(block);
+  if (cached && cached.content === text) return cached.references;
+  const references: Reference[] = [];
+  const include = (file: DetectedFilePath | null, linked = false) => {
+    if (!file) return;
+    const bare = !linked && file.category === "code" && !/[\\/]/.test(file.path);
+    references.push(bare ? { rawPath: file.path, inferredNameOnly: true } : { rawPath: file.path });
+  };
+  try {
+    const tree = fromMarkdown(text);
+    const definitions = new Map<string, string>();
+    const links: Array<{ url?: string; identifier?: string }> = [];
+    const nodes = [...tree.children].reverse();
+    while (nodes.length) {
+      const node = nodes.pop()!;
+      switch (node.type) {
+        case "definition":
+          if (!definitions.has(node.identifier)) definitions.set(node.identifier, node.url);
+          break;
+        case "link":
+        case "image":
+        case "linkReference":
+        case "imageReference":
+          links.push(node);
+          break;
+        case "inlineCode":
+          include(parseFilePathRef(node.value));
+          break;
+        case "text":
+          for (const segment of splitTextWithFilePaths(node.value)) {
+            if (segment.type === "file") include(segment.file);
+          }
+          break;
+        default:
+          if ("children" in node) {
+            for (let i = node.children.length - 1; i >= 0; i--) nodes.push(node.children[i]);
+          }
+      }
+    }
+    for (const link of links) {
+      const href = link.url ?? definitions.get(link.identifier ?? "");
+      if (href && !href.startsWith("#")) include(parseFilePathRef(href, { markdownLink: true }), true);
+    }
+  } catch {
+    // Malformed history should not hide real tool outputs or crash the sidebar.
   }
+  referencesByBlock.set(block, { content: text, references });
+  return references;
+}
 
-  // 2. fs.write / fs.edit without diff payload
-  if (
-    block.name === "fs" &&
-    (block.input?.action === "write" || block.input?.action === "edit") &&
-    typeof block.input?.path === "string" &&
-    block.input.path.trim()
-  ) {
-    upsertFile({
-      rawPath: block.input.path.trim(),
-      source: block.input.action === "write" ? "created" : "edited",
-      sourceLabel,
-      updatedAt: timestamp,
-    });
-    return;
+interface FileEvent extends Reference {
+  source: SessionArtifactSource | "deleted" | "failed";
+  sourceLabel?: string;
+  additions?: number;
+  deletions?: number;
+  updatedAt: number;
+}
+
+// Restored subagents mark every tool result as "success", even if it was
+// denied, interrupted or threw. Without a recorded diff only accept the
+// acknowledgements emitted by coreTools for that particular fs action.
+function confirmedFsPath(action: unknown, output: string): string | undefined {
+  switch (action) {
+    case "write": return /^Wrote \d+ chars to (.+)$/.exec(output)?.[1];
+    case "edit": return /^Updated (.+)$/.exec(output)?.[1];
+    case "delete": return /^Deleted (.+)$/.exec(output)?.[1];
   }
+}
 
-  // 3. Desktop screenshot (`computer.screenshot`) returning JSON `{ path, bytes }`
-  if (
-    block.name === "computer" &&
-    block.input?.action === "screenshot" &&
-    typeof block.output === "string" &&
-    block.output.trim().startsWith("{")
-  ) {
+function toolFileEvent(block: ToolCallBlock, timestamp: number, sourceLabel?: string): FileEvent | null {
+  if (block.status === "running") return null;
+  const updatedAt =
+    typeof block.startedAt === "number" ? block.startedAt + Math.max(0, block.durationMs || 0) : timestamp;
+  const action = block.name === "fs" ? block.input?.action : undefined;
+  const diffPath = typeof block.diff?.filePath === "string" && block.diff.filePath.trim();
+  if (diffPath || action === "write" || action === "edit" || action === "delete") {
+    const confirmedPath = typeof block.output === "string" && confirmedFsPath(action, block.output.trim());
+    const inputPath = typeof block.input?.path === "string" && block.input.path.trim();
+    const rawPath = diffPath || confirmedPath || inputPath;
+    if (!rawPath) return null;
+    const failed =
+      block.status !== "success" || (!diffPath && block.output !== undefined && !confirmedPath);
+    if (action === "delete") return failed ? null : { rawPath, source: "deleted", updatedAt };
+    return {
+      rawPath,
+      source: failed ? "failed" : action === "write" && !block.diff?.deletions ? "created" : "edited",
+      additions: block.diff?.additions,
+      deletions: block.diff?.deletions,
+      sourceLabel,
+      updatedAt,
+    };
+  }
+  const screenshot =
+    (block.name === "computer" && block.input?.action === "screenshot") ||
+    (block.name === "browser" &&
+      (block.input?.action === "screenshot" || block.input?.action === "browser_screenshot")) ||
+    block.name === "browser_screenshot";
+  if (screenshot && block.status === "success" && typeof block.output === "string") {
     try {
-      const parsed = JSON.parse(block.output) as { path?: string };
-      if (typeof parsed.path === "string" && parsed.path.trim()) {
-        upsertFile({
-          rawPath: parsed.path.trim(),
-          source: "screenshot",
-          sourceLabel,
-          updatedAt: timestamp,
-        });
+      const parsed = JSON.parse(block.output);
+      if (
+        !parsed?.error && parsed?.ok !== false &&
+        typeof parsed?.path === "string" &&
+        getFileCategory(extOf(parsed.path.trim())) === "image"
+      ) {
+        return { rawPath: parsed.path, source: "screenshot", sourceLabel, updatedAt };
       }
     } catch {
-      // ignore non-JSON output
+      // A truncated tool output is not evidence that a screenshot was saved.
     }
-    return;
   }
-
-  // Avoid warning on unused workspacePath parameter (kept for future tool path resolution)
-  void workspacePath;
+  return null;
 }
 
-function scanAssistantMessages(
-  messages: AssistantMessage[],
-  workspacePath: string | undefined,
-  sourceLabel: string | undefined,
-  upsertFile: (entry: {
-    rawPath: string;
-    source: SessionArtifactSource;
-    sourceLabel?: string;
-    additions?: number;
-    deletions?: number;
-    updatedAt: number;
-  }) => void
-) {
-  for (const msg of messages ?? []) {
-    const ts = msg.createdAt || 0;
-    for (const block of msg.blocks ?? []) {
-      if (block.kind === "tool_call") {
-        collectFromToolBlock(block, ts, workspacePath, sourceLabel, upsertFile);
-      } else if (block.kind === "text" && block.content) {
-        const extracted = extractPathsFromAssistantText(block.content);
-        for (const item of extracted) {
-          // Only include paths with slashes OR rich deliverables (images, docs, PDFs, sheets, md, html, zip, data)
-          upsertFile({
-            rawPath: item.path,
-            source: "output",
-            sourceLabel,
-            updatedAt: ts,
-          });
+function scanMessages(messages: AssistantMessage[], events: FileEvent[], sub?: SubagentViewState) {
+  const sourceLabel = sub?.title;
+  for (const msg of messages) {
+    if (!Array.isArray(msg?.blocks)) continue;
+    const updatedAt = msg.createdAt || 0;
+    // A restored interrupted subagent can have a single synthetic "done" message.
+    const completed = msg.status === "done" && sub?.status !== "interrupted";
+    for (const block of msg.blocks) {
+      if (block?.kind === "tool_call") {
+        const event = toolFileEvent(block, updatedAt, sourceLabel);
+        if (event) events.push(event);
+      } else if (block?.kind === "text" && completed) {
+        for (const ref of extractPathsFromAssistantText(block)) {
+          events.push({ ...ref, source: "output", sourceLabel, updatedAt });
         }
       }
     }
@@ -277,10 +232,10 @@ function scanAssistantMessages(
  * Collects ALL artifacts ("产物") produced in a session:
  * 1. Explicit in-memory ArtifactDocuments (`artifact_upserted`)
  * 2. Files created or modified by the session (and its child subagents) via `fs.write` / `fs.edit` / `diffs`
- * 3. Tool-generated screenshots (`computer.screenshot`)
+ * 3. Tool-generated screenshots with an explicit saved path
  * 4. Output deliverables (reports, images, PDFs, spreadsheets, archives, HTML, scripts) referenced in assistant replies
  *
- * Results are cleanly deduplicated by normalized workspace path and ordered newest-first.
+ * Results are deduplicated by normalized path, newest first within generated files and references.
  */
 export function collectSessionArtifacts(params: {
   conversation: Conversation | undefined;
@@ -292,21 +247,34 @@ export function collectSessionArtifacts(params: {
   const { conversation, diffs, subagentsById, artifacts } = params;
   if (!conversation) return [];
 
-  const workspacePath = params.workspacePath || conversation.workspacePath;
+  const workspacePath = conversation.workspacePath || params.workspacePath;
   const byFileKey = new Map<string, SessionArtifactItem>();
   const docItems: SessionArtifactItem[] = [];
 
-  const upsertFile = (entry: {
-    rawPath: string;
-    source: SessionArtifactSource;
-    sourceLabel?: string;
-    additions?: number;
-    deletions?: number;
-    updatedAt: number;
-  }) => {
+  const hidden = new Set<string>();
+  const upsertFile = (entry: FileEvent) => {
     const normPath = normalizeArtifactPath(entry.rawPath, workspacePath);
-    if (!normPath || normPath.endsWith("/")) return;
-    const key = normPath.toLowerCase();
+    const key = entry.source === "deleted" ? normPath.replace(/\/+$/, "") : normPath;
+    if (!key || key.endsWith("/")) return;
+    if (entry.source === "deleted") {
+      // Session diffs predate the retained message history. An explicit deletion
+      // invalidates them, including files beneath a removed directory.
+      hidden.add(key);
+      for (const path of byFileKey.keys()) {
+        if (path === key || path.startsWith(key + "/")) byFileKey.delete(path);
+      }
+      return;
+    }
+    if (entry.source === "failed") {
+      if (byFileKey.get(key)?.source === "output") byFileKey.delete(key);
+      hidden.add(key);
+      return;
+    }
+    if (entry.source === "output") {
+      if (hidden.has(key) || [...hidden].some((dir) => key.startsWith(dir + "/"))) return;
+    } else {
+      hidden.delete(key);
+    }
     const name = fileBaseName(normPath);
     const category = getFileCategory(extOf(name));
     const existing = byFileKey.get(key);
@@ -318,6 +286,7 @@ export function collectSessionArtifacts(params: {
         name,
         category,
         source: entry.source,
+        ...(entry.inferredNameOnly ? { inferredNameOnly: true } : {}),
         sourceLabel: entry.sourceLabel,
         additions: entry.additions,
         deletions: entry.deletions,
@@ -326,61 +295,73 @@ export function collectSessionArtifacts(params: {
       return;
     }
 
-    const upgradeSource =
-      SOURCE_PRIORITY[entry.source] > SOURCE_PRIORITY[existing.source];
+    // Mentioning a generated file later does not change its author or date.
+    if (entry.source === "output" && existing.source !== "output") return;
+    const upgradeSource = SOURCE_PRIORITY[entry.source] > SOURCE_PRIORITY[existing.source];
     byFileKey.set(key, {
       ...existing,
+      inferredNameOnly: existing.inferredNameOnly && entry.inferredNameOnly,
       source: upgradeSource ? entry.source : existing.source,
-      sourceLabel: existing.sourceLabel || entry.sourceLabel,
-      additions:
-        typeof entry.additions === "number" ? entry.additions : existing.additions,
-      deletions:
-        typeof entry.deletions === "number" ? entry.deletions : existing.deletions,
-      updatedAt: Math.max(existing.updatedAt, entry.updatedAt),
+      sourceLabel: entry.source === "output" ? existing.sourceLabel || entry.sourceLabel : entry.sourceLabel,
+      additions: typeof entry.additions === "number" ? entry.additions : existing.additions,
+      deletions: typeof entry.deletions === "number" ? entry.deletions : existing.deletions,
+      updatedAt: entry.updatedAt,
     });
   };
 
   // 1. Explicit ArtifactDocuments belonging to this conversation
   for (const doc of Object.values(artifacts ?? {})) {
-    if (doc.conversationId !== conversation.id) continue;
+    if (!doc || doc.conversationId !== conversation.id || typeof doc.title !== "string") continue;
+    if (typeof doc.id !== "string" || !doc.id.trim()) continue;
     docItems.push({
       id: `doc:${doc.id}`,
       artifactId: doc.id,
       name: doc.title,
       category: doc.kind === "code" ? "code" : "markdown",
       source: "document",
-      updatedAt: doc.updatedAt,
+      sourceLabel: doc.sourceLabel,
+      updatedAt: doc.updatedAt || conversation.createdAt || 0,
     });
   }
 
   // 2. Session diffs (guarantees all modified files with +/- stats appear even if messages were pruned)
   const safeDiffs = Array.isArray(diffs) ? diffs : [];
-  for (let i = 0; i < safeDiffs.length; i++) {
+  // The store prepends the latest diff. Undated diffs are a fallback for
+  // pruned messages, so never assign them a fresh time on each new response.
+  for (let i = safeDiffs.length - 1; i >= 0; i--) {
     const diff = safeDiffs[i];
+    if (!diff || typeof diff.filePath !== "string") continue;
     upsertFile({
       rawPath: diff.filePath,
       source: diff.deletions === 0 && diff.additions > 0 ? "created" : "edited",
       additions: diff.additions,
       deletions: diff.deletions,
-      updatedAt: (conversation.updatedAt || 0) - (safeDiffs.length - i),
+      updatedAt: (conversation.createdAt || 0) - i,
     });
   }
 
   // 3. Primary conversation assistant messages (tool calls + output deliverables)
-  const primaryAssistantMsgs = (conversation.messages ?? []).filter(
-    (m): m is AssistantMessage => m.role === "assistant"
+  const events: FileEvent[] = [];
+  const primary = Array.isArray(conversation.messages) ? conversation.messages : [];
+  scanMessages(
+    primary.filter((m): m is AssistantMessage => m?.role === "assistant"),
+    events
   );
-  scanAssistantMessages(primaryAssistantMsgs, workspacePath, undefined, upsertFile);
 
-  // 4. Child subagent messages (roll subagent-produced reports/files/charts up to parent session!)
-  const subs = conversationSubagents(conversation.id, subagentsById ?? {});
-  for (const sub of subs) {
-    scanAssistantMessages(sub.messages ?? [], workspacePath, sub.title, upsertFile);
+  // 4. Merge parent and child operations chronologically. Later writes can
+  // recreate a deleted file, and a later deletion wins over a child output.
+  for (const sub of Object.values(subagentsById ?? {})) {
+    if (!sub?.id || !Array.isArray(sub.messages)) continue;
+    if (resolveRootConversationId(sub.id, subagentsById) !== conversation.id) continue;
+    scanMessages(sub.messages, events, sub);
   }
+  events.sort((a, b) => a.updatedAt - b.updatedAt);
+  for (const event of events) upsertFile(event);
 
   const all = [...docItems, ...byFileKey.values()];
   all.sort((a, b) => {
-    // Keep created/document/screenshot/edited deliverables above purely referenced files when timestamps tie
+    // A recent link to a reference should never displace actual session outputs.
+    if ((a.source === "output") !== (b.source === "output")) return a.source === "output" ? 1 : -1;
     if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
     return SOURCE_PRIORITY[b.source] - SOURCE_PRIORITY[a.source];
   });

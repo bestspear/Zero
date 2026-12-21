@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowRight,
+  BookmarkPlus,
   Check,
   Copy,
   FileCode2,
@@ -10,7 +11,8 @@ import {
   Server,
   Zap,
 } from "lucide-react";
-import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
+import { replyArtifactId, resolveConversationModel, responseText, useAppStore, useI18n } from "../store/useAppStore";
+import { HistoryFileChecks, useCurrentSessionFiles } from "../store/useSessionFiles";
 import type { AssistantMessage, UserMessage } from "../types/agent";
 import { AttachmentImageThumb, isImageFilePath } from "./AttachmentThumbnail";
 import { Composer } from "./Composer";
@@ -19,24 +21,24 @@ import { ZeroLogo } from "./Sidebar";
 import { AssistantBlockRenderer } from "./TimelineBlocks";
 import { buildTurnNavItems, TurnNavigator } from "./TurnNavigator";
 
-const UserTurn: React.FC<{ msg: UserMessage }> = React.memo(({ msg }) => {
+const UserTurn: React.FC<{ msg: UserMessage; workspacePath: string }> = React.memo(({ msg, workspacePath }) => {
   const t = useI18n();
   const locale = useAppStore((s) => s.locale);
-  const workspace = useAppStore((s) => s.workspace);
   const isZh = locale === "zh-CN";
   const [copied, setCopied] = useState(false);
   const openFilePreview = useAppStore((s) => s.openFilePreview);
   const setSidePaneTab = useAppStore((s) => s.setSidePaneTab);
   const toggleDir = useAppStore((s) => s.toggleDir);
 
-  const imageAttachments = useMemo(
-    () => msg.attachments.filter((att) => att.kind === "image" || isImageFilePath(att.path)),
-    [msg.attachments]
-  );
-  const otherAttachments = useMemo(
-    () => msg.attachments.filter((att) => att.kind !== "image" && !isImageFilePath(att.path)),
-    [msg.attachments]
-  );
+  const { imageAttachments, otherAttachments } = useMemo(() => {
+    const imageAttachments: UserMessage["attachments"] = [];
+    const otherAttachments: UserMessage["attachments"] = [];
+    for (const att of msg.attachments) {
+      const isImage = att.kind === "image" || (att.kind !== "folder" && isImageFilePath(att.path));
+      (isImage ? imageAttachments : otherAttachments).push(att);
+    }
+    return { imageAttachments, otherAttachments };
+  }, [msg.attachments]);
   const hasText = msg.content.trim().length > 0;
 
   const handleCopy = async () => {
@@ -63,12 +65,12 @@ const UserTurn: React.FC<{ msg: UserMessage }> = React.memo(({ msg }) => {
           <div className={`flex flex-wrap gap-2 ${hasText || otherAttachments.length > 0 ? "mb-2.5" : ""}`}>
             {imageAttachments.map((att) => (
               <AttachmentImageThumb
-                key={att.id}
+                key={JSON.stringify([workspacePath, att.path, att.id])}
                 attachment={att}
-                workspacePath={workspace.path}
+                workspacePath={workspacePath}
                 variant="bubble"
                 singleInBubble={imageAttachments.length === 1}
-                onPreview={() => openFilePreview({ path: att.path })}
+                onPreview={() => openFilePreview({ path: att.path, workspacePath })}
               />
             ))}
           </div>
@@ -84,7 +86,7 @@ const UserTurn: React.FC<{ msg: UserMessage }> = React.memo(({ msg }) => {
                     setSidePaneTab("files");
                     void toggleDir(att.path);
                   } else {
-                    openFilePreview({ path: att.path });
+                    openFilePreview({ path: att.path, workspacePath });
                   }
                 }}
                 className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -127,10 +129,10 @@ const AssistantTurn: React.FC<{
   const t = useI18n();
   const [copied, setCopied] = useState(false);
 
-  const fullText = msg.blocks
-    .filter((b) => b.kind === "text")
-    .map((b) => b.content)
-    .join("\n\n");
+  const fullText = responseText(msg);
+  const zh = useAppStore((s) => s.locale === "zh-CN");
+  const saveResponse = useAppStore((s) => s.saveResponseArtifact);
+  const saved = useAppStore((s) => Boolean(s.artifacts[replyArtifactId(conversationId, msg.id)]));
 
   const handleCopy = async () => {
     if (!fullText) return;
@@ -180,8 +182,8 @@ const AssistantTurn: React.FC<{
           </div>
         )}
 
-        {msg.status === "done" && fullText && (
-          <div className="mt-2 flex items-center gap-2 opacity-0 transition group-hover:opacity-100">
+        {msg.status === "done" && fullText.trim() && (
+          <div className="mt-2 flex items-center gap-2 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
             <button
               type="button"
               onClick={handleCopy}
@@ -194,6 +196,14 @@ const AssistantTurn: React.FC<{
               )}
               <span>{copied ? t.common.copied : t.chat.copyResponse}</span>
             </button>
+            <button
+              type="button"
+              onClick={() => saveResponse(msg.id)}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <BookmarkPlus size={12} />
+              {saved ? (zh ? "查看产物" : "View artifact") : (zh ? "保存为产物" : "Save as artifact")}
+            </button>
           </div>
         )}
       </div>
@@ -203,6 +213,7 @@ const AssistantTurn: React.FC<{
 
 export const ChatStage: React.FC = () => {
   const t = useI18n();
+  const sessionFiles = useCurrentSessionFiles();
   const locale = useAppStore((s) => s.locale);
   const activeConv = useAppStore((s) =>
     s.conversations.find((c) => c.id === s.activeConversationId)
@@ -476,26 +487,28 @@ export const ChatStage: React.FC = () => {
                 density === "compact" ? "space-y-4" : "space-y-6"
               }`}
             >
-              {messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  ref={(el) => {
-                    if (el) messageNodeRefs.current[msg.id] = el;
-                    else delete messageNodeRefs.current[msg.id];
-                  }}
-                  className="min-w-0 scroll-mt-4"
-                >
-                  {msg.role === "user" ? (
-                    <UserTurn msg={msg} />
-                  ) : (
-                    <AssistantTurn
-                      msg={msg}
-                      conversationId={activeConversationId}
-                      conversationRunning={activeConv?.status === "running"}
-                    />
-                  )}
-                </div>
-              ))}
+              <HistoryFileChecks.Provider value={sessionFiles.history}>
+                {messages.map((msg) => (
+                  <div
+                    key={msg.id}
+                    ref={(el) => {
+                      if (el) messageNodeRefs.current[msg.id] = el;
+                      else delete messageNodeRefs.current[msg.id];
+                    }}
+                    className="min-w-0 scroll-mt-4"
+                  >
+                    {msg.role === "user" ? (
+                      <UserTurn msg={msg} workspacePath={activeConv?.workspacePath || workspace.path} />
+                    ) : (
+                      <AssistantTurn
+                        msg={msg}
+                        conversationId={activeConversationId}
+                        conversationRunning={activeConv?.status === "running"}
+                      />
+                    )}
+                  </div>
+                ))}
+              </HistoryFileChecks.Provider>
               <div className="h-4" />
             </div>
           </div>
@@ -518,7 +531,7 @@ export const ChatStage: React.FC = () => {
       </div>
 
       {/* Dedicated Right Lane for Activity Card (Commands · Subagents · Changes) */}
-      <RightActivityCard />
+      <RightActivityCard sessionFiles={sessionFiles} />
     </div>
   );
 };

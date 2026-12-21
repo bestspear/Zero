@@ -1,7 +1,9 @@
+import { MAX_VISION_IMAGES_PER_REQUEST } from "../shared/modelInput";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
 import type { ImageAttachmentRef, MiddleMessage } from "./agent/types";
 
 export type FilePreviewKind =
@@ -88,6 +90,7 @@ export interface FilePreviewPayload {
 export interface PreviewFileOptions {
   allowOutsideRoot?: boolean;
   allowedExtraDirs?: string[];
+  selectedFiles?: ReadonlySet<string>;
   line?: number;
   endLine?: number;
 }
@@ -243,149 +246,211 @@ function expandHomePath(p: string): string {
   return p;
 }
 
-export function stripPathLocation(rawInput: string): {
-  cleanPath: string;
-  line?: number;
-  endLine?: number;
-} {
-  let s = rawInput.trim();
-  if (!s) return { cleanPath: "" };
+function previewError(code: string, message: string) {
+  // Electron only forwards the message when an invoke handler throws.
+  return Object.assign(new Error(`${code}: ${message}`), { code });
+}
 
-  // Strip surrounding quotes or backticks if caller passed raw token
-  if (
-    (s.startsWith("`") && s.endsWith("`")) ||
-    (s.startsWith('"') && s.endsWith('"')) ||
-    (s.startsWith("'") && s.endsWith("'"))
-  ) {
-    s = s.slice(1, -1).trim();
+type PreviewLocation = { cleanPath: string; line?: number; endLine?: number };
+
+function unquotePath(input: string): string {
+  const value = input.trim();
+  return value.length >= 2 && ["`", '"', "'"].includes(value[0]) && value.endsWith(value[0])
+    ? value.slice(1, -1)
+    : value;
+}
+
+function locationSuffix(raw: string): PreviewLocation {
+  // Only a line reference has special meaning in a local path. A literal
+  // '#' or '?' may be part of a filename or a parent directory.
+  const suffix = raw.match(/#L(\d+)(?:-L?(\d+))?$/i) ?? raw.match(/:(\d+)(?:-(\d+)|:\d+)?$/);
+  if (!suffix?.index) return { cleanPath: raw };
+  let line = Number(suffix[1]);
+  let endLine = Number(suffix[2]);
+  if (Number.isSafeInteger(endLine) && endLine > 0 && endLine < line) [line, endLine] = [endLine, line];
+  return {
+    cleanPath: raw.slice(0, suffix.index),
+    line: Number.isSafeInteger(line) && line > 0 ? line : undefined,
+    endLine: Number.isSafeInteger(endLine) && endLine > 0 ? endLine : undefined,
+  };
+}
+
+function previewLocations(raw: string): PreviewLocation[] {
+  if (typeof raw !== "string" || !raw.trim() || raw.includes("\0")) {
+    throw previewError("EINVAL", "Invalid file path");
   }
-
-  let line: number | undefined;
-  let endLine: number | undefined;
-
-  // Strip file:// scheme
-  if (/^file:\/\//i.test(s)) {
-    s = s.replace(/^file:\/\/localhost/i, "").replace(/^file:\/\//i, "");
-    // On Windows file:///C:/... leaves a leading slash before drive letter
-    if (/^\/[a-zA-Z]:[\\/]/.test(s)) {
-      s = s.slice(1);
-    }
-  }
-
-  // Extract #L10-L25 or #L10
-  const hashMatch = s.match(/#L(\d+)(?:-L?(\d+))?$/i);
-  if (hashMatch) {
-    line = Number(hashMatch[1]);
-    if (hashMatch[2]) endLine = Number(hashMatch[2]);
-    s = s.slice(0, hashMatch.index);
-  } else {
-    // Strip any other URL fragment
-    const hashIdx = s.indexOf("#");
-    if (hashIdx > 0) {
-      s = s.slice(0, hashIdx);
-    }
-  }
-
-  // Strip query string only if it looks like a file:// URL query
-  const queryIdx = s.indexOf("?");
-  if (queryIdx > 0 && /^file:/i.test(rawInput.trim())) {
-    s = s.slice(0, queryIdx);
-  }
-
-  // Decode percent-encoded characters safely
-  if (s.includes("%")) {
+  const input = unquotePath(raw);
+  if (/^file:\//i.test(input)) {
     try {
-      s = decodeURIComponent(s);
+      const url = new URL(input);
+      if (url.hostname) throw new Error();
+      // Parse before decoding. Encoded %23 and %3A belong to the name.
+      const anchor = /^#L\d+(?:-L?\d+)?$/i.test(url.hash) ? url.hash : "";
+      const position = locationSuffix(url.pathname + anchor);
+      const original = fileURLToPath(url);
+      url.pathname = position.cleanPath;
+      const parsed = { ...position, cleanPath: fileURLToPath(url) };
+      return original === parsed.cleanPath ? [parsed] : [{ cleanPath: original }, parsed];
     } catch {
-      // keep original if malformed
+      throw previewError("EINVAL", "Invalid local file URL");
     }
   }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(input)) throw previewError("EINVAL", "Expected a local file");
 
-  // Extract :line or :line:col or :start-end (avoid matching Windows drive prefix C:\)
-  if (line === undefined) {
-    const colonRange = s.match(/:(\d+)-(\d+)$/);
-    if (colonRange && colonRange.index && colonRange.index > 2) {
-      line = Number(colonRange[1]);
-      endLine = Number(colonRange[2]);
-      s = s.slice(0, colonRange.index);
-    } else {
-      const colonLineCol = s.match(/:(\d+)(?::\d+)?$/);
-      if (colonLineCol && colonLineCol.index && colonLineCol.index > 2) {
-        line = Number(colonLineCol[1]);
-        s = s.slice(0, colonLineCol.index);
-      }
+  // File tree and already-decoded links supply literal paths. Never choose a
+  // decoded sibling unless the literal path with that exact name is missing.
+  const locations: PreviewLocation[] = [{ cleanPath: raw }];
+  if (raw !== input) locations.push({ cleanPath: input });
+  const parsed = locationSuffix(input);
+  if (parsed.cleanPath !== input) locations.push(parsed);
+  if (path.sep === "/" && parsed.cleanPath.includes("\\") && !/^(?:[a-z]:|\\\\)/i.test(parsed.cleanPath)) {
+    // Paths copied from a shell can escape spaces. An imported project may
+    // also use Windows separators for a relative reference.
+    const cleanPath = parsed.cleanPath.replace(/\\([ #()])/g, "$1").replace(/\\/g, "/");
+    if (!path.isAbsolute(cleanPath) || path.isAbsolute(parsed.cleanPath)) {
+      locations.push({ ...parsed, cleanPath });
     }
   }
-
-  if (line !== undefined && (!Number.isFinite(line) || line < 1)) line = undefined;
-  if (endLine !== undefined && (!Number.isFinite(endLine) || endLine < 1)) endLine = undefined;
-  if (line !== undefined && endLine !== undefined && endLine < line) {
-    const tmp = line;
-    line = endLine;
-    endLine = tmp;
+  if (parsed.cleanPath.includes("%")) {
+    try {
+      const decoded = decodeURIComponent(parsed.cleanPath);
+      if (decoded !== parsed.cleanPath) locations.push({ ...parsed, cleanPath: decoded });
+    } catch {
+      // A malformed percent escape can still be a valid local path.
+    }
   }
+  return locations;
+}
 
-  return { cleanPath: s.trim(), line, endLine };
+export function stripPathLocation(rawInput: string): PreviewLocation {
+  if (!rawInput.trim()) return { cleanPath: "" };
+  return previewLocations(rawInput).at(-1)!;
 }
 
 function isInsideRoot(rootCanon: string, target: string): boolean {
-  const normalizedRoot = rootCanon.endsWith(path.sep) ? rootCanon : rootCanon + path.sep;
-  return target === rootCanon || target.startsWith(normalizedRoot);
+  const rel = path.relative(rootCanon, target);
+  return !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep);
 }
 
 function toRelPosix(root: string, full: string): string {
   return path.relative(root, full).split(path.sep).join("/");
 }
 
+/** Canonicalize a batch's root once. A moved project can still contain
+ * absolute references to explicitly selected files elsewhere on disk. */
+async function previewScope(root: string, options: PreviewFileOptions) {
+  let rootCanon: string | undefined;
+  let rootError: unknown;
+  try {
+    if (!root?.trim()) throw previewError("EWORKSPACE", "Missing workspace path");
+    const directory = await fsp.realpath(expandHomePath(root));
+    if (!(await fsp.stat(directory)).isDirectory()) throw previewError("EWORKSPACE", "Not a workspace directory");
+    rootCanon = directory;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    rootError = code === "EACCES" || code === "EPERM"
+      ? error
+      : previewError("EWORKSPACE", "Workspace directory unavailable");
+  }
+  const extraDirs = new Map<string, Promise<string | null>>();
+  async function allowedOutside(target: string) {
+    if (options.allowOutsideRoot || options.selectedFiles?.has(target)) return true;
+    for (const dir of options.allowedExtraDirs ?? []) {
+      if (!dir) continue;
+      if (!extraDirs.has(dir)) {
+        extraDirs.set(dir, fsp.realpath(expandHomePath(dir)).catch(() => null));
+      }
+      const canon = await extraDirs.get(dir);
+      if (canon && isInsideRoot(canon, target)) return true;
+    }
+    return false;
+  }
+
+  return async (targetPath: string) => {
+    const candidates = previewLocations(targetPath);
+    for (const entry of candidates) {
+      const { cleanPath, line, endLine } = entry;
+      if (!cleanPath || cleanPath.includes("\0")) throw previewError("EINVAL", "Invalid file path");
+      const file = expandHomePath(cleanPath);
+      if (!rootCanon && !path.isAbsolute(file)) {
+        if (entry !== candidates.at(-1)) continue;
+        throw rootError;
+      }
+      const candidate = path.resolve(rootCanon ?? "", file);
+      let targetCanon: string;
+      try {
+        targetCanon = await fsp.realpath(candidate);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        const link = await fsp.lstat(candidate).catch(() => null);
+        if (link?.isSymbolicLink()) throw previewError("EBROKENLINK", "Broken symbolic link");
+        if (entry !== candidates.at(-1)) continue;
+        throw error;
+      }
+      const inside = rootCanon && isInsideRoot(rootCanon, targetCanon);
+      if (!inside && !(await allowedOutside(targetCanon))) {
+        if (!rootCanon) throw rootError;
+        throw previewError("EOUTSIDE", "Access outside workspace root is not permitted");
+      }
+      return {
+        rootCanon: rootCanon ?? "",
+        targetCanon,
+        displayPath: rootCanon && inside ? toRelPosix(rootCanon, targetCanon) : targetCanon,
+        line, endLine,
+      };
+    }
+    throw previewError("EINVAL", "Invalid file path");
+  };
+}
+
 export async function resolvePreviewFilePath(
   root: string,
   targetPath: string,
   allowOutsideRoot = false,
-  allowedExtraDirs: string[] = []
-): Promise<{ rootCanon: string; targetCanon: string; displayPath: string; line?: number; endLine?: number }> {
-  const { cleanPath, line, endLine } = stripPathLocation(targetPath);
-  if (!cleanPath) {
-    throw new Error("文件路径为空");
-  }
+  allowedExtraDirs: string[] = [],
+  selectedFiles?: ReadonlySet<string>
+) {
+  const resolveFile = await previewScope(root, { allowOutsideRoot, allowedExtraDirs, selectedFiles });
+  return resolveFile(targetPath);
+}
 
-  const expandedRoot = expandHomePath((root || process.cwd()).trim());
-  let rootCanon: string;
-  try {
-    rootCanon = await fsp.realpath(expandedRoot);
-  } catch {
-    rootCanon = path.resolve(expandedRoot);
-  }
+async function statPreviewFile(target: string) {
+  const stat = await fsp.stat(target);
+  if (stat.isDirectory()) throw previewError("EISDIR", "Target is a directory");
+  if (!stat.isFile()) throw previewError("EINVAL", "Expected a regular file");
+  await fsp.access(target, fsp.constants.R_OK);
+  return stat;
+}
 
-  const expandedTarget = expandHomePath(cleanPath);
-  const candidate = path.isAbsolute(expandedTarget)
-    ? path.resolve(expandedTarget)
-    : path.resolve(rootCanon, expandedTarget);
+const previewStatus = {
+  ENOENT: "missing",
+  ENOTDIR: "missing",
+  EISDIR: "directory",
+  EACCES: "denied",
+  EPERM: "denied",
+  EOUTSIDE: "outside",
+  ELOOP: "broken",
+  EBROKENLINK: "broken",
+  EWORKSPACE: "workspace",
+  ENAMETOOLONG: "invalid",
+  EINVAL: "invalid",
+} as const;
 
-  const targetCanon = await fsp.realpath(candidate);
-  if (!allowOutsideRoot && !isInsideRoot(rootCanon, targetCanon)) {
-    let allowedExtra = false;
-    for (const extraDir of allowedExtraDirs) {
-      if (!extraDir) continue;
-      try {
-        const extraCanon = await fsp.realpath(expandHomePath(extraDir));
-        if (isInsideRoot(extraCanon, targetCanon)) {
-          allowedExtra = true;
-          break;
-        }
-      } catch {
-        // ignore missing extra dir
-      }
+/** Lightweight checks for the history list. Never open or parse the file. */
+export async function checkWorkspaceFiles(root: string, paths: string[], options: PreviewFileOptions = {}) {
+  if (!Array.isArray(paths) || !paths.length) return [];
+  const resolveFile = await previewScope(root, options);
+  return Promise.all(paths.slice(0, 64).map(async (input) => {
+    const filePath = typeof input === "string" ? input : "";
+    try {
+      const { targetCanon } = await resolveFile(filePath);
+      await statPreviewFile(targetCanon);
+      return { path: filePath, status: "ready" as const, absolutePath: targetCanon };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code as keyof typeof previewStatus;
+      return { path: filePath, status: previewStatus[code] ?? "error" };
     }
-    if (!allowedExtra) {
-      throw new Error("Access outside workspace root is not permitted");
-    }
-  }
-
-  const displayPath = isInsideRoot(rootCanon, targetCanon)
-    ? toRelPosix(rootCanon, targetCanon)
-    : targetCanon;
-
-  return { rootCanon, targetCanon, displayPath, line, endLine };
+  }));
 }
 
 function formatHexPreview(buf: Buffer, maxBytes = 256): string {
@@ -501,7 +566,7 @@ export function extractImageDimensions(
     // WebP: RIFF....WEBP + VP8 / VP8L / VP8X
     if (
       ext === ".webp" &&
-      buf.length >= 30 &&
+      buf.length >= 25 &&
       buf.subarray(0, 4).toString("ascii") === "RIFF" &&
       buf.subarray(8, 12).toString("ascii") === "WEBP"
     ) {
@@ -1078,18 +1143,9 @@ export async function previewWorkspaceFile(
   targetPath: string,
   options: PreviewFileOptions = {}
 ): Promise<FilePreviewPayload> {
-  const { targetCanon, displayPath, line: parsedLine, endLine: parsedEndLine } =
-    await resolvePreviewFilePath(
-      root,
-      targetPath,
-      Boolean(options.allowOutsideRoot),
-      options.allowedExtraDirs
-    );
-
-  const stat = await fsp.stat(targetCanon);
-  if (!stat.isFile()) {
-    throw new Error("目标路径是一个目录而非文件");
-  }
+  const resolveFile = await previewScope(root, options);
+  const { targetCanon, displayPath, line: parsedLine, endLine: parsedEndLine } = await resolveFile(targetPath);
+  const stat = await statPreviewFile(targetCanon);
 
   const name = path.basename(targetCanon);
   const ext = path.extname(name).toLowerCase();
@@ -1339,27 +1395,39 @@ export async function previewWorkspaceFile(
   };
 }
 
-const VISION_SUPPORTED_MIMES: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-};
-
-const MIME_TO_EXT: Record<string, string> = {
-  "image/png": ".png",
-  "image/jpeg": ".jpg",
-  "image/jpg": ".jpg",
-  "image/gif": ".gif",
-  "image/webp": ".webp",
-  "image/bmp": ".bmp",
-  "image/svg+xml": ".svg",
-};
-
-const MAX_PASTED_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MB
 const MAX_VISION_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB per image sent inline to LLM
-const MAX_VISION_IMAGES_PER_REQUEST = 8;
+
+// FileReader sometimes reports application/octet-stream for a pasted image.
+// Use the bytes both when naming a saved file and when building a provider request.
+function visionImageExtension(bytes: Buffer): string | undefined {
+  if (bytes.length < 12) return;
+  if (
+    bytes.readUInt32BE(0) === 0x89504e47 &&
+    bytes.readUInt32BE(4) === 0x0d0a1a0a &&
+    bytes.includes("IEND", 24) &&
+    extractImageDimensions(bytes, ".png")
+  )
+    return ".png";
+  if (
+    bytes.readUInt16BE(0) === 0xffd8 &&
+    bytes.includes(Buffer.from([0xff, 0xd9]), 2) &&
+    extractImageDimensions(bytes, ".jpg")
+  )
+    return ".jpg";
+  if (
+    /^GIF8[79]a$/.test(bytes.toString("latin1", 0, 6)) &&
+    bytes.includes(0x3b, 12) &&
+    extractImageDimensions(bytes, ".gif")
+  )
+    return ".gif";
+  if (
+    bytes.toString("latin1", 0, 4) === "RIFF" &&
+    bytes.toString("latin1", 8, 12) === "WEBP" &&
+    bytes.readUInt32LE(4) + 8 <= bytes.length &&
+    extractImageDimensions(bytes, ".webp")
+  )
+    return ".webp";
+}
 
 export interface SavedPastedImageResult {
   path: string;
@@ -1377,30 +1445,21 @@ export async function savePastedImageToDir(
   storageDir: string,
   params: { dataBase64: string; mimeType?: string; suggestedName?: string }
 ): Promise<SavedPastedImageResult> {
-  let rawB64 = (params.dataBase64 || "").trim();
-  let mime = (params.mimeType || "").trim().toLowerCase();
-
-  // Accept either bare base64 or full `data:image/...;base64,...` data URL
-  const dataUrlMatch = rawB64.match(/^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i);
-  if (dataUrlMatch) {
-    mime = dataUrlMatch[1].toLowerCase();
-    rawB64 = dataUrlMatch[2];
+  const rawB64 = (params.dataBase64 || "")
+    .trim()
+    .replace(/^data:[^,]*;base64,/i, "")
+    .replace(/\s/g, "");
+  if (!rawB64) throw new Error("粘贴的图片内容为空");
+  if (Buffer.byteLength(rawB64, "base64") > MAX_VISION_IMAGE_BYTES) {
+    throw new Error("单张图片最多 10 MB，请压缩后再试。");
   }
-  if (!mime || !mime.startsWith("image/")) {
-    mime = "image/png";
+  if (rawB64.length % 4 === 1 || !/^[a-z0-9+/]+={0,2}$/i.test(rawB64)) {
+    throw new Error("图片数据无效，请重新复制后粘贴。");
   }
-
   const buf = Buffer.from(rawB64, "base64");
-  if (buf.length === 0) {
-    throw new Error("粘贴的图片内容为空");
-  }
-  if (buf.length > MAX_PASTED_IMAGE_BYTES) {
-    throw new Error(
-      `图片过大 (${(buf.length / (1024 * 1024)).toFixed(1)} MB)，超过 ${MAX_PASTED_IMAGE_BYTES / (1024 * 1024)} MB 限制`
-    );
-  }
-
-  const ext = MIME_TO_EXT[mime] || ".png";
+  const ext = visionImageExtension(buf);
+  if (!ext) throw new Error("图片损坏或格式不支持，请使用 PNG、JPEG、GIF 或 WebP。");
+  const mime = IMAGE_MIMES[ext];
   const dir = path.join(storageDir, "pasted-images");
   await fsp.mkdir(dir, { recursive: true });
 
@@ -1409,11 +1468,14 @@ export async function savePastedImageToDir(
     .replace(/[^a-zA-Z0-9_\u4e00-\u9fff-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 32);
-  const ts = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
-  const rand = Math.random().toString(36).slice(2, 6);
+  const ts = new Date()
+    .toISOString()
+    .replace(/[-:T.Z]/g, "")
+    .slice(0, 14);
+  const rand = Math.random().toString(36).slice(2, 10);
   const name = `${safeStem || "paste"}-${ts}-${rand}${ext}`;
   const fullPath = path.join(dir, name);
-  await fsp.writeFile(fullPath, buf);
+  await fsp.writeFile(fullPath, buf, { flag: "wx", mode: 0o600 });
 
   const dimensions = extractImageDimensions(buf, ext);
   return {
@@ -1447,8 +1509,18 @@ export async function hydrateMultimodalMessages(
   messages: MiddleMessage[],
   workspaceRoot: string,
   allowOutsideRoot = true,
-  allowedExtraDirs: string[] = []
+  allowedExtraDirs: string[] = [],
+  options: {
+    selectedFiles?: ReadonlySet<string>;
+    requiredPaths?: ReadonlySet<string>;
+    isZh?: boolean;
+    signal?: AbortSignal;
+  } = {}
 ): Promise<MiddleMessage[]> {
+  const { requiredPaths, isZh = true, signal } = options;
+  if (requiredPaths && requiredPaths.size > MAX_VISION_IMAGES_PER_REQUEST) {
+    throw new Error(isZh ? "一次最多发送 8 张图片，请分批发送。" : "Send up to 8 images at a time.");
+  }
   // Identify which user messages carry images; hydrate up to the most recent MAX_VISION_IMAGES_PER_REQUEST images
   const slots: Array<{ msgIdx: number; imgIdx: number; ref: ImageAttachmentRef }> = [];
   for (let i = 0; i < messages.length; i++) {
@@ -1459,42 +1531,81 @@ export async function hydrateMultimodalMessages(
       }
     }
   }
-  if (slots.length === 0) return messages;
+  if (slots.length === 0 && !requiredPaths?.size) return messages;
 
-  const activeSlots = slots.slice(-MAX_VISION_IMAGES_PER_REQUEST);
+  // If sanitization merged a retry into an older user message its attachment
+  // may no longer be at the end. Reserve a slot for each newly submitted path.
+  const required = new Map<string, (typeof slots)[number]>();
+  for (const slot of slots) {
+    if (requiredPaths?.has(slot.ref.path)) required.set(slot.ref.path, slot);
+  }
+  if (required.size !== (requiredPaths?.size ?? 0)) {
+    throw new Error(
+      isZh ? "本次输入缺少图片，请重新添加后发送。" : "An input image is missing. Attach it again."
+    );
+  }
+  const activeSlots = [...required.values()];
+  for (let i = slots.length - 1; i >= 0 && activeSlots.length < MAX_VISION_IMAGES_PER_REQUEST; i--) {
+    if (required.get(slots[i].ref.path) !== slots[i]) activeSlots.push(slots[i]);
+  }
+  const resolveFile = await previewScope(workspaceRoot, {
+    allowOutsideRoot,
+    allowedExtraDirs,
+    selectedFiles: options.selectedFiles,
+  });
   const hydratedByKey = new Map<string, ImageAttachmentRef>();
 
   for (const slot of activeSlots) {
+    signal?.throwIfAborted();
     const key = `${slot.msgIdx}:${slot.imgIdx}`;
     const ref = slot.ref;
-    if (ref.base64) {
-      hydratedByKey.set(key, ref);
-      continue;
-    }
     try {
-      const { targetCanon } = await resolvePreviewFilePath(
-        workspaceRoot,
-        ref.path,
-        allowOutsideRoot,
-        allowedExtraDirs
-      );
-      const stat = await fsp.stat(targetCanon);
-      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_VISION_IMAGE_BYTES) continue;
-      const ext = path.extname(targetCanon).toLowerCase();
-      const mimeType =
-        VISION_SUPPORTED_MIMES[ext] ||
-        (ref.mimeType && /^image\/(png|jpeg|gif|webp)$/i.test(ref.mimeType)
-          ? ref.mimeType.toLowerCase()
-          : null);
-      if (!mimeType) continue;
-      const buf = await fsp.readFile(targetCanon);
+      let buf: Buffer;
+      if (ref.base64) {
+        buf = Buffer.from(ref.base64, "base64");
+      } else {
+        const { targetCanon } = await resolveFile(ref.path);
+        const stat = await statPreviewFile(targetCanon);
+        if (stat.size > MAX_VISION_IMAGE_BYTES) throw previewError("EFBIG", "Image too large");
+        buf = await fsp.readFile(targetCanon, { signal });
+      }
+      if (buf.length > MAX_VISION_IMAGE_BYTES) throw previewError("EFBIG", "Image too large");
+      const ext = visionImageExtension(buf);
+      if (!ext) throw previewError("EFORMAT", "Unsupported image");
       hydratedByKey.set(key, {
         ...ref,
-        mimeType,
+        mimeType: IMAGE_MIMES[ext],
         base64: buf.toString("base64"),
       });
-    } catch {
-      // If file was deleted or unreadable, skip inline image gracefully (text path stays in content)
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (required.get(ref.path) !== slot) continue;
+      const name = ref.name || path.basename(ref.path);
+      const code = (error as NodeJS.ErrnoException).code;
+      switch (code) {
+        case "EFBIG":
+          throw new Error(
+            name + (isZh ? " 单张图片最多 10 MB，请压缩后再试。" : " exceeds 10 MB. Compress it and retry.")
+          );
+        case "EFORMAT":
+          throw new Error(
+            name +
+              (isZh
+                ? " 图片损坏或格式不支持，请使用 PNG、JPEG、GIF 或 WebP。"
+                : " is invalid or unsupported. Use PNG, JPEG, GIF or WebP.")
+          );
+        case "EOUTSIDE":
+        case "EPERM":
+        case "EACCES":
+          throw new Error(
+            name + (isZh ? " 没有读取权限，请重新选择图片。" : " is not accessible. Select it again.")
+          );
+        default:
+          throw new Error(
+            name +
+              (isZh ? " 图片不存在或无法读取，请重新添加。" : " is missing or unreadable. Attach it again.")
+          );
+      }
     }
   }
 

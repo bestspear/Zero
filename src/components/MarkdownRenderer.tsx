@@ -21,19 +21,25 @@ import {
 } from "lucide-react";
 import { openExternalUrl, previewWorkspaceFile } from "../services/desktopBridge";
 import { useAppStore, useI18n } from "../store/useAppStore";
+import { useHistoryFileIssue } from "../store/useSessionFiles";
 import {
   formatCompactFileLabel,
   parseFilePathRef,
+  relativeToDocument,
   splitTextWithFilePaths,
   type DetectedFileCategory,
   type DetectedFilePath,
 } from "../utils/filePathDetector";
 
 const REMARK_PLUGINS = [remarkGfm];
+const InsideLink = React.createContext(false);
 
 interface MarkdownRendererProps {
   content: string;
   className?: string;
+  workspacePath?: string;
+  /** Directory of the Markdown document, for resolving links and images. */
+  baseDir?: string;
 }
 
 function getCategoryIcon(category: DetectedFileCategory) {
@@ -72,6 +78,13 @@ function FileChip({
   displayText?: string;
   onOpen: (file: DetectedFilePath) => void;
 }) {
+  // A filename used as a Markdown link label belongs to its destination.
+  // Never insert a competing button that opens the label in the workspace root.
+  const issue = useHistoryFileIssue(file.path);
+  if (React.useContext(InsideLink)) return <>{displayText || file.raw}</>;
+  if (issue?.reason === "missing" && file.category === "code" && !/[\\/]/.test(file.path)) {
+    return displayText ? <code>{displayText}</code> : <>{file.raw}</>;
+  }
   const Icon = getCategoryIcon(file.category);
   const label = displayText || formatCompactFileLabel(file);
   const fullTitle =
@@ -87,10 +100,14 @@ function FileChip({
         e.stopPropagation();
         onOpen(file);
       }}
-      title={fullTitle}
+      title={issue ? [fullTitle, issue.label].join(" · ") : fullTitle}
       className="mx-0.5 inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/90 px-1.5 py-[1px] align-baseline font-mono text-[12px] leading-[1.35] text-[var(--accent-text)] transition hover:border-[var(--border-focus)] hover:bg-[var(--bg-active)]"
     >
-      <Icon className="h-3 w-3 shrink-0 opacity-85" />
+      {issue ? (
+        <AlertTriangle className="h-3 w-3 shrink-0 text-amber-500" aria-label={issue.label} />
+      ) : (
+        <Icon className="h-3 w-3 shrink-0 opacity-85" />
+      )}
       <span className="truncate">{label}</span>
     </button>
   );
@@ -98,20 +115,22 @@ function FileChip({
 
 /**
  * Renders markdown `![alt](src)`: external HTTP(S)/data images render directly,
- * while local file paths load through Electron IPC preview and click-to-zoom in FilePreviewModal.
+ * while local file paths load through Electron IPC and open a preview tab.
  */
 const MarkdownImage: React.FC<{
   src?: string;
   alt?: string;
   workspacePath: string;
+  baseDir?: string;
   onPreview: (file: DetectedFilePath) => void;
-}> = ({ src, alt, workspacePath, onPreview }) => {
+}> = ({ src, alt, workspacePath, baseDir, onPreview }) => {
+  const insideLink = React.useContext(InsideLink);
   const [dataSrc, setDataSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
 
   const isRemoteOrData = Boolean(src && /^(https?:|data:|blob:)/i.test(src.trim()));
   const localRef = useMemo(
-    () => (src && !isRemoteOrData ? parseFilePathRef(src, { allowBareFilename: true }) : null),
+    () => (src && !isRemoteOrData ? parseFilePathRef(src, { markdownLink: true }) : null),
     [src, isRemoteOrData]
   );
 
@@ -121,7 +140,7 @@ const MarkdownImage: React.FC<{
     setDataSrc(null);
     setFailed(false);
 
-    void previewWorkspaceFile(workspacePath, localRef.path)
+    void previewWorkspaceFile(workspacePath, relativeToDocument(localRef.path, baseDir))
       .then((res) => {
         if (cancelled) return;
         if ((res.kind === "image" || res.kind === "svg") && res.base64) {
@@ -137,9 +156,9 @@ const MarkdownImage: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [localRef, workspacePath]);
+  }, [localRef, workspacePath, baseDir]);
 
-  if (!src) return null;
+  if (!src) return <>{alt}</>;
 
   if (isRemoteOrData) {
     return (
@@ -151,7 +170,16 @@ const MarkdownImage: React.FC<{
     );
   }
 
-  if (localRef && dataSrc) {
+  if (localRef && dataSrc && !failed) {
+    const image = (
+      <img
+        src={dataSrc}
+        alt={alt || localRef.path}
+        onError={() => setFailed(true)}
+        className="max-h-[340px] max-w-full object-contain"
+      />
+    );
+    if (insideLink) return image;
     return (
       <span className="my-2 inline-block max-w-full">
         <button
@@ -160,11 +188,7 @@ const MarkdownImage: React.FC<{
           title={localRef.path}
           className="group relative block max-w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-left transition hover:border-[var(--border-focus)]"
         >
-          <img
-            src={dataSrc}
-            alt={alt || localRef.path}
-            className="max-h-[340px] max-w-full object-contain"
-          />
+          {image}
           <span className="flex items-center gap-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-2.5 py-1 font-mono text-[11px] text-[var(--text-muted)] group-hover:text-[var(--accent-text)]">
             <ImageIcon className="h-3 w-3 shrink-0" />
             <span className="truncate">{alt || formatCompactFileLabel(localRef)}</span>
@@ -174,15 +198,11 @@ const MarkdownImage: React.FC<{
     );
   }
 
-  if (localRef && failed) {
-    return <FileChip file={localRef} displayText={alt || undefined} onOpen={onPreview} />;
-  }
-
   if (localRef) {
     return <FileChip file={localRef} displayText={alt || undefined} onOpen={onPreview} />;
   }
 
-  return null;
+  return <>{alt}</>;
 };
 
 function CodeBlock({
@@ -293,29 +313,30 @@ function safeUrlTransform(url: string): string {
   // Block dangerous script/data schemes while explicitly preserving `file://`, `https://`, `http://`, `mailto:`, `#`, and relative/local paths
   if (/^(javascript|vbscript|data):/i.test(trimmed)) return "";
   if (/^(https?:|file:|mailto:|#|\/|\.|~|[A-Za-z]:[\\/])/i.test(trimmed)) return trimmed;
+  if (/^[\w.-]+:\d+(?::\d+|-\d+)?$/.test(trimmed)) return trimmed;
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
   return "";
 }
 
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
-  ({ content, className = "" }) => {
+  ({ content, className = "", workspacePath, baseDir }) => {
     const t = useI18n();
     const openFilePreview = useAppStore((s) => s.openFilePreview);
     const activeWorkspacePath = useAppStore((s) => {
       const active = s.conversations.find((c) => c.id === s.activeConversationId);
-      return active?.workspacePath || s.workspace.path;
+      return workspacePath || active?.workspacePath || s.workspace.path;
     });
 
     const handleOpenDetectedFile = useCallback(
       (file: DetectedFilePath) => {
         openFilePreview({
-          path: file.path,
+          path: relativeToDocument(file.path, baseDir),
           line: file.line,
           endLine: file.endLine,
           workspacePath: activeWorkspacePath,
         });
       },
-      [activeWorkspacePath, openFilePreview]
+      [activeWorkspacePath, baseDir, openFilePreview]
     );
 
     const renderTextWithFileChips = useCallback(
@@ -347,40 +368,12 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
     );
 
     const handleLinkClick = useCallback(
-      async (e: React.MouseEvent<HTMLAnchorElement>, href?: string) => {
+      (e: React.MouseEvent<HTMLAnchorElement>, href: string, file: DetectedFilePath | null) => {
         e.preventDefault();
-        if (!href) return;
-        if (href.startsWith("#")) return;
-        if (href.startsWith("http://") || href.startsWith("https://")) {
-          await openExternalUrl(href);
-          return;
-        }
-        if (href.startsWith("mailto:")) {
-          await openExternalUrl(href);
-          return;
-        }
-        const detected = parseFilePathRef(href, { allowBareFilename: true });
-        if (detected) {
-          handleOpenDetectedFile(detected);
-          return;
-        }
-        if (href.startsWith("file://") || !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href)) {
-          const rawPath = href.replace(/^file:\/\//i, "").split("#")[0];
-          let cleaned = rawPath;
-          try {
-            cleaned = decodeURIComponent(rawPath);
-          } catch {
-            // Keep rawPath if percent-encoding is malformed
-          }
-          if (cleaned) {
-            openFilePreview({
-              path: cleaned,
-              workspacePath: activeWorkspacePath,
-            });
-          }
-        }
+        if (file) handleOpenDetectedFile(file);
+        else if (/^(https?:\/\/|mailto:)/i.test(href)) void openExternalUrl(href);
       },
-      [activeWorkspacePath, handleOpenDetectedFile, openFilePreview]
+      [handleOpenDetectedFile]
     );
 
     const components = useMemo<Components>(
@@ -394,10 +387,10 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
         li({ children }) {
           return <li>{renderTextWithFileChips(children)}</li>;
         },
-        td({ children, ...props }) {
+        td({ children, node: _node, ...props }) {
           return <td {...props}>{renderTextWithFileChips(children)}</td>;
         },
-        th({ children, ...props }) {
+        th({ children, node: _node, ...props }) {
           return <th {...props}>{renderTextWithFileChips(children)}</th>;
         },
         strong({ children }) {
@@ -419,14 +412,16 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
         img({ src, alt }) {
           return (
             <MarkdownImage
+              key={JSON.stringify([activeWorkspacePath, baseDir, src])}
               src={src}
               alt={alt}
               workspacePath={activeWorkspacePath}
+              baseDir={baseDir}
               onPreview={handleOpenDetectedFile}
             />
           );
         },
-        code({ className: codeClass, children, ...props }) {
+        code({ className: codeClass, children, node: _node, ...props }) {
           const rawText = String(children ?? "");
           const isBlock = Boolean(codeClass) || rawText.includes("\n");
           if (isBlock) {
@@ -496,11 +491,14 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
             </div>
           );
         },
-        a({ href, children, ...props }) {
+        a({ href, children, node: _node, ...props }) {
           const isExternal = Boolean(href && /^(https?:|mailto:)/i.test(href));
           const detectedFile =
-            !isExternal && href ? parseFilePathRef(href, { allowBareFilename: true }) : null;
-          const isFile = Boolean(detectedFile || href?.startsWith("file://"));
+            !isExternal && href ? parseFilePathRef(href, { markdownLink: true }) : null;
+          const issue = useHistoryFileIssue(detectedFile?.path);
+          const label = <InsideLink.Provider value={true}>{children}</InsideLink.Provider>;
+          if (!href || (!isExternal && !detectedFile)) return label;
+          const isFile = Boolean(detectedFile);
           const FileIcon = detectedFile ? getCategoryIcon(detectedFile.category) : FileCode2;
 
           return (
@@ -508,8 +506,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
               href={href}
               target={isFile ? undefined : "_blank"}
               rel={isFile ? undefined : "noopener noreferrer"}
-              onClick={(e) => void handleLinkClick(e, href)}
-              title={detectedFile ? detectedFile.path : href}
+              onClick={(e) => handleLinkClick(e, href, detectedFile)}
+              title={issue ? [detectedFile?.path, issue.label].join(" · ") : detectedFile?.path || href}
               className={
                 isFile
                   ? "mx-0.5 inline-flex max-w-full items-center gap-1 break-all rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/90 px-1.5 py-[1px] font-mono text-[12px] text-[var(--accent-text)] no-underline transition hover:border-[var(--border-focus)] hover:bg-[var(--bg-active)]"
@@ -517,14 +515,17 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
               }
               {...props}
             >
-              {isFile && <FileIcon className="h-3 w-3 shrink-0 opacity-85" />}
-              {children}
+              {issue ? (
+                <AlertTriangle className="h-3 w-3 shrink-0 text-amber-500" aria-label={issue.label} />
+              ) : isFile && <FileIcon className="h-3 w-3 shrink-0 opacity-85" />}
+              {label}
             </a>
           );
         },
       }),
       [
         activeWorkspacePath,
+        baseDir,
         handleLinkClick,
         handleOpenDetectedFile,
         renderTextWithFileChips,

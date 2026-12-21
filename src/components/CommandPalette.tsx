@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Eye,
   FileText,
   Folder,
   FolderPlus,
@@ -97,6 +98,13 @@ export const CommandPalette: React.FC = () => {
 
     const paneItems: PaletteItem[] = [
       {
+        id: "tab-preview",
+        group: t.palette.groups.sidePane,
+        label: t.palette.actions.showPreview,
+        icon: Eye,
+        action: () => setSidePaneTab("preview"),
+      },
+      {
         id: "tab-browser",
         group: t.palette.groups.sidePane,
         label: t.palette.actions.showBrowser,
@@ -173,10 +181,6 @@ export const CommandPalette: React.FC = () => {
   }, [open]);
 
   useEffect(() => {
-    setActiveIdx(0);
-  }, [query]);
-
-  useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -218,7 +222,12 @@ export const CommandPalette: React.FC = () => {
           <input
             autoFocus
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              // Reset in the same render as the filtered list. An immediate
+              // Enter must never use the hovered row from the previous list.
+              setActiveIdx(0);
+              setQuery(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Escape") {
@@ -235,9 +244,9 @@ export const CommandPalette: React.FC = () => {
                   items.length ? (i - 1 + items.length) % items.length : 0
                 );
               }
-              if (e.key === "Enter" && items[activeIdx]) {
+              if (e.key === "Enter" && items.length) {
                 e.preventDefault();
-                runItem(items[activeIdx]);
+                runItem(items[activeIdx] ?? items[0]);
               }
             }}
             placeholder={t.palette.placeholder}
@@ -269,7 +278,7 @@ export const CommandPalette: React.FC = () => {
                       itemRefs.current[idx] = el;
                     }}
                     type="button"
-                    onMouseEnter={() => setActiveIdx(idx)}
+                    onMouseMove={() => setActiveIdx(idx)}
                     onClick={() => runItem(item)}
                     className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-[13px] transition ${
                       idx === activeIdx

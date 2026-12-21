@@ -18,16 +18,25 @@ await build({
       import { createElement } from "react";
       import { renderToStaticMarkup } from "react-dom/server";
       import { useAppStore } from "./src/store/useAppStore";
+      import { CurrentSessionFiles, useSessionFiles } from "./src/store/useSessionFiles";
       import { TopBar } from "./src/components/TopBar";
       import { RightActivityCard } from "./src/components/RightActivityCard";
       import { SidePane } from "./src/components/SidePane";
       import { PinnedGoalDock } from "./src/components/PinnedGoalDock";
+      function WithFiles({ component }) {
+        const files = useSessionFiles();
+        return createElement(CurrentSessionFiles.Provider, { value: files },
+          createElement(component, { sessionFiles: files }));
+      }
       const components = { TopBar, RightActivityCard, SidePane, PinnedGoalDock };
       // Zustand reads its initial snapshot during server rendering.
       const initial = { ...useAppStore.getInitialState() };
       export function render(name, state, props) {
         Object.assign(useAppStore.getInitialState(), initial, state);
-        return renderToStaticMarkup(createElement(components[name], props));
+        const component = components[name];
+        return renderToStaticMarkup(name === "RightActivityCard" || name === "SidePane"
+          ? createElement(WithFiles, { component })
+          : createElement(component, props));
       }
     `,
   },
@@ -189,5 +198,36 @@ test("turn previews reflect the latest stop, error, approval or resume before te
       true
     );
     assert.equal(turns[0].responsePreview, expected);
+  }
+});
+
+test("missing or unrelated artifact IDs do not fall back to the first document in the index", () => {
+  for (const activeArtifactId of ["missing", "foreign"]) {
+    const html = render("SidePane", {
+      ...state,
+      sidePaneOpen: true,
+      activeSidePaneTabId: "tab",
+      sidePaneTabs: [{ id: "tab", kind: "artifacts" }],
+      activeArtifactId,
+      artifacts: {
+        local: {
+          id: "local",
+          conversationId: "one",
+          title: "Local report",
+          content: "Local body",
+          kind: "report",
+        },
+        foreign: {
+          id: "foreign",
+          conversationId: "two",
+          title: "Other report",
+          content: "Other body",
+          kind: "report",
+        },
+      },
+    });
+    assert.match(html, /返回产物列表/);
+    assert.match(html, /当前会话中找不到这份产物/);
+    assert.doesNotMatch(html, /Local body|Other body|Local report|Other report/);
   }
 });

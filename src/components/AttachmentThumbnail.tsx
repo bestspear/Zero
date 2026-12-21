@@ -43,6 +43,7 @@ const MAX_THUMB_CACHE = 64;
 const thumbDataUrlCache = new Map<string, string>();
 
 function setThumbCache(key: string, dataUrl: string) {
+  if (dataUrl.startsWith("blob:") || dataUrl.length > 512 * 1024) return;
   if (thumbDataUrlCache.has(key)) {
     thumbDataUrlCache.delete(key);
   } else if (thumbDataUrlCache.size >= MAX_THUMB_CACHE) {
@@ -133,7 +134,7 @@ export const AttachmentImageThumb: React.FC<AttachmentImageThumbProps> = React.m
             type="button"
             onClick={onPreview}
             title={attachment.name || attachment.path}
-            className="relative flex h-16 w-16 items-center justify-center overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] transition hover:border-[var(--border-strong)] focus:outline-none"
+            className="relative flex h-[clamp(56px,9vh,86px)] w-[clamp(86px,13vh,124px)] items-center justify-center overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] transition hover:border-[var(--border-strong)] focus:outline-none"
           >
             {src && !loadFailed ? (
               <img
@@ -141,7 +142,7 @@ export const AttachmentImageThumb: React.FC<AttachmentImageThumbProps> = React.m
                 alt={attachment.name}
                 draggable={false}
                 onError={() => setLoadFailed(true)}
-                className="h-full w-full object-cover"
+                className="h-full w-full object-contain"
               />
             ) : (
               <div className="flex flex-col items-center justify-center gap-0.5 px-1 text-[var(--text-muted)]">
@@ -190,7 +191,7 @@ export const AttachmentImageThumb: React.FC<AttachmentImageThumbProps> = React.m
             className={
               singleInBubble
                 ? "block max-h-56 max-w-[280px] object-contain"
-                : "h-full w-full object-cover"
+                : "h-full w-full object-contain"
             }
           />
         ) : (

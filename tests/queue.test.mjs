@@ -302,8 +302,26 @@ test("mid-stream subagent callback attaches inside active bubble without disrupt
     1,
     "duplicate callback block rendered"
   );
-  assert.equal(
-    assistant.blocks.find((b) => b.id === "b-text")?.content,
-    "working... integrated!"
-  );
+  assert.equal(assistant.blocks.find((b) => b.id === "b-text")?.content, "working... integrated!");
+});
+
+test("late config acknowledgements and old context events cannot roll back the active trigger", async () => {
+  const delayed = deferred();
+  const fresh = { ...config, revision: 3, contextWindowTokens: 512000, compactionThreshold: 0.9 };
+  agent.updateConfig = async (patch) => (patch.compactionThreshold === 0.78 ? delayed.promise : fresh);
+  const firstWrite = state().updateAgentConfig({ compactionThreshold: 0.78 });
+  await state().updateAgentConfig({ compactionThreshold: 0.9 });
+  delayed.resolve({ ...config, revision: 2, contextWindowTokens: 200000, compactionThreshold: 0.78 });
+  await firstWrite;
+  assert.equal(state().agentConfig.compactionThreshold, 0.9);
+  event("context_updated", current().activeRunId, {
+    breakdown: {
+      totalTokens: 210000,
+      contextWindowTokens: 200000,
+      compactionThreshold: 0.78,
+      compactionTriggerTokens: 156000,
+    },
+  });
+  assert.equal(state().contextByConversation[id].totalTokens, 210000);
+  assert.equal(state().contextByConversation[id].compactionTriggerTokens, 460800);
 });

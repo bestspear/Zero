@@ -10,6 +10,7 @@ import type {
   FileContent,
   FileEntry,
   FilePreviewPayload,
+  FileCheck,
   LlmProvider,
   McpServerStatus,
   McpTransport,
@@ -42,6 +43,8 @@ export interface ZeroDesktopAPI {
     pickFiles: (defaultPath?: string, title?: string) => Promise<string[]>;
     listDir: (root: string, relPath?: string | null) => Promise<FileEntry[]>;
     readFile: (root: string, relPath: string) => Promise<FileContent>;
+    checkFiles: (root: string, paths: string[]) => Promise<FileCheck[]>;
+    findByName: (root: string, name: string) => Promise<string[]>;
     previewFile?: (
       root: string,
       targetPath: string,

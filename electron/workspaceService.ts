@@ -250,18 +250,21 @@ export async function readWorkspaceFile(
 export async function searchWorkspaceFiles(
   root: string,
   query: string,
-  limit = 25
+  limit = 25,
+  exactName = false
 ): Promise<FileEntry[]> {
   const { rootCanon } = await resolveWithin(root, null);
   const maxResults = Math.min(100, Math.max(1, limit));
-  const q = query.trim().toLowerCase();
+  const q = exactName ? query.normalize("NFC") : query.trim().toLowerCase();
+  const maxDepth = exactName ? 7 : MAX_SEARCH_DEPTH;
+  const maxScanned = exactName ? 30_000 : MAX_SEARCH_SCANNED;
   const results: FileEntry[] = [];
   let scanned = 0;
 
   const visitedDirs = new Set<string>([rootCanon]);
 
   const walk = async (dir: string, depth: number): Promise<void> => {
-    if (depth > MAX_SEARCH_DEPTH || scanned >= MAX_SEARCH_SCANNED || results.length >= maxResults) {
+    if (depth > maxDepth || scanned >= maxScanned || results.length >= maxResults) {
       return;
     }
     let dirents: import("node:fs").Dirent[];
@@ -273,72 +276,54 @@ export async function searchWorkspaceFiles(
 
     const subdirs: string[] = [];
     for (const dirent of dirents) {
-      if (scanned >= MAX_SEARCH_SCANNED || results.length >= maxResults) break;
+      if (scanned >= maxScanned || results.length >= maxResults) break;
       if (IGNORED_NAMES.has(dirent.name)) continue;
       scanned += 1;
 
       const full = path.join(dir, dirent.name);
-      if (dirent.isSymbolicLink()) {
-        // Safely resolve symlinks and skip broken or workspace-escaping links
-        try {
-          const target = await fsp.realpath(full);
-          if (!isInsideRoot(rootCanon, target)) continue;
-          const st = await fsp.stat(target);
-          if (st.isDirectory()) {
-            if (!visitedDirs.has(target)) {
-              visitedDirs.add(target);
-              subdirs.push(full);
-            }
-            continue;
-          }
-          if (!st.isFile()) continue;
-          const rel = toRelPosix(rootCanon, full);
-          if (!q || rel.toLowerCase().includes(q)) {
-            results.push({
-              name: dirent.name,
-              path: rel,
-              isDir: false,
-              size: st.size,
-              extension: path.extname(dirent.name).replace(/^\./, "").toLowerCase() || null,
-            });
-          }
-        } catch {
-          continue;
+      if (dirent.isDirectory()) {
+        // Walk each real directory at most once, even when a symlink in the
+        // ordinary search points at a sibling directory.
+        if (!visitedDirs.has(full)) {
+          visitedDirs.add(full);
+          subdirs.push(full);
         }
         continue;
       }
+      if (!dirent.isFile() && !dirent.isSymbolicLink()) continue;
+      if (exactName && dirent.name.normalize("NFC") !== q) continue;
 
-      if (dirent.isDirectory()) {
-        try {
-          const realSub = await fsp.realpath(full);
-          if (!visitedDirs.has(realSub)) {
-            visitedDirs.add(realSub);
-            subdirs.push(full);
-          }
-        } catch {
-          subdirs.push(full);
+      const rel = toRelPosix(rootCanon, full);
+      if (!exactName && !dirent.isSymbolicLink() && q && !rel.toLowerCase().includes(q)) continue;
+      try {
+        const target = dirent.isSymbolicLink() || exactName ? await fsp.realpath(full) : full;
+        if (!isInsideRoot(rootCanon, target)) continue;
+        const stat = await fsp.stat(target);
+        if (stat.isDirectory() && !exactName && !visitedDirs.has(target)) {
+          visitedDirs.add(target);
+          subdirs.push(target);
         }
-      } else if (dirent.isFile()) {
-        const rel = toRelPosix(rootCanon, full);
-        if (!q || rel.toLowerCase().includes(q)) {
-          let size = 0;
-          try {
-            size = (await fsp.stat(full)).size;
-          } catch {
-            continue;
-          }
-          results.push({
-            name: dirent.name,
-            path: rel,
-            isDir: false,
-            size,
-            extension: path.extname(dirent.name).replace(/^\./, "").toLowerCase() || null,
-          });
+        if (!stat.isFile()) continue;
+        if (exactName) {
+          // A missing-file suggestion must be readable, not merely listed.
+          await fsp.access(target, fs.constants.R_OK);
+        } else if (q && !rel.toLowerCase().includes(q)) {
+          continue;
         }
+        results.push({
+          name: dirent.name,
+          path: rel,
+          isDir: false,
+          size: stat.size,
+          extension: path.extname(dirent.name).replace(/^\./, "").toLowerCase() || null,
+        });
+      } catch {
+        // Ignore broken links, inaccessible files and entries moved mid-scan.
       }
     }
 
     for (const sub of subdirs) {
+      if (scanned >= maxScanned || results.length >= maxResults) break;
       await walk(sub, depth + 1);
     }
   };
@@ -346,4 +331,11 @@ export async function searchWorkspaceFiles(
   await walk(rootCanon, 0);
   results.sort((a, b) => a.path.length - b.path.length || a.path.localeCompare(b.path));
   return results;
+}
+
+/** Used only when a user explicitly requests alternatives for a missing file. */
+export async function findWorkspaceFilesByName(root: string, name: string): Promise<string[]> {
+  if (!root?.trim() || typeof name !== "string" || !name.trim() || /[\/\\\0]/.test(name)) return [];
+  const matches = await searchWorkspaceFiles(root, name, 6, true);
+  return matches.map(item => item.path);
 }

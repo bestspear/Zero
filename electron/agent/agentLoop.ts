@@ -1,10 +1,11 @@
 import type { BrowserEngine } from "../browserEngine";
 import { detectImageMimeType, hydrateMultimodalMessages } from "../filePreviewService";
-import { computeCompactionTriggerTokens, type ConfigStore } from "./configStore";
+import { compactionPercent, computeCompactionTriggerTokens, type ConfigStore } from "./configStore";
 import { ContextManager, estimateTokens } from "./contextManager";
 import {
   CORE_TOOL_SCHEMAS,
   executeCoreTool,
+  toolArgsForHistory,
   type SpawnSubagentParams,
   type SpawnSubagentResult,
 } from "./coreTools";
@@ -12,7 +13,7 @@ import {
   callLlm,
   callLlmTextOnly,
   isContextOverflowError,
-  isOpaqueInvalidRequest400,
+  LlmHttpError,
 } from "./llmClient";
 import type { McpManager } from "./mcpManager";
 import { sanitizeMiddleMessages } from "./messageSanitizer";
@@ -59,7 +60,7 @@ function splitAttachmentsForTurn(
     const rawPath = (att?.path || "").trim();
     if (!rawPath) continue;
     const detectedMime = detectImageMimeType(rawPath, att.mimeType);
-    if (att.kind === "image" || detectedMime) {
+    if (att.kind !== "folder" && (att.kind === "image" || detectedMime)) {
       if (!seenImagePaths.has(rawPath)) {
         seenImagePaths.add(rawPath);
         images.push({
@@ -317,6 +318,7 @@ export class AgentLoopEngine {
   private mcpManager?: McpManager;
   private usageStore?: UsageStore;
   private pastedImagesDir?: string;
+  private selectedFiles?: ReadonlySet<string>;
   // A conversation has one current controller. Steering rotates its visible ID
   // while Stop may still arrive with any earlier ID in the same run.
   private runs = new Map<string, {
@@ -336,6 +338,7 @@ export class AgentLoopEngine {
     mcpManager?: McpManager;
     usageStore?: UsageStore;
     pastedImagesDir?: string;
+    selectedFiles?: ReadonlySet<string>;
   }) {
     this.configStore = deps.configStore;
     this.skillStore = deps.skillStore;
@@ -345,6 +348,7 @@ export class AgentLoopEngine {
     this.mcpManager = deps.mcpManager;
     this.usageStore = deps.usageStore;
     this.pastedImagesDir = deps.pastedImagesDir;
+    this.selectedFiles = deps.selectedFiles;
     this.contextManager = new ContextManager(deps.skillStore, deps.mcpManager);
   }
 
@@ -938,6 +942,7 @@ export class AgentLoopEngine {
         emitToUi: true,
         hooks,
         initialPlanContinuityMode: hasExistingPlanOnNewTurn ? "new_turn" : undefined,
+        inputImages: userImages,
         onRunIdChanged: (nextRunId) => {
           latestRunId = nextRunId;
           this.aliasSessionRunId(session.id, nextRunId, ctrl);
@@ -1690,6 +1695,7 @@ export class AgentLoopEngine {
     resumeNote?: string;
     previousUnfinishedPlan?: PlanStep[];
     initialPlanContinuityMode?: "new_turn" | "interjection";
+    inputImages?: ImageAttachmentRef[];
     onRunIdChanged?: (nextRunId: string) => void;
   }): Promise<{ finalText: string; activeRunId: string }> {
     const {
@@ -1707,6 +1713,11 @@ export class AgentLoopEngine {
       onRunIdChanged,
     } = opts;
     let activeRunId = runId;
+    // A newly submitted image must reach the model or produce a visible error.
+    // Older snapshots may reference files which have since moved or been deleted.
+    const lastMessage = session.middleMessages.at(-1);
+    const resumedImages = resumeNote && lastMessage?.role === "user" ? lastMessage.images : undefined;
+    const pendingImages = new Set((opts.inputImages ?? resumedImages ?? []).map((img) => img.path));
     let interjectionSeq = 0;
     const currentBase = () => ({ runId: activeRunId, conversationId: session.id });
     let lastAssistantText = "";
@@ -1789,6 +1800,7 @@ export class AgentLoopEngine {
           item.prompt,
           isZh
         );
+        for (const image of intjImages) pendingImages.add(image.path);
         if (detectSkillCreationIntent(item.prompt)) {
           session.skillAuthoringActive = true;
         }
@@ -1857,21 +1869,20 @@ export class AgentLoopEngine {
       return true;
     };
 
+    // The same session-specific window and ratio apply to preflight and
+    // commit. The user can change either while a summary request is pending.
+    const resolveLiveConfig = (): ResolvedLlmConfig =>
+      this.configStore.resolveLlmConfig({
+        providerId: session.role === "primary"
+          ? (session.lastRunConfig?.providerId ?? config.providerId)
+          : config.providerId,
+        modelId: session.role === "primary"
+          ? (session.lastRunConfig?.model ?? config.model)
+          : config.model,
+      }) ?? config;
+
     for (let iter = 0; !ctrl.signal.aborted; iter++) {
-      // Always re-resolve live settings (contextWindowTokens, per-model context override,
-      // compactionThreshold, maxOutputTokens, hardConstraints) while keeping THIS session
-      // pinned to its own (providerId, model) — applies to BOTH primary & subagent sessions.
-      const iterConfig: ResolvedLlmConfig =
-        this.configStore.resolveLlmConfig({
-          providerId:
-            session.role === "primary"
-              ? (session.lastRunConfig?.providerId ?? config.providerId)
-              : config.providerId,
-          modelId:
-            session.role === "primary"
-              ? (session.lastRunConfig?.model ?? config.model)
-              : config.model,
-        }) ?? config;
+      let iterConfig = resolveLiveConfig();
 
       // Drain any async callbacks queued specifically for THIS session while it was running
       const queuedCallbacks = this.sessionStore.drainCallbacks(session.id);
@@ -1977,7 +1988,7 @@ export class AgentLoopEngine {
           iterConfig.contextWindowTokens,
           iterConfig.compactionThreshold
         );
-        const pctLabel = Math.round(iterConfig.compactionThreshold * 100);
+        const pctLabel = compactionPercent(iterConfig.compactionThreshold);
         if (emitToUi) {
           hooks.emit({
             ...currentBase(),
@@ -1999,6 +2010,7 @@ export class AgentLoopEngine {
               beforeTokens: compiled.breakdown.totalTokens,
               tokenSource: compiled.breakdown.tokenSource ?? "estimated",
               triggerTokens,
+              reason: "configured_threshold",
               compactionThreshold: iterConfig.compactionThreshold,
               contextWindowTokens: iterConfig.contextWindowTokens,
               model: iterConfig.model,
@@ -2007,7 +2019,7 @@ export class AgentLoopEngine {
         }
 
         const cStart = Date.now();
-        lastCompactionIter = iter;
+        let superseded = false;
         try {
           const cRes = await this.contextManager.compactMiddleHistory(
             session,
@@ -2016,12 +2028,17 @@ export class AgentLoopEngine {
             this.createTrackedSummarizer(session, iterConfig, signal),
             {
               keepTailMessages: 2,
-              shouldCommit: () =>
-                !signal.aborted &&
-                this.isLatestRunForSession(session.id, ctrl) &&
-                Boolean(this.sessionStore.get(session.id)),
+              shouldCommit: () => {
+                if (signal.aborted || !this.isLatestRunForSession(session.id, ctrl) ||
+                    !this.sessionStore.get(session.id)) return false;
+                const live = resolveLiveConfig();
+                superseded = live.providerId !== iterConfig.providerId ||
+                  live.model !== iterConfig.model || !this.contextManager.needsCompaction(compiled, live);
+                return !superseded;
+              },
             }
           );
+          if (!superseded) lastCompactionIter = iter;
           if (this.isLatestRunForSession(session.id, ctrl)) {
             this.sessionStore.update(session);
           }
@@ -2034,11 +2051,14 @@ export class AgentLoopEngine {
               status: "success",
               output: cRes.compacted
                 ? `${cRes.beforeTokens} -> ${cRes.afterTokens} tokens (summarized ${cRes.summarizedCount} middle messages; 5 pinned core modules preserved)`
-                : "Compaction skipped (no compressible middle turns or empty summary)",
+                : superseded
+                  ? (isZh ? "压缩设置或模型已变更，保留原始历史。" : "Settings or model changed. Kept the original history.")
+                  : "Compaction skipped (no compressible middle turns or empty summary)",
               durationMs: Date.now() - cStart,
             });
           }
         } catch (compactErr) {
+          lastCompactionIter = iter;
           if (emitToUi) {
             hooks.emit({
               ...currentBase(),
@@ -2058,6 +2078,7 @@ export class AgentLoopEngine {
           break;
         }
 
+        iterConfig = resolveLiveConfig();
         compiled = this.contextManager.compile(session, iterConfig, CORE_TOOL_SCHEMAS, {
           mode,
           iter,
@@ -2080,7 +2101,7 @@ export class AgentLoopEngine {
 
       if (session.role === "primary" && session.pendingInterjections?.length) continue;
 
-      // 3. Stream LLM response (with automatic context-overflow / oversized-400 compaction recovery)
+      // 3. Stream LLM response (recover only from explicit upstream context overflow)
       let response: Awaited<ReturnType<typeof callLlm>> | null = null;
       let overflowRecoveries = 0;
 
@@ -2121,15 +2142,18 @@ export class AgentLoopEngine {
         };
         const attemptStartMs = Date.now();
         let attemptRetries = 0;
+        let sentToProvider = false;
         signal.addEventListener("abort", savePartialText, { once: true });
         try {
           const outboundMessages = await hydrateMultimodalMessages(
             compiled.messages,
             session.workspacePath,
             Boolean(iterConfig.fullAccess),
-            this.pastedImagesDir ? [this.pastedImagesDir] : []
+            this.pastedImagesDir ? [this.pastedImagesDir] : [],
+            { requiredPaths: pendingImages, selectedFiles: this.selectedFiles, isZh, signal }
           );
           if (signal.aborted) break;
+          sentToProvider = true;
           response = await callLlm(
             iterConfig,
             compiled.systemPrompt,
@@ -2208,6 +2232,7 @@ export class AgentLoopEngine {
                   },
                 }
           );
+          pendingImages.clear();
           if (emitToUi && sawThinking) {
             hooks.emit({
               ...currentBase(),
@@ -2237,6 +2262,7 @@ export class AgentLoopEngine {
             session.lastMeasuredPromptTokens = Math.round(response.usage.promptTokens);
             session.lastMeasuredEstimatedTokens = Math.max(1, Math.round(rawEst));
             session.lastMeasuredModel = iterConfig.model;
+            session.lastMeasuredProviderId = iterConfig.providerId;
             if (emitToUi) {
               const calibratedTotal = session.lastMeasuredPromptTokens;
               hooks.emit({
@@ -2246,6 +2272,7 @@ export class AgentLoopEngine {
                   ...compiled.breakdown,
                   totalTokens: calibratedTotal,
                   tokenSource: "api",
+                  calibratedFromTokens: undefined,
                   usageRatio: Number(
                     (calibratedTotal / Math.max(1, iterConfig.contextWindowTokens)).toFixed(3)
                   ),
@@ -2255,6 +2282,11 @@ export class AgentLoopEngine {
           }
           break;
         } catch (llmErr) {
+          // Attaching local images can fail or be interrupted before any API request.
+          if (!sentToProvider) {
+            if (signal.aborted) break;
+            throw llmErr;
+          }
           if (emitToUi && sawThinking) {
             hooks.emit({
               ...currentBase(),
@@ -2278,22 +2310,23 @@ export class AgentLoopEngine {
             errorMessage: llmErr instanceof Error ? llmErr.message : String(llmErr),
           });
           if (steering.signal.aborted) {
+            // The interrupted request already included these images. Reserve
+            // the next request's eight slots for new steering attachments.
+            pendingImages.clear();
             response = null;
             break;
           }
 
           const errMsg = llmErr instanceof Error ? llmErr.message : String(llmErr);
-          const isOverflow = isContextOverflowError(errMsg);
+          // Invalid parameters, quotas and body-size limits are not proof of
+          // a context overflow, regardless of the current token estimate.
+          const isOverflow = llmErr instanceof LlmHttpError
+            ? [400, 413, 422].includes(llmErr.status) && isContextOverflowError(llmErr.rawBody)
+            : isContextOverflowError(errMsg);
           const configuredTriggerTokens = computeCompactionTriggerTokens(
             iterConfig.contextWindowTokens,
             iterConfig.compactionThreshold
           );
-          // Only treat an opaque HTTP 400/422 as a likely context overflow when the payload is genuinely
-          // large (never compact tiny 5K-token sessions merely because message count reached 10!).
-          const opaqueMinTokens = Math.min(48_000, Math.floor(configuredTriggerTokens * 0.75));
-          const isLargeOpaque400 =
-            isOpaqueInvalidRequest400(errMsg) &&
-            compiled.breakdown.totalTokens >= opaqueMinTokens;
           const canRecoverByCompacting =
             !ctrl.signal.aborted &&
             !this.shuttingDown &&
@@ -2301,7 +2334,7 @@ export class AgentLoopEngine {
             Boolean(this.sessionStore.get(session.id)) &&
             overflowRecoveries < 2 &&
             session.middleMessages.length > 2 &&
-            (isOverflow || isLargeOpaque400);
+            isOverflow;
 
           if (!canRecoverByCompacting) {
             savePartialText();
@@ -2321,7 +2354,7 @@ export class AgentLoopEngine {
               ...currentBase(),
               type: "focus_updated",
               focus: isZh
-                ? `上游模型接口拒绝了当前长度（约 ${compiled.breakdown.totalTokens.toLocaleString()} tokens，低于设定触发值 ${configuredTriggerTokens.toLocaleString()}），正在应急压缩并重试...`
+                ? `上游模型接口拒绝了当前长度（约 ${compiled.breakdown.totalTokens.toLocaleString()} tokens，设定触发值 ${configuredTriggerTokens.toLocaleString()}），正在应急压缩并重试...`
                 : `Upstream model API rejected context length (~${compiled.breakdown.totalTokens.toLocaleString()} tokens vs configured trigger ${configuredTriggerTokens.toLocaleString()}) — emergency compacting...`,
             });
             hooks.emit({
@@ -2331,7 +2364,7 @@ export class AgentLoopEngine {
               name: "context_compact",
               category: "mcp",
               summary: isZh
-                ? `上游接口超限应急压缩（非设定阈值触发 · 当前约 ${compiled.breakdown.totalTokens.toLocaleString()} tokens）`
+                ? `上游明确报告上下文超限，正在应急压缩（当前约 ${compiled.breakdown.totalTokens.toLocaleString()}，设定触发值 ${configuredTriggerTokens.toLocaleString()} tokens）`
                 : `Upstream API overflow recovery (~${compiled.breakdown.totalTokens.toLocaleString()} tokens)`,
               input: {
                 beforeTokens: compiled.breakdown.totalTokens,
@@ -2341,7 +2374,7 @@ export class AgentLoopEngine {
                 configuredThreshold: iterConfig.compactionThreshold,
                 model: iterConfig.model,
                 middleMessages: session.middleMessages.length,
-                reason: isOverflow ? "upstream_context_overflow" : "upstream_opaque_400_large_payload",
+                reason: "upstream_context_overflow",
                 upstreamError: errMsg.slice(0, 260),
               },
             });
@@ -2462,7 +2495,9 @@ export class AgentLoopEngine {
         thinking: response.thinking || undefined,
         anthropicThinkingBlocks: response.anthropicThinkingBlocks,
         geminiThoughtSignature: response.geminiThoughtSignature,
-        toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
+        toolCalls: response.toolCalls.length
+          ? response.toolCalls.map((call) => ({ ...call, args: toolArgsForHistory(call) }))
+          : undefined,
         timestamp: Date.now(),
       });
       // A resumed answer follows the saved assistant fragment. Merge the
@@ -2613,7 +2648,7 @@ export class AgentLoopEngine {
           ? "mcp"
           : tc.name === "browser"
             ? "web"
-            : tc.name === "fs"
+            : tc.name === "fs" || tc.name === "artifact"
               ? "file"
               : tc.name === "exec" || tc.name === "computer"
                 ? "terminal"
@@ -2622,6 +2657,7 @@ export class AgentLoopEngine {
                   : "mcp";
 
         if (emitToUi) {
+          const input = toolArgsForHistory(tc);
           hooks.emit({
             ...currentBase(),
             type: "tool_started",
@@ -2630,8 +2666,8 @@ export class AgentLoopEngine {
             category: initialCategory,
             summary: nativeMcpRef
               ? `MCP ${nativeMcpRef.serverName} / ${nativeMcpRef.toolName}`
-              : `${tc.name}${tc.args.action ? `.${String(tc.args.action)}` : ""}`,
-            input: tc.args,
+              : `${tc.name}${input.action ? `.${String(input.action)}` : ""}`,
+            input,
           });
         }
 
@@ -2785,6 +2821,14 @@ export class AgentLoopEngine {
         });
 
         if (emitToUi) {
+          if (execResult.ok && execResult.artifact && !ctrl.signal.aborted) {
+            hooks.emit({
+              ...currentBase(),
+              type: "artifact_upserted",
+              ...execResult.artifact,
+              requestFeedback: false,
+            });
+          }
           hooks.emit({
             ...currentBase(),
             type: "tool_completed",

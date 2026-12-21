@@ -44,6 +44,11 @@ function indexToExcelCol(index: number): string {
 
 function base64ToBlobUrl(base64: string, mimeType: string): string {
   const binary = atob(base64);
+  // Chromium's PDF iframe can signal load even for a non-PDF or a truncated file.
+  if (mimeType === "application/pdf" &&
+      (!binary.slice(0, 1024).includes("%PDF-") || !binary.includes("%%EOF"))) {
+    throw new Error("Incomplete PDF");
+  }
   const len = binary.length;
   const bytes = new Uint8Array(len);
   for (let i = 0; i < len; i++) {
@@ -151,25 +156,59 @@ const JsonNode: React.FC<{
 };
 
 const CodeLinesView: React.FC<{
+  isZh: boolean;
   text: string;
   highlightLine?: number;
   highlightEndLine?: number;
   wrapLines?: boolean;
-}> = ({ text, highlightLine, highlightEndLine, wrapLines = false }) => {
+}> = ({ text, highlightLine, highlightEndLine, isZh, wrapLines = false }) => {
   const highlightRef = useRef<HTMLTableRowElement>(null);
+  const rangeRef = useRef<HTMLElement>(null);
   const lines = useMemo(() => text.split("\n"), [text]);
 
   useEffect(() => {
-    if (highlightLine && highlightRef.current) {
-      highlightRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
+    const anchor = highlightRef.current ?? rangeRef.current;
+    anchor?.scrollIntoView({ behavior: "smooth", block: "center" });
   }, [highlightLine, text]);
 
   const start = highlightLine ?? -1;
-  const end = highlightEndLine ?? highlightLine ?? -1;
+  const end = Math.max(start, highlightEndLine ?? start);
+  const rangeNotice = end > lines.length && (
+    <p role="status" className="mb-2 text-xs text-amber-700 dark:text-amber-300">
+      {isZh
+        ? `引用的行号超出了当前预览范围。当前可显示 ${lines.length} 行。`
+        : `The referenced line is outside the preview. Showing ${lines.length} lines.`}
+    </p>
+  );
+  if (!text) {
+    return <p className="p-4 text-xs">{isZh ? "没有可显示的文本内容。" : "No text content to display."}</p>;
+  }
+
+  // A file within the byte limit can still have hundreds of thousands of short
+  // lines. Keep those in text nodes and pin the addressed range separately.
+  if (lines.length > 10000) {
+    const hasRange = start > 0 && start <= lines.length;
+    return (
+      <div className="h-full overflow-auto p-3 text-[12px] leading-relaxed">
+        {rangeNotice}
+        <pre className={wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre"}>
+          {hasRange ? (
+            <>
+              {start > 1 && lines.slice(0, start - 1).join("\n") + "\n"}
+              <mark ref={rangeRef} className="bg-amber-500/20 text-inherit">
+                {lines.slice(start - 1, end).join("\n")}
+              </mark>
+              {end < lines.length && "\n" + lines.slice(end).join("\n")}
+            </>
+          ) : text}
+        </pre>
+      </div>
+    );
+  }
 
   return (
     <div className="h-full overflow-auto p-3 font-mono text-[12px] leading-relaxed">
+      {rangeNotice}
       <table className="w-full border-collapse">
         <tbody>
           {lines.map((line, idx) => {
@@ -218,14 +257,147 @@ interface FilePreviewBodyProps {
   renderMarkdown?: (content: string) => React.ReactNode;
 }
 
-export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
+type PreviewContext = Pick<FilePreviewBodyProps, "payload" | "workspaceRoot" | "isZh">;
+
+const FileActions: React.FC<PreviewContext> = ({ workspaceRoot, payload, isZh }) => {
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  const run = async (action: typeof openPathWithSystem) => {
+    setPending(true);
+    setError("");
+    try {
+      const result = await action(workspaceRoot, payload.absolutePath);
+      if (!result.ok) throw new Error(result.error);
+    } catch {
+      setError(isZh
+        ? "操作失败。请检查文件是否仍在原位置，并确认有读取权限。"
+        : "Action failed. Check the file location and read permissions.");
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        disabled={pending}
+        onClick={() => void run(openPathWithSystem)}
+        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-50"
+      >
+        <ExternalLink className="h-3.5 w-3.5" />
+        {isZh ? "用系统默认应用打开" : "Open with Default App"}
+      </button>
+      <button
+        type="button"
+        disabled={pending}
+        onClick={() => void run(revealPathInFolder)}
+        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+      >
+        <FolderOpen className="h-3.5 w-3.5" />
+        {isZh ? "打开所在文件夹" : "Show in folder"}
+      </button>
+      {error && <p role="alert" className="w-full text-xs text-amber-700 dark:text-amber-300">{error}</p>}
+    </div>
+  );
+};
+
+const PreviewNotice: React.FC<PreviewContext & { message: string }> = ({ message, ...context }) => (
+  <div className="h-full overflow-auto p-5">
+    <div className="mx-auto flex min-h-full max-w-md flex-col items-center justify-center gap-3 text-center">
+      {context.payload.size ? <AlertTriangle className="h-6 w-6 text-amber-500" /> :
+        <FileText className="h-6 w-6 text-[var(--text-muted)]" />}
+      <p className="max-w-full break-all text-[14px] font-medium">{context.payload.name}</p>
+      <p role="status" className="break-words text-[12.5px] text-[var(--text-secondary)]">{message}</p>
+      <FileActions {...context} />
+    </div>
+  </div>
+);
+
+const MediaPreview: React.FC<PreviewContext> = (context) => {
+  const { payload, isZh } = context;
+  const { base64, mimeType, kind } = payload;
+  const [source, setSource] = useState<string>();
+  const [status, setStatus] = useState<"loading" | "ready" | "failed">("loading");
+
+  // Every effect creates and releases its own URL, including a StrictMode remount.
+  useEffect(() => {
+    if (!base64) return;
+    let url: string;
+    try {
+      url = base64ToBlobUrl(base64, mimeType);
+    } catch {
+      setStatus("failed");
+      return;
+    }
+    setStatus("loading");
+    setSource(url);
+    return () => URL.revokeObjectURL(url);
+  }, [base64, mimeType]);
+
+  useEffect(() => {
+    if (status !== "loading" || !source) return;
+    const timer = setTimeout(() => setStatus("failed"), 20000);
+    return () => clearTimeout(timer);
+  }, [source, status]);
+
+  if (!base64 || status === "failed") {
+    const message = kind === "pdf"
+      ? (isZh ? "无法预览 PDF。请检查文件是否完整，或用系统应用打开。" : "Cannot preview this PDF. Check the file or open it in another app.")
+      : (isZh ? "无法播放。文件可能已损坏或使用了不支持的编码。" : "The file may be damaged or use an unsupported codec.");
+    return <PreviewNotice {...context} message={message} />;
+  }
+  if (!source) return <div role="status" className="p-4 text-xs">{isZh ? "正在准备预览…" : "Preparing preview…"}</div>;
+  const ready = () => setStatus("ready");
+  const failed = () => setStatus("failed");
+  if (kind === "pdf") {
+    return <iframe src={source} title={payload.name} onLoad={ready} onError={failed} className="h-full w-full border-0 bg-neutral-900" />;
+  }
+  const player = { src: source, controls: true, onLoadedMetadata: ready, onError: failed };
+  return (
+    <div className="flex h-full flex-col items-center justify-center gap-4 bg-black/20 p-6">
+      {kind === "audio" ? (
+        <div className="w-full max-w-lg space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-sm">
+          <div className="truncate text-[13px] font-medium">{payload.name}</div>
+          <audio {...player} className="w-full" />
+        </div>
+      ) : (
+        <video {...player} className="max-h-full max-w-full rounded-xl bg-black shadow-lg" />
+      )}
+    </div>
+  );
+};
+
+// Malformed document trees or a failed Markdown renderer should affect only this file.
+class PreviewBoundary extends React.Component<FilePreviewBodyProps, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (this.state.failed) {
+      return <PreviewNotice {...this.props} message={this.props.isZh
+        ? "无法显示此文件的内容。请刷新预览，或用系统应用打开。"
+        : "Unable to display this file. Reload the preview or open it in another app."} />;
+    }
+    return <PreviewContent {...this.props} />;
+  }
+}
+
+export const FilePreviewBody: React.FC<FilePreviewBodyProps> = (props) => {
+  const { absolutePath, kind, modifiedAt, size, line, endLine } = props.payload;
+  return <PreviewBoundary key={JSON.stringify([absolutePath, kind, modifiedAt, size, line, endLine])} {...props} />;
+};
+
+const PreviewContent: React.FC<FilePreviewBodyProps> = ({
   payload,
   workspaceRoot,
   isZh,
   compact = false,
   renderMarkdown,
 }) => {
-  const [viewMode, setViewMode] = useState<"parsed" | "raw">("parsed");
+  const [viewMode, setViewMode] = useState<"parsed" | "raw">(
+    payload.line && payload.text ? "raw" : "parsed"
+  );
   const [zoom, setZoom] = useState<number>(1);
   const [fitImage, setFitImage] = useState<boolean>(true);
   const [checkerboard, setCheckerboard] = useState<boolean>(true);
@@ -234,36 +406,17 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
   const [activeSheetIdx, setActiveSheetIdx] = useState<number>(0);
   const [copiedText, setCopiedText] = useState<boolean>(false);
 
-  // Reset UI controls whenever file changes
-  useEffect(() => {
-    setViewMode("parsed");
-    setZoom(1);
-    setFitImage(true);
-    setSearchQuery("");
-    setActiveSheetIdx(0);
-    setCopiedText(false);
-  }, [payload.absolutePath, payload.kind]);
-
-  // Blob URL for PDF / Audio / Video (avoids Chromium data-URL size limits on multi-MB media)
-  const blobUrl = useMemo(() => {
-    if (
-      !payload.base64 ||
-      (payload.kind !== "pdf" && payload.kind !== "audio" && payload.kind !== "video")
-    ) {
-      return null;
-    }
-    try {
-      return base64ToBlobUrl(payload.base64, payload.mimeType);
-    } catch {
-      return null;
-    }
-  }, [payload.base64, payload.kind, payload.mimeType]);
-
-  useEffect(() => {
-    return () => {
-      if (blobUrl) URL.revokeObjectURL(blobUrl);
-    };
-  }, [blobUrl]);
+  const [imageFailed, setImageFailed] = useState(false);
+  const context = { payload, workspaceRoot, isZh };
+  const sourceView = (
+    <CodeLinesView
+      text={payload.text || ""}
+      highlightLine={payload.line}
+      highlightEndLine={payload.endLine}
+      wrapLines={wrapLines || payload.kind === "docx"}
+      isZh={isZh}
+    />
+  );
 
   const handleCopyText = async () => {
     if (!payload.text) return;
@@ -276,43 +429,24 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
     }
   };
 
-  // Oversized notice fallback
   if (payload.oversizedReason) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center gap-4 p-6 text-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-500/30 bg-amber-500/10 text-amber-500">
-          <AlertTriangle className="h-6 w-6" />
-        </div>
-        <div className="max-w-md space-y-1.5">
-          <p className="text-[14px] font-medium text-[var(--text-primary)]">{payload.name}</p>
-          <p className="text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-            {payload.oversizedReason}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center justify-center gap-2">
-          <button
-            type="button"
-            onClick={() => void openPathWithSystem(workspaceRoot, payload.absolutePath)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-white transition hover:opacity-90"
-          >
-            <ExternalLink className="h-3.5 w-3.5" />
-            {isZh ? "用系统默认应用打开" : "Open with Default App"}
-          </button>
-          <button
-            type="button"
-            onClick={() => void revealPathInFolder(workspaceRoot, payload.absolutePath)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <FolderOpen className="h-3.5 w-3.5" />
-            {isZh ? "在访达中显示" : "Reveal in Finder"}
-          </button>
-        </div>
-      </div>
-    );
+    return <PreviewNotice {...context} message={payload.oversizedReason} />;
+  }
+  if (payload.size === 0) {
+    return <PreviewNotice {...context} message={isZh ? "这是一个空文件（0 字节）。" : "This file is empty (0 bytes)."} />;
+  }
+  if (["code", "text", "markdown", "html", "csv", "json", "jsonl"].includes(payload.kind) &&
+      !payload.text?.trim() && !payload.table?.rows.length && payload.parsedJson === undefined && !payload.jsonlRows?.length) {
+    return <PreviewNotice {...context} message={isZh ? "没有可显示的文本内容。" : "No text content to display."} />;
   }
 
   // 1. Images & SVG
   if (payload.kind === "image" || payload.kind === "svg") {
+    const unavailable = imageFailed || !payload.base64;
+    const imageError = isZh
+      ? "无法显示图片。文件可能已损坏，或使用了不支持的格式。"
+      : "The image may be damaged or use an unsupported format.";
+    if (unavailable && !payload.text) return <PreviewNotice {...context} message={imageError} />;
     const dataSrc = payload.base64
       ? `data:${payload.mimeType};base64,${payload.base64}`
       : "";
@@ -348,7 +482,7 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
                 </button>
               </div>
             )}
-            {viewMode === "parsed" && (
+            {viewMode === "parsed" && !unavailable && (
               <>
                 <button
                   type="button"
@@ -412,8 +546,8 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
           </div>
         </div>
 
-        {payload.kind === "svg" && viewMode === "raw" ? (
-          <CodeLinesView text={payload.text || ""} wrapLines={wrapLines} />
+        {payload.kind === "svg" && viewMode === "raw" ? sourceView : unavailable ? (
+          <PreviewNotice {...context} message={imageError} />
         ) : (
           <div
             className="flex flex-1 items-center justify-center overflow-auto p-4"
@@ -428,90 +562,55 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
                 : undefined
             }
           >
-            {dataSrc ? (
-              <img
-                src={dataSrc}
-                alt={payload.name}
-                onDoubleClick={() => {
-                  setFitImage((v) => !v);
-                  setZoom(1);
-                }}
-                style={
-                  fitImage
-                    ? undefined
-                    : {
-                        width: payload.dimensions
-                          ? `${Math.round(payload.dimensions.width * zoom)}px`
-                          : `${Math.round(zoom * 100)}%`,
-                        maxWidth: "none",
-                      }
-                }
-                className={
-                  fitImage
-                    ? "max-h-full max-w-full cursor-zoom-in rounded-lg object-contain shadow-sm"
-                    : "cursor-zoom-out rounded-lg shadow-sm"
-                }
-              />
-            ) : (
-              <span className="text-[12px] text-[var(--text-muted)]">
-                {isZh ? "无法渲染图像数据" : "Unable to render image data"}
-              </span>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  // 2. PDF
-  if (payload.kind === "pdf") {
-    return (
-      <div className="flex h-full flex-col">
-        {blobUrl ? (
-          <iframe
-            src={blobUrl}
-            title={payload.name}
-            className="h-full w-full flex-1 border-0 bg-neutral-900"
-          />
-        ) : (
-          <div className="flex h-full items-center justify-center text-[12.5px] text-[var(--text-muted)]">
-            {isZh ? "PDF 加载失败，请尝试用系统默认应用打开。" : "Failed to load PDF preview."}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  // 3. Audio & Video
-  if (payload.kind === "audio" || payload.kind === "video") {
-    return (
-      <div className="flex h-full flex-col items-center justify-center gap-4 bg-black/20 p-6">
-        {blobUrl ? (
-          payload.kind === "audio" ? (
-            <div className="w-full max-w-lg space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-sm">
-              <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                {payload.name}
-              </div>
-              <audio src={blobUrl} controls className="w-full" />
-            </div>
-          ) : (
-            <video
-              src={blobUrl}
-              controls
-              className="max-h-full max-w-full rounded-xl bg-black shadow-lg"
+            <img
+              src={dataSrc}
+              onError={() => setImageFailed(true)}
+              alt={payload.name}
+              onDoubleClick={() => {
+                setFitImage((v) => !v);
+                setZoom(1);
+              }}
+              style={
+                fitImage
+                  ? undefined
+                  : {
+                      width: payload.dimensions
+                        ? `${Math.round(payload.dimensions.width * zoom)}px`
+                        : `${Math.round(zoom * 100)}%`,
+                      maxWidth: "none",
+                    }
+              }
+              className={
+                fitImage
+                  ? "max-h-full max-w-full cursor-zoom-in rounded-lg object-contain shadow-sm"
+                  : "cursor-zoom-out rounded-lg shadow-sm"
+              }
             />
-          )
-        ) : (
-          <span className="text-[12.5px] text-[var(--text-muted)]">
-            {isZh ? "媒体数据无法播放" : "Unable to play media file"}
-          </span>
+          </div>
         )}
       </div>
     );
+  }
+
+  // 2–3. PDF, audio and video
+  if (payload.kind === "pdf" || payload.kind === "audio" || payload.kind === "video") {
+    return <MediaPreview {...context} />;
   }
 
   // 4. CSV / TSV Table Parser
   if (payload.kind === "csv" && payload.table) {
+    // Missing cells are padded when rendered. Bound the resulting grid, not
+    // just the number of rows read from disk.
+    if (payload.table.headers.length * (payload.table.rows.length + 1) > 50000) {
+      return (
+        <div className="flex h-full flex-col">
+          <p role="status" className="px-3 py-2 text-xs text-[var(--text-secondary)]">
+            {isZh ? "表格单元格过多，已切换为原始文本。" : "The table is too large. Showing raw text."}
+          </p>
+          {sourceView}
+        </div>
+      );
+    }
     const query = searchQuery.trim().toLowerCase();
     const filteredRows = query
       ? payload.table.rows.filter((r) => r.some((cell) => cell.toLowerCase().includes(query)))
@@ -567,9 +666,7 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
           )}
         </div>
 
-        {viewMode === "raw" ? (
-          <CodeLinesView text={payload.text || ""} wrapLines={wrapLines} />
-        ) : (
+        {viewMode === "raw" ? sourceView : (
           <div className="flex-1 overflow-auto">
             {payload.table.totalRows > payload.table.rows.length && (
               <div className="border-b border-amber-500/20 bg-amber-500/10 px-3 py-1 text-[11px] text-amber-700 dark:text-amber-300">
@@ -747,7 +844,7 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
   if (payload.kind === "json" || payload.kind === "jsonl") {
     const hasParsed =
       (payload.kind === "json" && payload.parsedJson !== undefined) ||
-      (payload.kind === "jsonl" && Array.isArray(payload.jsonlRows));
+      (payload.kind === "jsonl" && Boolean(payload.jsonlRows?.length));
     const effectiveMode = hasParsed ? viewMode : "raw";
 
     return (
@@ -804,14 +901,7 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
           </div>
         )}
 
-        {effectiveMode === "raw" ? (
-          <CodeLinesView
-            text={payload.text || ""}
-            highlightLine={payload.line}
-            highlightEndLine={payload.endLine}
-            wrapLines={wrapLines}
-          />
-        ) : payload.kind === "json" ? (
+        {effectiveMode === "raw" ? sourceView : payload.kind === "json" ? (
           <div className="flex-1 overflow-auto p-3">
             <JsonNode value={payload.parsedJson} depth={0} />
           </div>
@@ -875,9 +965,7 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
           </button>
         </div>
 
-        {viewMode === "raw" ? (
-          <CodeLinesView text={payload.text || ""} wrapLines />
-        ) : (
+        {viewMode === "raw" ? sourceView : (
           <div className="flex-1 overflow-auto p-5">
             <div className="mx-auto max-w-3xl space-y-3 text-[13.5px] leading-relaxed text-[var(--text-primary)]">
               {payload.docBlocks.length === 0 ? (
@@ -1031,6 +1119,13 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
               </tr>
             </thead>
             <tbody>
+              {filtered.length === 0 && (
+                <tr>
+                  <td colSpan={3} className="px-4 py-8 text-center text-[12px] text-[var(--text-muted)]">
+                    {query ? (isZh ? "没有匹配的条目" : "No matching entries") : (isZh ? "压缩包为空" : "This archive is empty")}
+                  </td>
+                </tr>
+              )}
               {filtered.map((entry, idx) => (
                 <tr
                   key={`${entry.name}-${idx}`}
@@ -1109,14 +1204,7 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
           <div className={`flex-1 overflow-auto ${compact ? "p-3.5" : "p-6"}`}>
             <div className="mx-auto max-w-3xl">{renderMarkdown(payload.text || "")}</div>
           </div>
-        ) : (
-          <CodeLinesView
-            text={payload.text || ""}
-            highlightLine={payload.line}
-            highlightEndLine={payload.endLine}
-            wrapLines={wrapLines}
-          />
-        )}
+        ) : sourceView}
       </div>
     );
   }
@@ -1168,14 +1256,7 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
             title={payload.name}
             className="h-full w-full flex-1 border-0 bg-white"
           />
-        ) : (
-          <CodeLinesView
-            text={payload.text || ""}
-            highlightLine={payload.line}
-            highlightEndLine={payload.endLine}
-            wrapLines={wrapLines}
-          />
-        )}
+        ) : sourceView}
       </div>
     );
   }
@@ -1230,12 +1311,7 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
               : `Large file (${formatFileSize(payload.size)}) — preview truncated to first 1 MB.`}
           </div>
         )}
-        <CodeLinesView
-          text={payload.text || ""}
-          highlightLine={payload.line}
-          highlightEndLine={payload.endLine}
-          wrapLines={wrapLines}
-        />
+        {sourceView}
       </div>
     );
   }
@@ -1261,23 +1337,8 @@ export const FilePreviewBody: React.FC<FilePreviewBodyProps> = ({
               )}
             </div>
           </div>
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void openPathWithSystem(workspaceRoot, payload.absolutePath)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-white transition hover:opacity-90"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              {isZh ? "用系统默认应用打开" : "Open with Default App"}
-            </button>
-            <button
-              type="button"
-              onClick={() => void revealPathInFolder(workspaceRoot, payload.absolutePath)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <FolderOpen className="h-3.5 w-3.5" />
-              {isZh ? "在访达中显示" : "Reveal in Finder"}
-            </button>
+          <div className="mt-3">
+            <FileActions {...context} />
           </div>
         </div>
 

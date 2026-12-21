@@ -141,6 +141,7 @@ export interface Messages {
   };
   sidePane: {
     tabs: {
+      preview: string;
       commands: string;
       browser: string;
       subagents: string;
@@ -228,6 +229,7 @@ export interface Messages {
       switchToDark: string;
       switchLanguage: string;
       openSettings: string;
+      showPreview: string;
       showBrowser: string;
       showArtifacts: string;
       showFiles: string;
@@ -385,7 +387,7 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
       },
     },
     composer: {
-      placeholder: "输入消息，/ 调出命令，@ 引用项目文件...",
+      placeholder: "输入消息或粘贴图片，/ 调出命令，@ 引用文件…",
       commandsHeader: "命令",
       mentionHeader: "引用文件",
       noMatchingFiles: "未找到匹配文件",
@@ -474,6 +476,7 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
     },
     sidePane: {
       tabs: {
+        preview: "预览",
         commands: "进行中命令",
         browser: "浏览器",
         subagents: "子 Agent",
@@ -561,6 +564,7 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
         switchToDark: "切换深色主题",
         switchLanguage: "切换语言（简体中文 / English）",
         openSettings: "打开设置",
+        showPreview: "打开右侧独立预览窗口",
         showBrowser: "打开内置浏览器面板",
         showArtifacts: "打开产物面板",
         showFiles: "打开文件浏览器",
@@ -719,7 +723,7 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
       },
     },
     composer: {
-      placeholder: "Message Zero...  / for commands, @ to reference files",
+      placeholder: "Message Zero or paste an image…  / for commands, @ for files",
       commandsHeader: "Commands",
       mentionHeader: "Reference File",
       noMatchingFiles: "No matching files",
@@ -808,6 +812,7 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
     },
     sidePane: {
       tabs: {
+        preview: "Preview",
         commands: "Commands",
         browser: "Browser",
         subagents: "Subagents",
@@ -895,6 +900,7 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
         switchToDark: "Switch to Dark Theme",
         switchLanguage: "Switch Language (简体中文 / English)",
         openSettings: "Open Settings",
+        showPreview: "Show Side Preview Pane",
         showBrowser: "Show Built-in Browser",
         showArtifacts: "Show Artifacts",
         showFiles: "Show Files",

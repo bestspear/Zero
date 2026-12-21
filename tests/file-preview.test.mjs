@@ -24,6 +24,7 @@ await build({
       export * from "./electron/filePreviewService.ts";
       export * from "./src/utils/filePathDetector.ts";
       export * from "./src/store/sessionArtifacts.ts";
+      export { upsertSidePaneTab } from "./src/store/useAppStore.ts";
     `,
     resolveDir: resolve("."),
   },
@@ -41,6 +42,7 @@ const {
   splitTextWithFilePaths,
   formatCompactFileLabel,
   collectSessionArtifacts,
+  upsertSidePaneTab,
 } = createRequire(import.meta.url)(outfile);
 
 /** Minimal valid ZIP builder (supports deflate method 8) for testing ZIP/DOCX/XLSX/PPTX */
@@ -554,4 +556,79 @@ test("collectSessionArtifacts aggregates & deduplicates docs, fs writes, screens
   const subItem = items.find((i) => i.filePath === "exports/metrics.xlsx");
   assert.equal(subItem.sourceLabel, "Excel Generator");
   assert.equal(subItem.category, "spreadsheet");
+});
+
+test("upsertSidePaneTab manages independent preview tabs in Right SidePane (dedupe, multi-tab, persistent preview index, cap)", () => {
+  // 1. Opening empty preview from launcher replaces launcher tab and widens narrow side pane
+  const launcherTab = { id: "tab-launch", kind: "launcher" };
+  const s1 = upsertSidePaneTab([launcherTab], launcherTab.id, 400, "preview");
+  assert.equal(s1.sidePaneOpen, true);
+  assert.equal(s1.sidePaneTab, "preview");
+  assert.equal(s1.sidePaneWidth, 520);
+  assert.equal(s1.sidePaneTabs.length, 1);
+  assert.equal(s1.sidePaneTabs[0].kind, "preview");
+  assert.equal(s1.sidePaneTabs[0].previewTarget, undefined);
+
+  // 2. Opening a file keeps the preview index available for the next selection
+  const s2 = upsertSidePaneTab(s1.sidePaneTabs, s1.activeSidePaneTabId, s1.sidePaneWidth, "preview", {
+    previewTarget: { path: "docs/report.md", line: 12 },
+  });
+  assert.equal(s2.sidePaneTabs.length, 2);
+  assert.equal(s2.sidePaneTabs[0].id, s1.sidePaneTabs[0].id);
+  assert.equal(s2.sidePaneTabs[1].title, "report.md");
+  assert.equal(s2.sidePaneTabs[1].previewTarget.line, 12);
+
+  // 3. Opening a second distinct file creates a SECOND independent preview tab
+  const s3 = upsertSidePaneTab(s2.sidePaneTabs, s2.activeSidePaneTabId, s2.sidePaneWidth, "preview", {
+    previewTarget: { path: "assets/diagram.png" },
+  });
+  assert.equal(s3.sidePaneTabs.length, 3);
+  assert.equal(s3.sidePaneTabs[2].title, "diagram.png");
+  assert.equal(s3.activeSidePaneTabId, s3.sidePaneTabs[2].id);
+
+  // 4. Re-opening docs/report.md with a new line range focuses existing tab instead of duplicating
+  const s4 = upsertSidePaneTab(s3.sidePaneTabs, s3.activeSidePaneTabId, s3.sidePaneWidth, "preview", {
+    previewTarget: { path: "docs/report.md", line: 45, endLine: 60 },
+  });
+  assert.equal(s4.sidePaneTabs.length, 3);
+  assert.equal(s4.activeSidePaneTabId, s2.sidePaneTabs[1].id);
+  assert.equal(s4.sidePaneTabs[1].previewTarget.line, 45);
+  assert.equal(s4.sidePaneTabs[1].previewTarget.endLine, 60);
+
+  // 5. Opening >10 preview tabs caps preview tabs at 10 while keeping non-preview tabs intact
+  let state = {
+    sidePaneTabs: [{ id: "tab-files", kind: "files" }, ...s4.sidePaneTabs],
+    activeSidePaneTabId: s4.activeSidePaneTabId,
+    sidePaneWidth: s4.sidePaneWidth,
+  };
+  for (let i = 1; i <= 12; i++) {
+    state = upsertSidePaneTab(state.sidePaneTabs, state.activeSidePaneTabId, state.sidePaneWidth, "preview", {
+      previewTarget: { path: `src/file-${i}.ts` },
+    });
+  }
+  const previewCount = state.sidePaneTabs.filter((t) => t.kind === "preview" && t.previewTarget).length;
+  assert.equal(previewCount, 10);
+  assert.ok(state.sidePaneTabs.some(t => t.id === s1.activeSidePaneTabId && !t.previewTarget));
+  assert.ok(state.sidePaneTabs.some((t) => t.id === "tab-files"), "non-preview tabs must never be evicted");
+});
+
+test("preview tabs resolve relative paths against the original project, even with duplicate names", () => {
+  const open = (state, workspacePath, path) =>
+    upsertSidePaneTab(state.sidePaneTabs, state.activeSidePaneTabId, 550, "preview", {
+      previewTarget: {path, workspacePath},
+    });
+  const a = open({ sidePaneTabs: [], activeSidePaneTabId: null }, "/project-a", "docs/report.md");
+  const b = open(a, "/project-b", "docs/report.md");
+  assert.equal(b.sidePaneTabs.length, 2);
+  const c = open(b, "/project-a", "./docs/report.md");
+  assert.equal(c.activeSidePaneTabId, a.activeSidePaneTabId);
+  assert.equal(open(c, "/project-a", "/project-a/docs/report.md").sidePaneTabs.length, 2);
+  assert.equal(open(c, "/project-a", "file:///project-a/docs/report.md").activeSidePaneTabId, a.activeSidePaneTabId);
+  const outside = open(c, "/project-b", "/project-a/docs/report.md");
+  assert.equal(outside.sidePaneTabs.length, 3);
+  assert.equal(outside.sidePaneTabs[0].previewTarget.workspacePath, "/project-a");
+  assert.equal(outside.sidePaneTabs.at(-1).returnTabId, c.activeSidePaneTabId);
+  const home = upsertSidePaneTab(c.sidePaneTabs, c.activeSidePaneTabId, 550, "preview");
+  assert.equal(home.sidePaneTabs.length, 3);
+  assert.ok(!home.sidePaneTabs.at(-1).previewTarget);
 });
