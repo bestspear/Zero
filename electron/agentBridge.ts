@@ -433,9 +433,14 @@ export class AgentBridge {
 
     const first = pending[0];
     const runId = `run-cb-${Date.now().toString(36)}-${first.id}`;
-    const wakeupPrompt = `${formatCallbacksForContext(
-      pending
-    )}\n\n以上后台任务/子 Agent 在上一阶段结束时返回，请整合这些结果与当前会话进展，更新当前计划并继续处理或给出清晰汇总。`;
+    const hasFailed = pending.some((c) => c.status === "failed");
+    const wakeupPrompt = hasFailed
+      ? `${formatCallbacksForContext(
+          pending
+        )}\n\n⚠️ 注意：以上后台子 Agent / 任务中存在中途失败项。请务必明确感知失败原因、失败前的阶段性进度与计划状态，不要将其视为成功，并决定：重新调整参数/范围重试、由主 Agent 直接接管补齐，或更新当前计划并向用户如实汇报影响与下一步建议。`
+      : `${formatCallbacksForContext(
+          pending
+        )}\n\n以上后台任务/子 Agent 在上一阶段结束时返回，请整合这些结果与当前会话进展，更新当前计划并继续处理或给出清晰汇总。`;
     this.startRun({
       runId,
       conversationId: sessionId,
@@ -511,7 +516,9 @@ export class AgentBridge {
             null,
             2
           ).slice(0, 4500)}\n\n请检查该任务是否在正常推进还是已经卡死：\n1. 若仍在正常推进：可调用 \`wait({ taskIds: ["${envelope.taskId}"] })\` 继续挂载等待下一个 20 分钟周期，或回复继续后台等待最终完成回调；\n2. 若确认已卡死/死锁：请调用 \`${cancelHint}\` 终止并调整方案。`
-        : `${formatCallbacksForContext([envelope])}\n\n请基于以上异步返回结果整合当前会话上下文，更新当前计划并继续处理任务或给出清晰汇总。`;
+        : envelope.status === "failed"
+          ? `${formatCallbacksForContext([envelope])}\n\n⚠️ 注意：后台${kindLabel}「${envelope.label}」中途执行失败！请立即感知失败原因、失败前的最后操作与阶段性产物（如有），切勿忽略或当作成功；请根据实际情况决定重新派发重试、由主 Agent 直接接管完成，或更新计划并向用户清晰说明失败原因与应对方案。`
+          : `${formatCallbacksForContext([envelope])}\n\n请基于以上异步返回结果整合当前会话上下文，更新当前计划并继续处理任务或给出清晰汇总。`;
 
     this.startRun({
       runId,

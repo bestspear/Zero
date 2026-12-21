@@ -358,6 +358,19 @@ export class TaskManager {
       .map((t) => this.toSnapshot(t));
   }
 
+  /**
+   * Ensures a running task will automatically emit a completion/failure callback
+   * when no blocking `wait()` is attached (e.g. after steering detaches a blocking spawn).
+   */
+  enableAutoCallback(taskId: string): void {
+    const t = this.tasks.get(taskId);
+    if (!t || t.status !== "running") return;
+    t.autoCallback = true;
+    if (t.activeWaiters === 0) {
+      this.scheduleCheckpoint(t);
+    }
+  }
+
   cancelTask(taskId: string): boolean {
     const t = this.tasks.get(taskId);
     if (!t || t.status !== "running") return false;

@@ -322,6 +322,8 @@ export interface SpawnSubagentResult {
   status: "running" | "completed" | "failed" | "cancelled";
   detachedByInterjection?: boolean;
   finalOutput?: string;
+  partialOutput?: string;
+  lastAction?: string;
   finalPlan?: PlanStep[];
   durationMs?: number;
   error?: string;
@@ -2066,10 +2068,17 @@ export async function executeCoreTool(
               ? {
                   ...res,
                   hint: res.detachedByInterjection
-                    ? "Subagent detached cleanly into background due to user interjection (NOT killed). Its completion callback will arrive automatically without disrupting your active flow, or call `wait({ taskIds })` / `subagent({ action: \"status\", taskId })` as needed."
-                    : "Subagent is running in background. Continue parallel work — its completion callback will be delivered automatically at the next safe turn boundary without interrupting your flow, or call `wait({ taskIds })` to synchronize.",
+                    ? "Subagent detached cleanly into background due to user interjection (NOT killed). Its completion or failure callback will arrive automatically without disrupting your active flow, or call `wait({ taskIds })` / `subagent({ action: \"status\", taskId })` as needed."
+                    : "Subagent is running in background. Continue parallel work — its completion or failure callback will be delivered automatically at the next safe turn boundary without interrupting your flow, or call `wait({ taskIds })` to synchronize.",
                 }
-              : res;
+              : res.status === "failed"
+                ? {
+                    ...res,
+                    failed: true,
+                    recoveryHint:
+                      "Subagent FAILED mid-run! Inspect `error`, `lastAction`, `partialOutput`, and `finalPlan` (or call `session({ action: \"read\", sessionId })` for its full log). Do NOT treat this task as completed — choose to retry with an adjusted prompt/scope, take over the remaining work yourself, or report the failure clearly to the user.",
+                  }
+                : res;
 
           return {
             ok: res.status === "completed" || res.status === "running",
@@ -2079,7 +2088,11 @@ export async function executeCoreTool(
                 ? res.detachedByInterjection
                   ? `子 Agent「${title}」已转入后台继续运行`
                   : `已后台派发子 Agent「${title}」`
-                : `子 Agent「${title}」${res.status === "completed" ? "完成" : "已终止"}`,
+                : res.status === "completed"
+                  ? `子 Agent「${title}」完成`
+                  : res.status === "failed"
+                    ? `子 Agent「${title}」中途失败`
+                    : `子 Agent「${title}」已取消`,
             output: truncateText(JSON.stringify(outputPayload, null, 2), 12000),
           };
         }
@@ -2106,10 +2119,20 @@ export async function executeCoreTool(
 
         const totalItems = waitRes.completed.length + waitRes.stillRunning.length;
         const perItemBudget = Math.max(400, Math.floor(8500 / Math.max(1, totalItems)));
+        const failedSnaps = waitRes.completed.filter((s) => s.status === "failed");
+        const succeededCount = waitRes.completed.filter((s) => s.status === "completed").length;
         const summarizedWait = {
           timedOut: waitRes.timedOut,
           aborted: waitRes.aborted,
           interjected: waitRes.interjected,
+          failedCount: failedSnaps.length,
+          ...(failedSnaps.length > 0
+            ? {
+                failed: failedSnaps.map((s) =>
+                  summarizeTaskSnapshotForTool(s as unknown as Record<string, unknown>, perItemBudget)
+                ),
+              }
+            : {}),
           completed: waitRes.completed.map((s) =>
             summarizeTaskSnapshotForTool(s as unknown as Record<string, unknown>, perItemBudget)
           ),
@@ -2119,30 +2142,53 @@ export async function executeCoreTool(
           missing: waitRes.missing,
         };
 
+        const failureWarning =
+          failedSnaps.length > 0
+            ? `WARNING: ${failedSnaps.length} waited task(s) FAILED mid-run (${failedSnaps
+                .map((s) => `${s.label}[${s.id}]: ${(s.error || "error").slice(0, 120)}`)
+                .join("; ")}). Inspect \`failed[*]\` (error, partialOutput, finalPlan) — do NOT treat them as completed; decide whether to retry, take over directly, or report the failure clearly.`
+            : "";
+
         const isCheckpoint = waitRes.timedOut && waitRes.stillRunning.length > 0;
         const payload = waitRes.interjected
           ? {
               ...summarizedWait,
-              hint:
+              hint: [
                 "User sent a mid-run steering message; `wait` detached cleanly without killing running background tasks. Handle the user's new guidance, and re-attach via `wait({ taskIds })` if still needed.",
+                failureWarning,
+              ]
+                .filter(Boolean)
+                .join(" "),
             }
           : isCheckpoint
             ? {
                 ...summarizedWait,
                 checkpoint: true,
-                hint:
-                  "Task(s) are still running at checkpoint (NOT killed). Inspect `stillRunning[*].liveState` (elapsedMs, idleMs, stdoutTail, stderrTail) to judge progress vs deadlock: call `wait({ taskIds })` again to re-attach, leave running for async 20-min checkpoint/completion callbacks, or call `exec({ action: \"kill\", taskId })` to terminate.",
+                hint: [
+                  "Task(s) are still running at checkpoint (NOT killed). Inspect `stillRunning[*].liveState` (elapsedMs, idleMs, stdoutTail, stderrTail) to judge progress vs deadlock: call `wait({ taskIds })` again to re-attach, leave running for async 20-min checkpoint/completion callbacks, or call `exec({ action: \"kill\", taskId })` / `subagent({ action: \"cancel\", taskId })` to terminate.",
+                  failureWarning,
+                ]
+                  .filter(Boolean)
+                  .join(" "),
               }
-            : summarizedWait;
+            : failureWarning
+              ? { ...summarizedWait, hint: failureWarning }
+              : summarizedWait;
 
         return {
           ok: !waitRes.aborted,
           category: "mcp",
           summary: waitRes.interjected
-            ? `响应用户插队暂停等待（仍在运行 ${waitRes.stillRunning.length} 项）`
+            ? failedSnaps.length > 0
+              ? `响应用户插队暂停等待（失败 ${failedSnaps.length} 项，仍在运行 ${waitRes.stillRunning.length} 项）`
+              : `响应用户插队暂停等待（仍在运行 ${waitRes.stillRunning.length} 项）`
             : isCheckpoint
-              ? `巡检回调（已完成 ${waitRes.completed.length}，仍在运行 ${waitRes.stillRunning.length}）`
-              : `阻塞等待任务（完成 ${waitRes.completed.length} 项）`,
+              ? failedSnaps.length > 0
+                ? `巡检回调（成功 ${succeededCount}，失败 ${failedSnaps.length}，仍在运行 ${waitRes.stillRunning.length}）`
+                : `巡检回调（已完成 ${waitRes.completed.length}，仍在运行 ${waitRes.stillRunning.length}）`
+              : failedSnaps.length > 0
+                ? `阻塞等待任务（成功 ${succeededCount} 项，失败 ${failedSnaps.length} 项）`
+                : `阻塞等待任务（完成 ${waitRes.completed.length} 项）`,
           output: truncateText(JSON.stringify(payload, null, 2), 12000),
         };
       }

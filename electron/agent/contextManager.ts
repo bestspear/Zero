@@ -17,6 +17,15 @@ export interface InFlightTaskBrief {
   subagentSessionId?: string;
 }
 
+export interface FailedTaskBrief {
+  id: string;
+  kind: "subagent" | "command" | "mcp";
+  label: string;
+  error: string;
+  durationMs: number;
+  subagentSessionId?: string;
+}
+
 export interface CompiledContext {
   systemPrompt: string;
   messages: MiddleMessage[];
@@ -150,7 +159,8 @@ function formatDurationShort(ms: number): string {
  */
 function buildOrchestrationSection(
   baseTools: CoreToolSchema[],
-  inFlightTasks: InFlightTaskBrief[] = []
+  inFlightTasks: InFlightTaskBrief[] = [],
+  recentFailedTasks: FailedTaskBrief[] = []
 ): string {
   const names = new Set(baseTools.map((t) => t.name));
   const lines: string[] = ["## Core Orchestration & Parallel Capabilities"];
@@ -202,6 +212,23 @@ function buildOrchestrationSection(
     }
     if (inFlightTasks.length > shown.length) {
       lines.push(`  - ...and ${inFlightTasks.length - shown.length} more running`);
+    }
+  }
+
+  if (recentFailedTasks.length > 0) {
+    const shownFailed = recentFailedTasks.slice(0, 5);
+    lines.push(
+      `Failed Background Tasks (${recentFailedTasks.length} failed — do NOT assume succeeded; retry with fix, take over directly, or report transparently):`
+    );
+    for (const fk of shownFailed) {
+      const tag = fk.kind === "subagent" ? "SUBAGENT FAILED" : fk.kind === "mcp" ? "MCP FAILED" : "CMD FAILED";
+      const label = fk.label.length > 60 ? `${fk.label.slice(0, 57)}...` : fk.label;
+      const errBrief = fk.error.replace(/\s+/g, " ").trim().slice(0, 140) || "unknown error";
+      const subRef = fk.subagentSessionId ? ` [session:${fk.subagentSessionId}]` : "";
+      lines.push(`  - [${tag}] ${fk.id} (${formatDurationShort(fk.durationMs)}): ${label}${subRef} — Error: ${errBrief}`);
+    }
+    if (recentFailedTasks.length > shownFailed.length) {
+      lines.push(`  - ...and ${recentFailedTasks.length - shownFailed.length} more failed`);
     }
   }
 
@@ -289,6 +316,7 @@ export class ContextManager {
       planContinuityMode?: "new_turn" | "interjection";
       loopPrompt?: string;
       inFlightTasks?: InFlightTaskBrief[];
+      recentFailedTasks?: FailedTaskBrief[];
     }
   ): CompiledContext {
     // Respect parent-configured core module overrides (used by subagents)
@@ -371,7 +399,8 @@ export class ContextManager {
 
     const orchestrationSection = buildOrchestrationSection(
       baseTools,
-      options?.inFlightTasks ?? []
+      options?.inFlightTasks ?? [],
+      options?.recentFailedTasks ?? []
     );
 
     const authoringSection = session.skillAuthoringActive ? SKILL_AUTHORING_GUIDE : "";

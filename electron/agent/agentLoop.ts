@@ -147,6 +147,10 @@ export function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string
               : undefined;
         const finalOutput =
           typeof resultObj?.finalOutput === "string" ? resultObj.finalOutput.trim() : "";
+        const partialOutput =
+          typeof resultObj?.partialOutput === "string" ? resultObj.partialOutput.trim() : "";
+        const lastAction =
+          typeof resultObj?.lastAction === "string" ? resultObj.lastAction.trim() : "";
         const errorText =
           typeof payload.error === "string" && payload.error.trim()
             ? payload.error.trim()
@@ -164,21 +168,47 @@ export function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string
                 .join(" | ")
             : "";
 
+        const isFailed = cb.status === "failed";
+        const subHeader = isFailed
+          ? `[SUBAGENT FAILED | taskId=${cb.taskId} | status=failed${
+              cb.sourceSessionId ? ` | subagentSessionId=${cb.sourceSessionId}` : ""
+            }]`
+          : header;
         const lines = [
-          header,
+          subHeader,
           `Subagent: ${cb.label}${durationMs !== undefined ? ` (${durationMs}ms)` : ""}`,
           `Summary: ${cb.summary}`,
         ];
-        if (planSummary) lines.push(`Subagent Plan: ${planSummary}`);
-        if (errorText) lines.push(`Error: ${errorText.slice(0, 1500)}`);
+        if (errorText) lines.push(`Failure Reason: ${errorText.slice(0, 1500)}`);
+        if (lastAction) lines.push(`Last Action Before Failure: ${lastAction.slice(0, 400)}`);
+        if (planSummary) {
+          lines.push(
+            `${isFailed ? "Subagent Plan (at failure)" : "Subagent Plan"}: ${planSummary}`
+          );
+        }
         if (finalOutput) {
           lines.push(
             `Subagent Result:\n${finalOutput.length > 6000 ? `${finalOutput.slice(0, 6000)}\n...[truncated; call session(action="read", sessionId="${cb.sourceSessionId || ""}") for full transcript]` : finalOutput}`
           );
+        } else if (partialOutput) {
+          lines.push(
+            `Partial Output Before Failure:\n${partialOutput.length > 3000 ? `${partialOutput.slice(0, 3000)}\n...[truncated; call session(action="read", sessionId="${cb.sourceSessionId || ""}") for full log]` : partialOutput}`
+          );
         } else if (!errorText) {
           lines.push(`Payload: ${JSON.stringify(cb.payload).slice(0, 4000)}`);
         }
+        if (isFailed) {
+          lines.push(
+            `Recovery Options: (1) Retry/respawn a subagent with adjusted task/scope if transient or fixable, (2) Take over the remaining step directly in the main flow, or (3) Update Current Plan and report this failure transparently to the user (never claim it succeeded).`
+          );
+        }
         return lines.join("\n");
+      }
+
+      if (cb.status === "failed") {
+        return `[TASK FAILED | taskId=${cb.taskId} | kind=${cb.kind} | status=failed]\nSummary: ${cb.summary}\nPayload: ${JSON.stringify(
+          cb.payload
+        ).slice(0, 5000)}`;
       }
 
       return `${header}\nSummary: ${cb.summary}\nPayload: ${JSON.stringify(
@@ -192,6 +222,8 @@ function isSyntheticUserMessage(content: string, synthetic?: boolean): boolean {
   if (synthetic) return true;
   return (
     content.startsWith("[Callback Received") ||
+    content.startsWith("[SUBAGENT FAILED") ||
+    content.startsWith("[TASK FAILED") ||
     content.startsWith("[Plan Gate]") ||
     content.startsWith("[Session Context Continued]") ||
     content.startsWith("[Continue]") ||
@@ -311,6 +343,21 @@ export class AgentLoopEngine {
     return res.repaired;
   }
 
+  private getRecentFailedTasks(sessionId: string) {
+    return this.taskManager
+      .listTasks(sessionId)
+      .filter((tk) => tk.status === "failed")
+      .slice(0, 5)
+      .map((tk) => ({
+        id: tk.id,
+        kind: tk.kind,
+        label: tk.label,
+        error: tk.error || "Unknown error",
+        durationMs: tk.durationMs,
+        subagentSessionId: tk.subagentSessionId,
+      }));
+  }
+
   getContextSnapshot(conversationId: string): ContextBreakdown | null {
     const session = this.sessionStore.get(conversationId);
     if (!session) return null;
@@ -328,6 +375,7 @@ export class AgentLoopEngine {
     }));
     return this.contextManager.compile(session, resolved, CORE_TOOL_SCHEMAS, {
       inFlightTasks,
+      recentFailedTasks: this.getRecentFailedTasks(session.id),
     }).breakdown;
   }
 
@@ -1338,12 +1386,53 @@ export class AgentLoopEngine {
       } catch (err) {
         if (this.shuttingDown) return { taskId, subagentSessionId: subId, status: "cancelled" };
         const msg = err instanceof Error ? err.message : String(err);
+        // Clean up any nested child tasks/commands spawned by this failed subagent so nothing leaks orphaned
+        this.taskManager.cancelSessionTasks(subSession.id);
+        this.sessionStore.drainCallbacks(subSession.id);
         this.sanitizeSessionHistory(subSession, "[Subagent ended before tool completed.]");
+
+        // Preserve partial progress & last executed action BEFORE overwriting status/lastOutput
+        const lastAssistantEntry = [...subSession.middleMessages]
+          .reverse()
+          .find((m) => m.role === "assistant" && m.content.trim().length > 0);
+        const partialOutput =
+          (lastAssistantEntry && lastAssistantEntry.role === "assistant"
+            ? lastAssistantEntry.content.trim()
+            : "") ||
+          (subSession.lastOutput && subSession.lastOutput !== msg ? subSession.lastOutput.trim() : "");
+        const lastToolEntry = [...subSession.middleMessages]
+          .reverse()
+          .find((m) => m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0);
+        const lastAction =
+          lastToolEntry && lastToolEntry.role === "assistant" && lastToolEntry.toolCalls?.length
+            ? lastToolEntry.toolCalls
+                .map((tc) => `${tc.name}${tc.args?.action ? `.${String(tc.args.action)}` : ""}`)
+                .join(", ")
+            : undefined;
+
         subSession.status = subCtrl.signal.aborted ? "cancelled" : "failed";
-        if (!subCtrl.signal.aborted) subSession.lastOutput = msg;
+        if (subSession.status === "failed" && subSession.currentPlan.length > 0) {
+          subSession.currentPlan = subSession.currentPlan.map((step) =>
+            step.status === "in_progress" ? { ...step, status: "failed" as const } : step
+          );
+        }
+        if (!subCtrl.signal.aborted) {
+          subSession.lastOutput = partialOutput
+            ? `${partialOutput}\n\n[Failed: ${msg}]`
+            : msg;
+        }
         if (this.sessionStore.get(subSession.id)) {
           this.sessionStore.update(subSession);
 
+          if (subSession.status === "failed" && subSession.currentPlan.length > 0) {
+            subHooks.emit({
+              runId: subRunId,
+              conversationId: subSession.id,
+              type: "steps_updated",
+              blockId: `${subRunId}-plan`,
+              steps: subSession.currentPlan,
+            });
+          }
           subHooks.emit({
             runId: subRunId,
             conversationId: subSession.id,
@@ -1357,6 +1446,9 @@ export class AgentLoopEngine {
           subagentSessionId: subSession.id,
           status: subSession.status,
           error: msg,
+          ...(partialOutput ? { partialOutput: partialOutput.slice(0, 3000) } : {}),
+          ...(lastAction ? { lastAction } : {}),
+          ...(subSession.currentPlan.length > 0 ? { finalPlan: subSession.currentPlan } : {}),
           durationMs: Date.now() - startTime,
         };
         taskHandle.complete(subSession.status, failObj as unknown as Record<string, unknown>, msg);
@@ -1384,6 +1476,8 @@ export class AgentLoopEngine {
       });
       if (wait.aborted) this.taskManager.cancelTask(taskId);
       if (wait.interjected && wait.stillRunning.length) {
+        // Ensure a detached blocking subagent ALWAYS notifies parent on later completion OR failure
+        this.taskManager.enableAutoCallback(taskId);
         return {
           taskId,
           subagentSessionId: subSession.id,
@@ -1444,14 +1538,40 @@ export class AgentLoopEngine {
       cbs: CallbackEnvelope[],
       withInterjection: boolean
     ): string => {
+      const failedCbs = cbs.filter((c) => c.status === "failed");
+      const okCbs = cbs.filter((c) => c.status !== "failed");
       const items = cbs
         .map((c) => `${c.kind}("${c.label}", taskId=${c.taskId}, status=${c.status})`)
         .join(", ");
       const remaining = this.taskManager.listRunningTasks(session.id);
       const siblingNote =
         remaining.length > 0
-          ? ` ${remaining.length} sibling background task(s) are still running (see In-Flight Tasks in <pinned_core_context> — do NOT duplicate them; let them finish, wait when needed, or cancel only if obsolete).`
+          ? ` ${remaining.length} sibling background task(s) are still running (see In-Flight Tasks in <pinned_core_context> — do NOT duplicate them; let healthy siblings finish, wait when needed, or cancel only if obsolete).`
           : "";
+
+      if (failedCbs.length > 0) {
+        const failedSummary = failedCbs
+          .map((c) => {
+            const p = (c.payload || {}) as Record<string, unknown>;
+            const err = typeof p.error === "string" && p.error.trim() ? p.error.trim().slice(0, 180) : c.summary;
+            return `${c.kind}("${c.label}", taskId=${c.taskId}): ${err}`;
+          })
+          .join("; ");
+        const okNote =
+          okCbs.length > 0
+            ? ` Meanwhile ${okCbs.length} other callback(s) succeeded (${okCbs.map((c) => c.label).join(", ")}).`
+            : "";
+        const intjNote = withInterjection
+          ? " A mid-run user interjection also arrived above — keep the user's latest steering on track while handling this failure."
+          : " Keep your active main execution flow undisturbed while explicitly handling this failure.";
+        return (
+          `[Subagent / Task Failure Detected — Action Required] ${failedCbs.length} background task(s) FAILED mid-run: ${failedSummary}.${okNote}${intjNote} ` +
+          `Do NOT ignore or assume the failed task succeeded! Inspect the failure reason, last action, and any partial progress above, then decide and act now: ` +
+          `(1) respawn/retry with a fixed or narrower scope, (2) take over the failed portion directly yourself, or (3) update Current Plan and clearly report the failure & impact to the user.` +
+          siblingNote
+        );
+      }
+
       if (withInterjection) {
         return (
           `[Concurrent Context Synthesis: User Interjection + Background Return] Both a mid-run user interjection AND asynchronous result(s) from ${items} arrived cleanly without disrupting the session. ` +
@@ -1582,13 +1702,19 @@ export class AgentLoopEngine {
       const absorbedInterjection = absorbPendingInterjections();
       if (queuedCallbacks.length > 0) {
         activeCallbackCue = buildCallbackSynthesisCue(queuedCallbacks, absorbedInterjection);
+        const failedCount = queuedCallbacks.filter((c) => c.status === "failed").length;
         if (!absorbedInterjection && emitToUi) {
           hooks.emit({
             ...currentBase(),
             type: "focus_updated",
-            focus: isZh
-              ? `已整合 ${queuedCallbacks.length} 项后台返回结果，继续推进当前流程...`
-              : `Integrated ${queuedCallbacks.length} background return(s) — continuing active flow...`,
+            focus:
+              failedCount > 0
+                ? isZh
+                  ? `检测到 ${failedCount} 项后台子任务中途失败，主 Agent 正在评估并处理...`
+                  : `${failedCount} background task(s) failed mid-run — evaluating recovery...`
+                : isZh
+                  ? `已整合 ${queuedCallbacks.length} 项后台返回结果，继续推进当前流程...`
+                  : `Integrated ${queuedCallbacks.length} background return(s) — continuing active flow...`,
           });
         }
       }
@@ -1641,6 +1767,7 @@ export class AgentLoopEngine {
         planContinuityMode: activePlanContinuityMode,
         loopPrompt,
         inFlightTasks,
+        recentFailedTasks: this.getRecentFailedTasks(session.id),
       });
       if (emitToUi) {
         hooks.emit({ ...currentBase(), type: "context_updated", breakdown: compiled.breakdown });
@@ -1745,6 +1872,7 @@ export class AgentLoopEngine {
             durationMs: tk.durationMs,
             subagentSessionId: tk.subagentSessionId,
           })),
+          recentFailedTasks: this.getRecentFailedTasks(session.id),
         });
         if (emitToUi) {
           hooks.emit({ ...currentBase(), type: "context_updated", breakdown: compiled.breakdown });
@@ -2037,6 +2165,7 @@ export class AgentLoopEngine {
               durationMs: tk.durationMs,
               subagentSessionId: tk.subagentSessionId,
             })),
+            recentFailedTasks: this.getRecentFailedTasks(session.id),
           });
           if (emitToUi) {
             hooks.emit({ ...currentBase(), type: "context_updated", breakdown: compiled.breakdown });
@@ -2090,12 +2219,18 @@ export class AgentLoopEngine {
           this.sanitizeSessionHistory(session);
           this.sessionStore.update(session);
           if (emitToUi) {
+            const failedCount = lateCallbacks.filter((c) => c.status === "failed").length;
             hooks.emit({
               ...currentBase(),
               type: "focus_updated",
-              focus: isZh
-                ? `已整合 ${lateCallbacks.length} 项后台子任务返回，正在汇总主流程结果...`
-                : `Integrated ${lateCallbacks.length} background return(s) — synthesizing results...`,
+              focus:
+                failedCount > 0
+                  ? isZh
+                    ? `检测到 ${failedCount} 项后台子任务中途失败，正在处理错误与补救方案...`
+                    : `${failedCount} background task(s) failed mid-run — handling recovery...`
+                  : isZh
+                    ? `已整合 ${lateCallbacks.length} 项后台子任务返回，正在汇总主流程结果...`
+                    : `Integrated ${lateCallbacks.length} background return(s) — synthesizing results...`,
             });
           }
           continue;

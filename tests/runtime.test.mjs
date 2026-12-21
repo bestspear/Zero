@@ -1163,3 +1163,320 @@ test("subagent callback arriving during /compact is delivered after compact fini
   await until(() => bridge.listActiveRuns().length === 0, "post-compact wakeup run did not settle");
   assert.match(JSON.stringify(primaryBodies[2].messages), /SUB_FINISHED_DURING_COMPACT/);
 });
+
+test("mid-run subagent failure preserves partial progress, cleans up children, and alerts parent in callback + pinned context", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-subagent-fail-"));
+  const events = [];
+  const primaryBodies = [];
+  let subFailStep = 0;
+  let releaseFailTrigger;
+  let releaseSibling;
+  let releaseMainTool;
+
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const payload = JSON.parse(raw);
+    const sys = String(payload.messages?.[0]?.content || "");
+    const bodyStr = JSON.stringify(payload.messages || []);
+
+    if (sys.includes("scoped Zero subagent")) {
+      if (bodyStr.includes("failing audit task")) {
+        subFailStep += 1;
+        if (subFailStep === 1) {
+          // Subagent does partial work + tool call before crashing on step 2
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: "PARTIAL_SUBAGENT_DISCOVERY_BEFORE_CRASH",
+                    tool_calls: [
+                      {
+                        id: "sub-tc-1",
+                        type: "function",
+                        function: {
+                          name: "fs",
+                          arguments: JSON.stringify({ action: "list", path: "." }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            })
+          );
+          return;
+        }
+        await new Promise((resolve) => {
+          releaseFailTrigger = resolve;
+        });
+        // Non-retryable 401 failure mid-run
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "upstream auth expired mid-run" } }));
+        return;
+      }
+      if (bodyStr.includes("healthy sibling task")) {
+        await new Promise((resolve) => {
+          releaseSibling = resolve;
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: textReply("SIBLING_STILL_HEALTHY_OK") }] }));
+        return;
+      }
+    }
+
+    primaryBodies.push(payload);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (primaryBodies.length === 1) {
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: calls(
+                [
+                  "subagent",
+                  {
+                    action: "spawn",
+                    title: "Failing Worker",
+                    task: "failing audit task",
+                    blocking: false,
+                    initialPlan: [{ id: "sp1", title: "Scan module", status: "in_progress" }],
+                  },
+                ],
+                [
+                  "subagent",
+                  {
+                    action: "spawn",
+                    title: "Healthy Sibling",
+                    task: "healthy sibling task",
+                    blocking: false,
+                  },
+                ]
+              ),
+            },
+          ],
+        })
+      );
+      return;
+    }
+    if (primaryBodies.length === 2) {
+      res.end(JSON.stringify({ choices: [{ message: calls(["browser", { action: "snapshot" }]) }] }));
+      return;
+    }
+    if (primaryBodies.length === 3) {
+      res.end(JSON.stringify({ choices: [{ message: textReply("PARENT_HANDLED_SUBAGENT_FAILURE") }] }));
+      return;
+    }
+    res.end(JSON.stringify({ choices: [{ message: textReply("PARENT_RECEIVED_HEALTHY_SIBLING") }] }));
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+
+  app.getPath = () => dir;
+  const bridge = new AgentBridge(
+    {
+      isDestroyed: () => false,
+      webContents: {
+        on() {},
+        send(channel, ev) {
+          if (channel === "agent://event") events.push(ev);
+        },
+      },
+    },
+    {
+      executeTool: () =>
+        new Promise((resolve) => {
+          releaseMainTool = () => resolve({ ok: true, data: { ok: true } });
+        }),
+    }
+  );
+  bridge.upsertProvider({
+    id: "mock",
+    name: "mock",
+    protocol: "openai",
+    enabled: true,
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: "test",
+    models: [{ id: "test", name: "test", enabled: true }],
+  });
+  bridge.updateConfig({ autoApprove: true, fullAccess: false, thinkingEnabled: false });
+
+  t.after(async () => {
+    bridge.dispose();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+    await delay(10);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  bridge.startRun({
+    conversationId: "main",
+    runId: "r-fail-aware",
+    prompt: "run parallel workers",
+    mode: "auto",
+    workspacePath: dir,
+    locale: "zh-CN",
+  });
+
+  await until(
+    () => Boolean(releaseFailTrigger && releaseSibling && releaseMainTool),
+    "workers and main tool did not start"
+  );
+
+  // Trigger mid-run failure on Failing Worker while main's tool and Healthy Sibling are running!
+  releaseFailTrigger();
+  await until(
+    () => events.some((e) => e.type === "callback_received" && e.callback?.status === "failed"),
+    "parent did not receive failed callback event"
+  );
+
+  // Subagent's in_progress plan step should have transitioned to `failed`
+  const subPlanUpdate = events
+    .filter((e) => e.isSubagentEvent && e.type === "steps_updated" && e.subagentTitle === "Failing Worker")
+    .at(-1);
+  assert.equal(subPlanUpdate?.steps?.[0]?.status, "failed");
+
+  // Healthy Sibling MUST still be running undisturbed
+  assert.equal(bridge.listRunningTasks("main").length, 1);
+  assert.equal(bridge.listRunningTasks("main")[0].label, "Healthy Sibling");
+
+  // Main finishes its active tool -> next turn MUST perceive every failure detail + pinned alert
+  releaseMainTool();
+  await until(() => primaryBodies.length >= 3, "main did not advance to failure-handling turn");
+  await until(
+    () => bridge.listActiveRuns().filter((r) => r.conversationId === "main").length === 0,
+    "main turn did not finish"
+  );
+
+  const failAwareContext = JSON.stringify(primaryBodies[2].messages);
+  assert.match(failAwareContext, /\[SUBAGENT FAILED/);
+  assert.match(failAwareContext, /upstream auth expired mid-run/);
+  assert.match(failAwareContext, /PARTIAL_SUBAGENT_DISCOVERY_BEFORE_CRASH/);
+  assert.match(failAwareContext, /fs\.list/);
+  assert.match(failAwareContext, /Subagent \/ Task Failure Detected/);
+  assert.match(failAwareContext, /Failed Background Tasks/);
+  assert.match(failAwareContext, /Healthy Sibling/);
+
+  // Healthy sibling finishes later and still delivers cleanly
+  releaseSibling();
+  await until(() => primaryBodies.length >= 4, "healthy sibling wakeup did not fire");
+  await until(() => bridge.listActiveRuns().length === 0, "sibling wakeup run did not finish");
+  assert.match(JSON.stringify(primaryBodies[3].messages), /SIBLING_STILL_HEALTHY_OK/);
+});
+
+test("blocking subagent failure and wait() both surface explicit failure warnings and recovery hints", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-subagent-wait-fail-"));
+  const primaryBodies = [];
+  let subAttempts = 0;
+
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const payload = JSON.parse(raw);
+    const sys = String(payload.messages?.[0]?.content || "");
+    const bodyStr = JSON.stringify(payload.messages || []);
+
+    if (sys.includes("scoped Zero subagent")) {
+      subAttempts += 1;
+      if (bodyStr.includes("must fail")) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "bad subagent token" } }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: textReply("SUB_OK_RESULT") }] }));
+      return;
+    }
+
+    primaryBodies.push(payload);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (primaryBodies.length === 1) {
+      // Spawn one blocking failing subagent
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: calls([
+                "subagent",
+                { action: "spawn", title: "Blocking Fail", task: "must fail blocking", blocking: true },
+              ]),
+            },
+          ],
+        })
+      );
+      return;
+    }
+    if (primaryBodies.length === 2) {
+      // Spawn two background subagents (one fails, one succeeds), then wait(all) on both
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: calls(
+                ["subagent", { action: "spawn", title: "Wait Fail", task: "must fail bg", blocking: false }],
+                ["subagent", { action: "spawn", title: "Wait Ok", task: "succeed bg", blocking: false }]
+              ),
+            },
+          ],
+        })
+      );
+      return;
+    }
+    if (primaryBodies.length === 3) {
+      const spawned = taskManager
+        .listTasks("main", "subagent")
+        .filter((tk) => tk.label === "Wait Fail" || tk.label === "Wait Ok")
+        .map((tk) => tk.id);
+      res.end(JSON.stringify({ choices: [{ message: calls(["wait", { taskIds: spawned, mode: "all" }]) }] }));
+      return;
+    }
+    res.end(JSON.stringify({ choices: [{ message: textReply("handled both blocking and wait failures") }] }));
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+
+  const sessionStore = new SessionStore(dir);
+  const configStore = new ConfigStore(dir);
+  configStore.upsertProvider({
+    id: "mock",
+    name: "mock",
+    protocol: "openai",
+    enabled: true,
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: "test",
+    models: [{ id: "test", name: "test", enabled: true }],
+  });
+  configStore.updateConfig({ autoApprove: true, fullAccess: false, thinkingEnabled: false });
+  const taskManager = new TaskManager(() => {});
+  const engine = new AgentLoopEngine({
+    sessionStore,
+    configStore,
+    taskManager,
+    skillStore: new SkillStore(dir),
+    mcpManager: new McpManager(dir),
+    browserEngine: {},
+  });
+
+  t.after(async () => {
+    engine.prepareShutdown();
+    taskManager.disposeAll();
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  await engine.run(
+    { conversationId: "main", runId: "r-bf", prompt: "test subagent failures", mode: "auto", workspacePath: dir },
+    { emit() {}, requestApproval: async () => "approved", onSkillsChanged() {} }
+  );
+
+  assert.equal(subAttempts, 3);
+  const blockingToolMsg = primaryBodies[1].messages.find((m) => m.role === "tool")?.content || "";
+  assert.match(blockingToolMsg, /"failed":\s*true/);
+  assert.match(blockingToolMsg, /recoveryHint/);
+  assert.match(blockingToolMsg, /bad subagent token/);
+
+  const waitToolMsg = [...primaryBodies[3].messages].reverse().find((m) => m.role === "tool")?.content || "";
+  assert.match(waitToolMsg, /"failedCount":\s*1/);
+  assert.match(waitToolMsg, /WARNING: 1 waited task\(s\) FAILED mid-run/);
+});

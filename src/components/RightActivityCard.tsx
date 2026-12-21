@@ -78,6 +78,10 @@ export const RightActivityCard: React.FC = () => {
     () => subagents.filter((s) => s.status === "running" && isSubagentWaitingApproval(s)).length,
     [subagents]
   );
+  const failedSubCount = useMemo(
+    () => subagents.filter((s) => s.status === "failed").length,
+    [subagents]
+  );
 
   const totalAdds = useMemo(() => diffs.reduce((acc, d) => acc + d.additions, 0), [diffs]);
   const totalDels = useMemo(() => diffs.reduce((acc, d) => acc + d.deletions, 0), [diffs]);
@@ -236,22 +240,40 @@ export const RightActivityCard: React.FC = () => {
                     <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
                   ) : runningSubCount > 0 ? (
                     <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+                  ) : failedSubCount > 0 ? (
+                    <span className="h-2 w-2 rounded-full bg-rose-400" />
                   ) : (
                     <GitBranch className="h-3 w-3 text-[var(--text-muted)]" />
                   )}
                   <span>{isZh ? "子 Agent" : "Subagents"}</span>
                 </span>
                 <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[var(--text-muted)]">
-                  <span className={approvalSubCount > 0 ? "text-amber-400" : undefined}>
+                  <span
+                    className={
+                      approvalSubCount > 0
+                        ? "text-amber-400"
+                        : failedSubCount > 0 && runningSubCount === 0
+                          ? "text-rose-400"
+                          : undefined
+                    }
+                  >
                     {approvalSubCount > 0
                       ? isZh
                         ? `${approvalSubCount} 待审批`
                         : `${approvalSubCount} approval`
                       : runningSubCount > 0
-                        ? isZh
-                          ? `${runningSubCount} 运行中`
-                          : `${runningSubCount} live`
-                        : subagents.length}
+                        ? failedSubCount > 0
+                          ? isZh
+                            ? `${runningSubCount} 运行 · ${failedSubCount} 失败`
+                            : `${runningSubCount} live · ${failedSubCount} failed`
+                          : isZh
+                            ? `${runningSubCount} 运行中`
+                            : `${runningSubCount} live`
+                        : failedSubCount > 0
+                          ? isZh
+                            ? `${failedSubCount} 失败`
+                            : `${failedSubCount} failed`
+                          : subagents.length}
                   </span>
                   <ChevronRight className="h-3 w-3 opacity-60" />
                 </span>
