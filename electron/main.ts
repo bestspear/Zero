@@ -7,9 +7,12 @@ import { pathToFileURL } from "node:url";
 import { AgentBridge, type AgentRunRequest } from "./agentBridge";
 import type {
   AgentConfig,
+  BillingSettings,
   ConfiguredModel,
   LlmProvider,
+  ModelPricingRule,
   ProviderConfig,
+  UsageTimeRange,
 } from "./agent/types";
 import {
   BrowserEngine,
@@ -460,6 +463,25 @@ function registerIpcHandlers() {
   );
   ipcMain.handle("agent:listResumableSessions", () =>
     agentBridge?.listResumableSessions() ?? []
+  );
+  // Billing, Traffic & Usage Statistics
+  ipcMain.handle("agent:getUsageSnapshot", (_e, range?: UsageTimeRange) =>
+    agentBridge?.getUsageSnapshot(range) ?? null
+  );
+  ipcMain.handle("agent:updateBillingSettings", (_e, patch: Partial<BillingSettings>) =>
+    agentBridge?.updateBillingSettings(patch) ?? null
+  );
+  ipcMain.handle("agent:upsertModelPricing", (_e, rule: ModelPricingRule) =>
+    agentBridge?.upsertModelPricing(rule) ?? null
+  );
+  ipcMain.handle("agent:deleteModelPricing", (_e, modelPattern: string) =>
+    agentBridge?.deleteModelPricing(modelPattern) ?? null
+  );
+  ipcMain.handle("agent:clearUsage", (_e, conversationId?: string) =>
+    agentBridge?.clearUsage(conversationId) ?? null
+  );
+  ipcMain.handle("agent:exportUsage", (_e, format: "json" | "csv", range?: UsageTimeRange) =>
+    agentBridge?.exportUsage(format, range) ?? ""
   );
   ipcMain.handle("agent:triggerAutoResume", () =>
     agentBridge?.triggerAutoResume() ?? { autoResumedIds: [], resumable: [] }

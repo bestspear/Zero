@@ -71,6 +71,18 @@ const desktopApi = {
     listTasks: (conversationId?: string) => ipcRenderer.invoke("agent:listTasks", conversationId),
     cancelTask: (taskId: string) => ipcRenderer.invoke("agent:cancelTask", taskId),
     listResumableSessions: () => ipcRenderer.invoke("agent:listResumableSessions"),
+    getUsageSnapshot: (range?: "today" | "7d" | "30d" | "all") =>
+      ipcRenderer.invoke("agent:getUsageSnapshot", range),
+    updateBillingSettings: (patch: Record<string, unknown>) =>
+      ipcRenderer.invoke("agent:updateBillingSettings", patch),
+    upsertModelPricing: (rule: Record<string, unknown>) =>
+      ipcRenderer.invoke("agent:upsertModelPricing", rule),
+    deleteModelPricing: (modelPattern: string) =>
+      ipcRenderer.invoke("agent:deleteModelPricing", modelPattern),
+    clearUsage: (conversationId?: string) =>
+      ipcRenderer.invoke("agent:clearUsage", conversationId),
+    exportUsage: (format: "json" | "csv", range?: "today" | "7d" | "30d" | "all") =>
+      ipcRenderer.invoke("agent:exportUsage", format, range),
     triggerAutoResume: () => ipcRenderer.invoke("agent:triggerAutoResume"),
     resumeSession: (conversationId: string, overrides?: Record<string, unknown>) =>
       ipcRenderer.invoke("agent:resumeSession", conversationId, overrides),
@@ -104,6 +116,11 @@ const desktopApi = {
       const handler = (_e: Electron.IpcRendererEvent, data: unknown) => listener(data);
       ipcRenderer.on("agent://resumable-changed", handler);
       return () => ipcRenderer.removeListener("agent://resumable-changed", handler);
+    },
+    onUsageChanged: (listener: (snapshot: unknown) => void) => {
+      const handler = (_e: Electron.IpcRendererEvent, data: unknown) => listener(data);
+      ipcRenderer.on("agent://usage-changed", handler);
+      return () => ipcRenderer.removeListener("agent://usage-changed", handler);
     },
   },
   browser: {

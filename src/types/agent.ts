@@ -577,3 +577,133 @@ export interface McpServerConfig {
   toolsCount: number;
   status: "ready" | "standby" | "disconnected";
 }
+
+export type SettingsTab = "providers" | "mcp" | "context" | "skills" | "usage" | "general";
+
+export type UsageTimeRange = "today" | "7d" | "30d" | "all";
+export type UsageRole = "primary" | "subagent" | "compaction";
+export type PricingSource = "custom" | "builtin" | "local_free" | "unknown";
+
+export interface ModelPricingRule {
+  modelPattern: string;
+  inputPerMillionUsd: number;
+  cachedInputPerMillionUsd?: number;
+  outputPerMillionUsd: number;
+  label?: string;
+}
+
+export interface BillingSettings {
+  currency: "USD" | "CNY";
+  usdToCnyRate: number;
+  monthlyBudgetUsd: number | null;
+  dailyBudgetUsd: number | null;
+  customPricing: ModelPricingRule[];
+}
+
+export interface UsageRecord {
+  id: string;
+  timestamp: number;
+  conversationId: string;
+  sessionId: string;
+  sessionTitle?: string;
+  role: UsageRole;
+  providerId: string;
+  providerName: string;
+  provider: LlmProvider;
+  model: string;
+  promptTokens: number;
+  cachedPromptTokens: number;
+  cacheWriteTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  estimated: boolean;
+  requestBytes: number;
+  responseBytes: number;
+  totalBytes: number;
+  latencyMs: number;
+  retryCount: number;
+  costUsd: number;
+  pricingSource: PricingSource;
+  status: "ok" | "error" | "aborted";
+  errorMessage?: string;
+}
+
+export interface UsageAggregateBucket {
+  requests: number;
+  successRequests: number;
+  errorRequests: number;
+  abortedRequests: number;
+  retries: number;
+  promptTokens: number;
+  cachedPromptTokens: number;
+  cacheWriteTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  requestBytes: number;
+  responseBytes: number;
+  totalBytes: number;
+  totalLatencyMs: number;
+  avgLatencyMs: number;
+  costUsd: number;
+  cacheHitRatio: number;
+}
+
+export interface ModelUsageRow extends UsageAggregateBucket {
+  key: string;
+  providerId: string;
+  providerName: string;
+  provider: LlmProvider;
+  model: string;
+  pricing: {
+    inputPerMillionUsd: number;
+    cachedInputPerMillionUsd: number;
+    outputPerMillionUsd: number;
+    source: PricingSource;
+  };
+}
+
+export interface ConversationUsageRow extends UsageAggregateBucket {
+  conversationId: string;
+  title: string;
+  primaryRequests: number;
+  subagentRequests: number;
+  compactionRequests: number;
+  lastUsedAt: number;
+}
+
+export interface DailyUsagePoint {
+  date: string;
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  totalBytes: number;
+  costUsd: number;
+}
+
+export interface SessionUsageTotal {
+  requests: number;
+  totalTokens: number;
+  totalBytes: number;
+  costUsd: number;
+}
+
+export interface UsageSnapshot {
+  range: UsageTimeRange;
+  generatedAt: number;
+  billing: BillingSettings;
+  summary: UsageAggregateBucket;
+  todaySummary: UsageAggregateBucket;
+  monthSummary: UsageAggregateBucket;
+  byModel: ModelUsageRow[];
+  byConversation: ConversationUsageRow[];
+  byRole: {
+    primary: UsageAggregateBucket;
+    subagent: UsageAggregateBucket;
+    compaction: UsageAggregateBucket;
+  };
+  dailySeries: DailyUsagePoint[];
+  recentRecords: UsageRecord[];
+  sessionTotals: Record<string, SessionUsageTotal>;
+  builtinPricingCount: number;
+}

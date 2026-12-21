@@ -580,11 +580,12 @@ async function readSseData(
   onData: (data: string) => "stop" | void,
   streamTimeoutMs = STREAM_INACTIVITY_TIMEOUT_MS,
   onTimeout?: () => void
-): Promise<{ sawDone: boolean; dataEvents: number }> {
+): Promise<{ sawDone: boolean; dataEvents: number; bytesReceived: number }> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let dataEvents = 0;
+  let bytesReceived = 0;
   try {
     while (true) {
       const { done, value } = await readStreamChunkWithTimeout(
@@ -594,6 +595,7 @@ async function readSseData(
         onTimeout
       );
       signal.throwIfAborted();
+      if (value) bytesReceived += value.byteLength;
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
       buffer = done ? "" : lines.pop() ?? "";
@@ -602,12 +604,12 @@ async function readSseData(
         if (!line.startsWith("data:")) continue;
         const data = line.slice(5).trim();
         if (!data) continue;
-        if (data === "[DONE]") return { sawDone: true, dataEvents };
+        if (data === "[DONE]") return { sawDone: true, dataEvents, bytesReceived };
         dataEvents += 1;
-        if (onData(data) === "stop") return { sawDone: true, dataEvents };
+        if (onData(data) === "stop") return { sawDone: true, dataEvents, bytesReceived };
         signal.throwIfAborted();
       }
-      if (done) return { sawDone: false, dataEvents };
+      if (done) return { sawDone: false, dataEvents, bytesReceived };
     }
   } finally {
     // Never wait for a remote socket's FIN on Stop.
@@ -1038,15 +1040,18 @@ async function callOpenAiCompatible(
   let lastStatus = 0;
   let lastRetryAfterMs: number | undefined;
   let clampMaxTokens = false;
+  let sentRequestBytes = 0;
 
   for (let idx = cachedStart; idx < ladder.length; idx++) {
     const candidate = ladder[idx];
+    const bodyStr = JSON.stringify(buildBody(candidate, clampMaxTokens, false));
+    sentRequestBytes = Buffer.byteLength(bodyStr, "utf8");
     const handle = await fetchWithTimeout(
       url,
       {
         method: "POST",
         headers,
-        body: JSON.stringify(buildBody(candidate, clampMaxTokens, false)),
+        body: bodyStr,
       },
       signal,
       reqTimeoutMs
@@ -1112,12 +1117,14 @@ async function callOpenAiCompatible(
       !isContextOverflowError(lastErrText) &&
       !isAuthOrQuotaError(lastErrText)
     ) {
+      const strippedBody = JSON.stringify(buildBody(ladder[ladder.length - 1], true, true));
+      sentRequestBytes = Buffer.byteLength(strippedBody, "utf8");
       const strippedHandle = await fetchWithTimeout(
         url,
         {
           method: "POST",
           headers,
-          body: JSON.stringify(buildBody(ladder[ladder.length - 1], true, true)),
+          body: strippedBody,
         },
         signal,
         reqTimeoutMs
@@ -1161,12 +1168,14 @@ async function callOpenAiCompatible(
   try {
   const contentType = res.headers.get("content-type") || "";
   if (!contentType.includes("text/event-stream") || !res.body) {
-    const json = (await readBodyWithTimeout(
-      res.json(),
+    const rawJsonText = await readBodyWithTimeout(
+      res.text(),
       signal,
       streamTimeoutMs,
       activeHandle.abortRequest
-    )) as {
+    );
+    const responseBytes = Buffer.byteLength(rawJsonText, "utf8");
+    const json = JSON.parse(rawJsonText) as {
       error?: { message?: string; code?: string | number } | string;
       choices?: Array<{
         message?: {
@@ -1179,7 +1188,13 @@ async function callOpenAiCompatible(
           }>;
         };
       }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        total_tokens?: number;
+        prompt_cache_hit_tokens?: number;
+        prompt_tokens_details?: { cached_tokens?: number };
+      };
     };
     if (json.error) {
       const errMsg =
@@ -1199,6 +1214,8 @@ async function callOpenAiCompatible(
       splitter.push(msg.content);
       splitter.flush();
     }
+    const cachedPromptTokens =
+      json.usage?.prompt_tokens_details?.cached_tokens ?? json.usage?.prompt_cache_hit_tokens;
     return {
       thinking,
       text,
@@ -1214,6 +1231,14 @@ async function callOpenAiCompatible(
       usage: {
         promptTokens: json.usage?.prompt_tokens,
         completionTokens: json.usage?.completion_tokens,
+        ...(typeof cachedPromptTokens === "number" ? { cachedPromptTokens } : {}),
+        ...(typeof json.usage?.total_tokens === "number" ? { totalTokens: json.usage.total_tokens } : {}),
+      },
+      metrics: {
+        requestBytes: sentRequestBytes,
+        responseBytes,
+        latencyMs: 0,
+        retryCount: 0,
       },
     };
   }
@@ -1243,7 +1268,13 @@ async function callOpenAiCompatible(
             }>;
           };
         }>;
-        usage?: { prompt_tokens?: number; completion_tokens?: number };
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+          prompt_cache_hit_tokens?: number;
+          prompt_tokens_details?: { cached_tokens?: number };
+        };
       };
       try {
         chunk = JSON.parse(dataStr);
@@ -1260,9 +1291,13 @@ async function callOpenAiCompatible(
       }
 
     if (chunk.usage) {
+      const cached =
+        chunk.usage.prompt_tokens_details?.cached_tokens ?? chunk.usage.prompt_cache_hit_tokens;
       usage = {
         promptTokens: chunk.usage.prompt_tokens,
         completionTokens: chunk.usage.completion_tokens,
+        ...(typeof cached === "number" ? { cachedPromptTokens: cached } : {}),
+        ...(typeof chunk.usage.total_tokens === "number" ? { totalTokens: chunk.usage.total_tokens } : {}),
       };
     }
 
@@ -1374,7 +1409,18 @@ async function callOpenAiCompatible(
     }
   }
 
-  return { thinking, text, toolCalls, usage };
+  return {
+    thinking,
+    text,
+    toolCalls,
+    usage,
+    metrics: {
+      requestBytes: sentRequestBytes,
+      responseBytes: sseStats.bytesReceived,
+      latencyMs: 0,
+      retryCount: 0,
+    },
+  };
   } finally {
     activeHandle.cleanup();
   }
@@ -1518,14 +1564,17 @@ async function callAnthropic(
   let anthLastStatus = 0;
   let anthRetryAfterMs: number | undefined;
   let steppedDownForHistoryMismatch = false;
+  let anthSentBytes = 0;
 
   for (let idx = anthStart; idx < anthLadder.length; idx++) {
+    const anthBodyStr = JSON.stringify(buildAnthropicBody(anthLadder[idx].budget));
+    anthSentBytes = Buffer.byteLength(anthBodyStr, "utf8");
     const handle = await fetchWithTimeout(
       url,
       {
         method: "POST",
         headers: anthHeaders,
-        body: JSON.stringify(buildAnthropicBody(anthLadder[idx].budget)),
+        body: anthBodyStr,
       },
       signal,
       reqTimeoutMs
@@ -1578,6 +1627,8 @@ async function callAnthropic(
   const anthropicThinkingBlocks: Array<Record<string, unknown>> = [];
   let promptTokens: number | undefined;
   let completionTokens: number | undefined;
+  let cachedPromptTokens: number | undefined;
+  let cacheWriteTokens: number | undefined;
 
   try {
   const anthContentType = res.headers.get("content-type") || "";
@@ -1615,9 +1666,25 @@ async function callAnthropic(
           throw new LlmStreamError(`Anthropic stream error: ${message.slice(0, 400)}`);
         }
       if (evType === "message_start") {
-        const msgObj = ev.message as { usage?: { input_tokens?: number; output_tokens?: number } } | undefined;
+        const msgObj = ev.message as {
+          usage?: {
+            input_tokens?: number;
+            output_tokens?: number;
+            cache_read_input_tokens?: number;
+            cache_creation_input_tokens?: number;
+          };
+        } | undefined;
         if (typeof msgObj?.usage?.input_tokens === "number") {
-          promptTokens = msgObj.usage.input_tokens;
+          promptTokens =
+            msgObj.usage.input_tokens +
+            (msgObj.usage.cache_read_input_tokens || 0) +
+            (msgObj.usage.cache_creation_input_tokens || 0);
+        }
+        if (typeof msgObj?.usage?.cache_read_input_tokens === "number") {
+          cachedPromptTokens = msgObj.usage.cache_read_input_tokens;
+        }
+        if (typeof msgObj?.usage?.cache_creation_input_tokens === "number") {
+          cacheWriteTokens = msgObj.usage.cache_creation_input_tokens;
         }
         if (typeof msgObj?.usage?.output_tokens === "number") {
           completionTokens = msgObj.usage.output_tokens;
@@ -1729,16 +1796,29 @@ async function callAnthropic(
       text,
       toolCalls,
       anthropicThinkingBlocks: anthropicThinkingBlocks.length > 0 ? anthropicThinkingBlocks : undefined,
-      usage: { promptTokens, completionTokens },
+      usage: {
+        promptTokens,
+        completionTokens,
+        ...(typeof cachedPromptTokens === "number" ? { cachedPromptTokens } : {}),
+        ...(typeof cacheWriteTokens === "number" ? { cacheWriteTokens } : {}),
+      },
+      metrics: {
+        requestBytes: anthSentBytes,
+        responseBytes: anthSseStats.bytesReceived,
+        latencyMs: 0,
+        retryCount: 0,
+      },
     };
   }
 
-  const json = (await readBodyWithTimeout(
-    res.json(),
+  const rawAnthText = await readBodyWithTimeout(
+    res.text(),
     signal,
     streamTimeoutMs,
     activeHandle.abortRequest
-  )) as {
+  );
+  const anthResponseBytes = Buffer.byteLength(rawAnthText, "utf8");
+  const json = JSON.parse(rawAnthText) as {
     content?: Array<
       Record<string, unknown> & {
         type: string;
@@ -1751,7 +1831,12 @@ async function callAnthropic(
         input?: Record<string, unknown>;
       }
     >;
-    usage?: { input_tokens?: number; output_tokens?: number };
+    usage?: {
+      input_tokens?: number;
+      output_tokens?: number;
+      cache_read_input_tokens?: number;
+      cache_creation_input_tokens?: number;
+    };
   };
 
   for (const block of json.content || []) {
@@ -1784,14 +1869,33 @@ async function callAnthropic(
     }
   }
 
+  const jsonPromptTokens =
+    typeof json.usage?.input_tokens === "number"
+      ? json.usage.input_tokens +
+        (json.usage.cache_read_input_tokens || 0) +
+        (json.usage.cache_creation_input_tokens || 0)
+      : undefined;
+
   return {
     thinking,
     text,
     toolCalls,
     anthropicThinkingBlocks: anthropicThinkingBlocks.length > 0 ? anthropicThinkingBlocks : undefined,
     usage: {
-      promptTokens: json.usage?.input_tokens,
+      promptTokens: jsonPromptTokens,
       completionTokens: json.usage?.output_tokens,
+      ...(typeof json.usage?.cache_read_input_tokens === "number"
+        ? { cachedPromptTokens: json.usage.cache_read_input_tokens }
+        : {}),
+      ...(typeof json.usage?.cache_creation_input_tokens === "number"
+        ? { cacheWriteTokens: json.usage.cache_creation_input_tokens }
+        : {}),
+    },
+    metrics: {
+      requestBytes: anthSentBytes,
+      responseBytes: anthResponseBytes,
+      latencyMs: 0,
+      retryCount: 0,
     },
   };
   } finally {
@@ -1937,14 +2041,17 @@ async function callGemini(
   let gemLastErr = "";
   let gemLastStatus = 0;
   let gemRetryAfterMs: number | undefined;
+  let gemSentBytes = 0;
 
   for (let idx = gemStart; idx < geminiLadder.length; idx++) {
+    const gemBodyStr = JSON.stringify(buildGeminiBody(geminiLadder[idx]));
+    gemSentBytes = Buffer.byteLength(gemBodyStr, "utf8");
     const handle = await fetchWithTimeout(
       url,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildGeminiBody(geminiLadder[idx])),
+        body: gemBodyStr,
       },
       signal,
       reqTimeoutMs
@@ -1994,15 +2101,23 @@ async function callGemini(
         }>;
       };
     }>;
-    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+    usageMetadata?: {
+      promptTokenCount?: number;
+      candidatesTokenCount?: number;
+      cachedContentTokenCount?: number;
+      totalTokenCount?: number;
+    };
   };
+  let gemResponseBytes = 0;
   try {
-    json = (await readBodyWithTimeout(
-      res.json(),
+    const rawGemText = await readBodyWithTimeout(
+      res.text(),
       signal,
       streamTimeoutMs,
       activeHandle.abortRequest
-    )) as typeof json;
+    );
+    gemResponseBytes = Buffer.byteLength(rawGemText, "utf8");
+    json = JSON.parse(rawGemText) as typeof json;
   } finally {
     activeHandle.cleanup();
   }
@@ -2045,6 +2160,18 @@ async function callGemini(
     usage: {
       promptTokens: json.usageMetadata?.promptTokenCount,
       completionTokens: json.usageMetadata?.candidatesTokenCount,
+      ...(typeof json.usageMetadata?.cachedContentTokenCount === "number"
+        ? { cachedPromptTokens: json.usageMetadata.cachedContentTokenCount }
+        : {}),
+      ...(typeof json.usageMetadata?.totalTokenCount === "number"
+        ? { totalTokens: json.usageMetadata.totalTokenCount }
+        : {}),
+    },
+    metrics: {
+      requestBytes: gemSentBytes,
+      responseBytes: gemResponseBytes,
+      latencyMs: 0,
+      retryCount: 0,
     },
   };
 }
@@ -2080,6 +2207,7 @@ export async function callLlm(
         ? callGemini
         : callOpenAiCompatible;
 
+  const callStartMs = Date.now();
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
     let emittedThinking = false;
@@ -2113,7 +2241,20 @@ export async function callLlm(
         resolvedOpts
       );
       signal.throwIfAborted();
-      return response;
+      const baseMetrics = response.metrics ?? {
+        requestBytes: 0,
+        responseBytes: 0,
+        latencyMs: 0,
+        retryCount: 0,
+      };
+      return {
+        ...response,
+        metrics: {
+          ...baseMetrics,
+          latencyMs: Math.max(0, Date.now() - callStartMs),
+          retryCount: attempt,
+        },
+      };
     } catch (err) {
       if (signal.aborted || isAbortError(err)) {
         throw makeAbortError();
@@ -2151,7 +2292,8 @@ export async function callLlmTextOnly(
   config: ResolvedLlmConfig,
   systemPrompt: string,
   userContent: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  onCompleted?: (response: LlmResponse) => void
 ): Promise<string> {
   const modelLower = config.model.toLowerCase();
   const isOpenAiReasoning = /(^|\/)(o1|o3|o4|gpt-5)/i.test(modelLower);
@@ -2175,5 +2317,6 @@ export async function callLlmTextOnly(
     [],
     signal
   );
+  onCompleted?.(res);
   return res.text;
 }

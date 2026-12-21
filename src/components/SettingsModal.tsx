@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  BarChart3,
   BookOpen,
   Check,
   ChevronDown,
@@ -23,9 +24,14 @@ import {
 } from "lucide-react";
 import { isDesktopRuntime } from "../services/desktopBridge";
 import { useAppStore, useI18n } from "../store/useAppStore";
-import type { ConfiguredModel, LlmProvider, McpTransport, ProviderConfig } from "../types/agent";
-
-type SettingsTab = "providers" | "mcp" | "context" | "skills" | "general";
+import type {
+  ConfiguredModel,
+  LlmProvider,
+  McpTransport,
+  ProviderConfig,
+  SettingsTab,
+} from "../types/agent";
+import { UsageBillingPanel } from "./UsageBillingPanel";
 
 const PROVIDER_PRESETS: Array<{
   key: string;
@@ -129,7 +135,8 @@ export const SettingsModal: React.FC = () => {
   const disconnectMcpServer = useAppStore((s) => s.disconnectMcpServer);
   const removeMcpServer = useAppStore((s) => s.removeMcpServer);
 
-  const [tab, setTab] = useState<SettingsTab>("providers");
+  const tab = useAppStore((s) => s.settingsTab);
+  const setTab = useAppStore((s) => s.setSettingsTab);
 
   // MCP editor state
   const [mcpJsonInput, setMcpJsonInput] = useState("");
@@ -572,6 +579,7 @@ export const SettingsModal: React.FC = () => {
     { id: "mcp", label: isZh ? "MCP 服务" : "MCP Servers", icon: Plug },
     { id: "context", label: isZh ? "上下文与约束" : "Context & Rules", icon: SlidersHorizontal },
     { id: "skills", label: "Skills", icon: BookOpen },
+    { id: "usage", label: isZh ? "计费与流量" : "Usage & Billing", icon: BarChart3 },
     { id: "general", label: isZh ? "通用与工具" : "General", icon: Palette },
   ];
 
@@ -635,9 +643,13 @@ export const SettingsModal: React.FC = () => {
                     ? isZh
                       ? "三层渐进式 Skill 库"
                       : "3-Layer Progressive Skills"
-                    : isZh
-                      ? "外观、语言与核心工具"
-                      : "General & Core Tools"}
+                    : tab === "usage"
+                      ? isZh
+                        ? "计费、流量与用量统计"
+                        : "Billing, Traffic & Usage Statistics"
+                      : isZh
+                        ? "外观、语言与核心工具"
+                        : "General & Core Tools"}
             </h2>
             <button
               type="button"
@@ -1618,6 +1630,9 @@ export const SettingsModal: React.FC = () => {
               </div>
             </div>
           )}
+
+          {/* TAB: Billing, Traffic & Usage Statistics */}
+          {tab === "usage" && <UsageBillingPanel />}
 
           {/* TAB 4: General, Appearance & Core Tools Inventory */}
           {tab === "general" && (

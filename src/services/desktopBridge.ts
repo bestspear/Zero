@@ -1,6 +1,7 @@
 import type {
   AgentConfig,
   AgentEvent,
+  BillingSettings,
   ConfiguredModel,
   ContextBreakdown,
   CoreToolInfo,
@@ -10,12 +11,15 @@ import type {
   LlmProvider,
   McpServerStatus,
   McpTransport,
+  ModelPricingRule,
   ProviderConfig,
   ResumableSessionInfo,
   SessionSummaryRecord,
   SkillsSnapshot,
   SubagentSessionRecord,
   TrackedTaskSnapshot,
+  UsageSnapshot,
+  UsageTimeRange,
   WorkspaceInfo,
 } from "../types/agent";
 import type {
@@ -447,4 +451,32 @@ export const agentDesktopBridge = {
     window.zeroDesktop ? window.zeroDesktop.agent.onTasksChanged(listener) : () => {},
   onResumableChanged: (listener: (sessions: ResumableSessionInfo[]) => void) =>
     window.zeroDesktop ? window.zeroDesktop.agent.onResumableChanged(listener) : () => {},
+  getUsageSnapshot: async (range?: UsageTimeRange): Promise<UsageSnapshot | null> => {
+    if (!window.zeroDesktop?.agent?.getUsageSnapshot) return null;
+    return window.zeroDesktop.agent.getUsageSnapshot(range);
+  },
+  updateBillingSettings: async (patch: Partial<BillingSettings>): Promise<UsageSnapshot | null> => {
+    if (!window.zeroDesktop?.agent?.updateBillingSettings) return null;
+    return window.zeroDesktop.agent.updateBillingSettings(patch);
+  },
+  upsertModelPricing: async (rule: ModelPricingRule): Promise<UsageSnapshot | null> => {
+    if (!window.zeroDesktop?.agent?.upsertModelPricing) return null;
+    return window.zeroDesktop.agent.upsertModelPricing(rule);
+  },
+  deleteModelPricing: async (modelPattern: string): Promise<UsageSnapshot | null> => {
+    if (!window.zeroDesktop?.agent?.deleteModelPricing) return null;
+    return window.zeroDesktop.agent.deleteModelPricing(modelPattern);
+  },
+  clearUsage: async (conversationId?: string): Promise<UsageSnapshot | null> => {
+    if (!window.zeroDesktop?.agent?.clearUsage) return null;
+    return window.zeroDesktop.agent.clearUsage(conversationId);
+  },
+  exportUsage: async (format: "json" | "csv", range?: UsageTimeRange): Promise<string> => {
+    if (!window.zeroDesktop?.agent?.exportUsage) return "";
+    return window.zeroDesktop.agent.exportUsage(format, range);
+  },
+  onUsageChanged: (listener: (snapshot: UsageSnapshot) => void) =>
+    window.zeroDesktop?.agent?.onUsageChanged
+      ? window.zeroDesktop.agent.onUsageChanged(listener)
+      : () => {},
 };

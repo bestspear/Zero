@@ -1,6 +1,6 @@
 import type { BrowserEngine } from "../browserEngine";
 import type { ConfigStore } from "./configStore";
-import { ContextManager } from "./contextManager";
+import { ContextManager, estimateTokens } from "./contextManager";
 import {
   CORE_TOOL_SCHEMAS,
   executeCoreTool,
@@ -18,12 +18,15 @@ import { sanitizeMiddleMessages } from "./messageSanitizer";
 import type { SessionStore } from "./sessionStore";
 import type { SkillStore } from "./skillStore";
 import type { TaskManager } from "./taskManager";
+import type { UsageStore } from "./usageStore";
 import type {
   AgentSessionRecord,
   CallbackEnvelope,
   ContextBreakdown,
+  LlmResponse,
   PlanStep,
   ResolvedLlmConfig,
+  UsageRole,
 } from "./types";
 
 const MAX_SUBAGENT_DEPTH = 3;
@@ -258,6 +261,7 @@ export class AgentLoopEngine {
   private browserEngine: BrowserEngine;
   private taskManager: TaskManager;
   private mcpManager?: McpManager;
+  private usageStore?: UsageStore;
   // A conversation has one current controller. Steering rotates its visible ID
   // while Stop may still arrive with any earlier ID in the same run.
   private runs = new Map<string, {
@@ -275,6 +279,7 @@ export class AgentLoopEngine {
     browserEngine: BrowserEngine;
     taskManager: TaskManager;
     mcpManager?: McpManager;
+    usageStore?: UsageStore;
   }) {
     this.configStore = deps.configStore;
     this.skillStore = deps.skillStore;
@@ -282,7 +287,130 @@ export class AgentLoopEngine {
     this.browserEngine = deps.browserEngine;
     this.taskManager = deps.taskManager;
     this.mcpManager = deps.mcpManager;
+    this.usageStore = deps.usageStore;
     this.contextManager = new ContextManager(deps.skillStore, deps.mcpManager);
+  }
+
+  private resolveRootConversation(session: AgentSessionRecord): {
+    conversationId: string;
+    title: string;
+  } {
+    let cur: AgentSessionRecord = session;
+    const seen = new Set<string>([cur.id]);
+    while (cur.parentSessionId && !seen.has(cur.parentSessionId)) {
+      const parent = this.sessionStore.get(cur.parentSessionId);
+      if (!parent) break;
+      seen.add(parent.id);
+      cur = parent;
+    }
+    return {
+      conversationId: cur.id,
+      title: cur.title || cur.originalUserRequest?.slice(0, 48) || cur.id,
+    };
+  }
+
+  private recordLlmUsage(params: {
+    session: AgentSessionRecord;
+    config: ResolvedLlmConfig;
+    role: UsageRole;
+    response?: LlmResponse;
+    fallbackPromptTokens: number;
+    fallbackRequestBytes?: number;
+    latencyMs: number;
+    retryCount?: number;
+    status: "ok" | "error" | "aborted";
+    errorMessage?: string;
+  }) {
+    if (!this.usageStore) return;
+    const root = this.resolveRootConversation(params.session);
+    const apiUsage = params.response?.usage;
+    const hasApiPrompt = typeof apiUsage?.promptTokens === "number" && apiUsage.promptTokens > 0;
+    const hasApiCompletion =
+      typeof apiUsage?.completionTokens === "number" && apiUsage.completionTokens > 0;
+    const estimated = params.status === "ok" ? !(hasApiPrompt || hasApiCompletion) : true;
+
+    const promptTokens = hasApiPrompt
+      ? apiUsage!.promptTokens!
+      : Math.max(0, Math.round(params.fallbackPromptTokens));
+    const completionTokens = hasApiCompletion
+      ? apiUsage!.completionTokens!
+      : params.response
+        ? estimateTokens(
+            `${params.response.thinking || ""}\n${params.response.text || ""}\n${
+              params.response.toolCalls.length > 0 ? JSON.stringify(params.response.toolCalls) : ""
+            }`
+          )
+        : 0;
+    const cachedPromptTokens =
+      typeof apiUsage?.cachedPromptTokens === "number" ? apiUsage.cachedPromptTokens : 0;
+    const cacheWriteTokens =
+      typeof apiUsage?.cacheWriteTokens === "number" ? apiUsage.cacheWriteTokens : 0;
+    const totalTokens =
+      typeof apiUsage?.totalTokens === "number" && apiUsage.totalTokens > 0
+        ? apiUsage.totalTokens
+        : promptTokens + completionTokens;
+
+    const metrics = params.response?.metrics;
+    this.usageStore.record({
+      conversationId: root.conversationId,
+      sessionId: params.session.id,
+      sessionTitle: root.title,
+      role: params.role,
+      providerId: params.config.providerId,
+      providerName: params.config.providerName,
+      provider: params.config.provider,
+      model: params.config.model,
+      promptTokens,
+      cachedPromptTokens,
+      cacheWriteTokens,
+      completionTokens,
+      totalTokens,
+      estimated,
+      requestBytes: metrics?.requestBytes ?? params.fallbackRequestBytes ?? 0,
+      responseBytes: metrics?.responseBytes ?? 0,
+      latencyMs: metrics?.latencyMs ?? params.latencyMs,
+      retryCount: metrics?.retryCount ?? params.retryCount ?? 0,
+      status: params.status,
+      errorMessage: params.errorMessage,
+    });
+  }
+
+  private createTrackedSummarizer(
+    session: AgentSessionRecord,
+    config: ResolvedLlmConfig,
+    signal: AbortSignal
+  ): (sys: string, usr: string) => Promise<string> {
+    return async (sys: string, usr: string) => {
+      const startMs = Date.now();
+      const estPrompt = estimateTokens(sys) + estimateTokens(usr);
+      const estReqBytes = Buffer.byteLength(sys, "utf8") + Buffer.byteLength(usr, "utf8");
+      try {
+        return await callLlmTextOnly(config, sys, usr, signal, (res) => {
+          this.recordLlmUsage({
+            session,
+            config,
+            role: "compaction",
+            response: res,
+            fallbackPromptTokens: estPrompt,
+            fallbackRequestBytes: estReqBytes,
+            latencyMs: Date.now() - startMs,
+            status: "ok",
+          });
+        });
+      } catch (err) {
+        this.recordLlmUsage({
+          session,
+          config,
+          role: "compaction",
+          fallbackPromptTokens: estPrompt,
+          fallbackRequestBytes: estReqBytes,
+          latencyMs: Date.now() - startMs,
+          status: signal.aborted ? "aborted" : "error",
+          errorMessage: err instanceof Error ? err.message : String(err),
+        });
+        throw err;
+      }
+    };
   }
 
   isSessionRunning(sessionId: string): boolean {
@@ -492,7 +620,7 @@ export class AgentLoopEngine {
         session,
         resolved,
         CORE_TOOL_SCHEMAS,
-        (sys, usr) => callLlmTextOnly(resolved, sys, usr, ctrl.signal),
+        this.createTrackedSummarizer(session, resolved, ctrl.signal),
         {
           keepTailMessages: 0,
           shouldCommit: () =>
@@ -613,7 +741,7 @@ export class AgentLoopEngine {
           session,
           effectiveConfig,
           CORE_TOOL_SCHEMAS,
-          (sys, usr) => callLlmTextOnly(effectiveConfig, sys, usr, ctrl.signal),
+          this.createTrackedSummarizer(session, effectiveConfig, ctrl.signal),
           {
             keepTailMessages: 0,
             shouldCommit: () =>
@@ -1814,7 +1942,7 @@ export class AgentLoopEngine {
             session,
             iterConfig,
             CORE_TOOL_SCHEMAS,
-            (sys, usr) => callLlmTextOnly(iterConfig, sys, usr, signal),
+            this.createTrackedSummarizer(session, iterConfig, signal),
             {
               keepTailMessages: 2,
               shouldCommit: () =>
@@ -1920,6 +2048,8 @@ export class AgentLoopEngine {
           this.sanitizeSessionHistory(session);
           this.sessionStore.update(session);
         };
+        const attemptStartMs = Date.now();
+        let attemptRetries = 0;
         signal.addEventListener("abort", savePartialText, { once: true });
         try {
           response = await callLlm(
@@ -1961,6 +2091,7 @@ export class AgentLoopEngine {
                     });
                   },
                   onRetry: (info) => {
+                    attemptRetries = info.attempt;
                     if (signal.aborted) return;
                     if (info.hadPartialOutput) {
                       if (emittedAnyThinking) {
@@ -1993,7 +2124,8 @@ export class AgentLoopEngine {
                   },
                 }
               : {
-                  onRetry: () => {
+                  onRetry: (info) => {
+                    attemptRetries = info.attempt;
                     partialText = "";
                   },
                 }
@@ -2006,6 +2138,16 @@ export class AgentLoopEngine {
               durationMs: Date.now() - thinkStart,
             });
           }
+          this.recordLlmUsage({
+            session,
+            config: iterConfig,
+            role: session.role === "subagent" ? "subagent" : "primary",
+            response,
+            fallbackPromptTokens: compiled.breakdown.totalTokens,
+            latencyMs: Date.now() - attemptStartMs,
+            retryCount: attemptRetries,
+            status: "ok",
+          });
           break;
         } catch (llmErr) {
           if (emitToUi && sawThinking) {
@@ -2016,6 +2158,20 @@ export class AgentLoopEngine {
               durationMs: Date.now() - thinkStart,
             });
           }
+          this.recordLlmUsage({
+            session,
+            config: iterConfig,
+            role: session.role === "subagent" ? "subagent" : "primary",
+            fallbackPromptTokens: compiled.breakdown.totalTokens,
+            fallbackRequestBytes: Buffer.byteLength(
+              JSON.stringify(compiled.messages) + compiled.systemPrompt,
+              "utf8"
+            ),
+            latencyMs: Date.now() - attemptStartMs,
+            retryCount: attemptRetries,
+            status: signal.aborted ? "aborted" : "error",
+            errorMessage: llmErr instanceof Error ? llmErr.message : String(llmErr),
+          });
           if (steering.signal.aborted) {
             response = null;
             break;
@@ -2085,7 +2241,7 @@ export class AgentLoopEngine {
               session,
               iterConfig,
               CORE_TOOL_SCHEMAS,
-              (sys, usr) => callLlmTextOnly(iterConfig, sys, usr, signal),
+              this.createTrackedSummarizer(session, iterConfig, signal),
               {
                 keepTailMessages: keepTail,
                 maxInputTokens: emergencyMaxInputTokens,

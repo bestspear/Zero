@@ -221,5 +221,150 @@ export interface LlmResponse {
   usage?: {
     promptTokens?: number;
     completionTokens?: number;
+    cachedPromptTokens?: number;
+    cacheWriteTokens?: number;
+    totalTokens?: number;
   };
+  metrics?: {
+    requestBytes: number;
+    responseBytes: number;
+    latencyMs: number;
+    retryCount: number;
+  };
+}
+
+export type UsageTimeRange = "today" | "7d" | "30d" | "all";
+export type UsageRole = "primary" | "subagent" | "compaction";
+export type PricingSource = "custom" | "builtin" | "local_free" | "unknown";
+
+export interface ModelPricingRule {
+  /** Exact model ID or case-insensitive substring/prefix pattern (e.g. "gpt-4o", "claude-sonnet-4") */
+  modelPattern: string;
+  /** USD per 1M uncached input tokens */
+  inputPerMillionUsd: number;
+  /** USD per 1M cached input tokens (defaults to 25% of input rate if omitted) */
+  cachedInputPerMillionUsd?: number;
+  /** USD per 1M output tokens */
+  outputPerMillionUsd: number;
+  /** Optional human label */
+  label?: string;
+}
+
+export interface BillingSettings {
+  currency: "USD" | "CNY";
+  usdToCnyRate: number;
+  monthlyBudgetUsd: number | null;
+  dailyBudgetUsd: number | null;
+  customPricing: ModelPricingRule[];
+}
+
+export interface UsageRecord {
+  id: string;
+  timestamp: number;
+  /** Root primary conversation ID (subagents and compactions roll up under root conversationId) */
+  conversationId: string;
+  /** Exact session ID (primary ID or subagent session ID) */
+  sessionId: string;
+  sessionTitle?: string;
+  role: UsageRole;
+  providerId: string;
+  providerName: string;
+  provider: LlmProvider;
+  model: string;
+  promptTokens: number;
+  cachedPromptTokens: number;
+  cacheWriteTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  /** True when upstream API did not report usage and tokens were deterministically estimated */
+  estimated: boolean;
+  requestBytes: number;
+  responseBytes: number;
+  totalBytes: number;
+  latencyMs: number;
+  retryCount: number;
+  costUsd: number;
+  pricingSource: PricingSource;
+  status: "ok" | "error" | "aborted";
+  errorMessage?: string;
+}
+
+export interface UsageAggregateBucket {
+  requests: number;
+  successRequests: number;
+  errorRequests: number;
+  abortedRequests: number;
+  retries: number;
+  promptTokens: number;
+  cachedPromptTokens: number;
+  cacheWriteTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  requestBytes: number;
+  responseBytes: number;
+  totalBytes: number;
+  totalLatencyMs: number;
+  avgLatencyMs: number;
+  costUsd: number;
+  cacheHitRatio: number;
+}
+
+export interface ModelUsageRow extends UsageAggregateBucket {
+  key: string;
+  providerId: string;
+  providerName: string;
+  provider: LlmProvider;
+  model: string;
+  pricing: {
+    inputPerMillionUsd: number;
+    cachedInputPerMillionUsd: number;
+    outputPerMillionUsd: number;
+    source: PricingSource;
+  };
+}
+
+export interface ConversationUsageRow extends UsageAggregateBucket {
+  conversationId: string;
+  title: string;
+  primaryRequests: number;
+  subagentRequests: number;
+  compactionRequests: number;
+  lastUsedAt: number;
+}
+
+export interface DailyUsagePoint {
+  date: string;
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  totalBytes: number;
+  costUsd: number;
+}
+
+export interface SessionUsageTotal {
+  requests: number;
+  totalTokens: number;
+  totalBytes: number;
+  costUsd: number;
+}
+
+export interface UsageSnapshot {
+  range: UsageTimeRange;
+  generatedAt: number;
+  billing: BillingSettings;
+  summary: UsageAggregateBucket;
+  todaySummary: UsageAggregateBucket;
+  monthSummary: UsageAggregateBucket;
+  byModel: ModelUsageRow[];
+  byConversation: ConversationUsageRow[];
+  byRole: {
+    primary: UsageAggregateBucket;
+    subagent: UsageAggregateBucket;
+    compaction: UsageAggregateBucket;
+  };
+  dailySeries: DailyUsagePoint[];
+  recentRecords: UsageRecord[];
+  sessionTotals: Record<string, SessionUsageTotal>;
+  builtinPricingCount: number;
 }

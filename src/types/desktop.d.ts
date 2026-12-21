@@ -2,6 +2,7 @@ import type {
   AgentConfig,
   AgentEvent,
   AgentRunRequest,
+  BillingSettings,
   ConfiguredModel,
   ContextBreakdown,
   CoreToolInfo,
@@ -11,12 +12,15 @@ import type {
   LlmProvider,
   McpServerStatus,
   McpTransport,
+  ModelPricingRule,
   ProviderConfig,
   ResumableSessionInfo,
   SessionSummaryRecord,
   SkillsSnapshot,
   SubagentSessionRecord,
   TrackedTaskSnapshot,
+  UsageSnapshot,
+  UsageTimeRange,
   WorkspaceInfo,
 } from "./agent";
 import type {
@@ -120,6 +124,12 @@ export interface ZeroDesktopAPI {
     listTasks: (conversationId?: string) => Promise<TrackedTaskSnapshot[]>;
     cancelTask: (taskId: string) => Promise<boolean>;
     listResumableSessions: () => Promise<ResumableSessionInfo[]>;
+    getUsageSnapshot?: (range?: UsageTimeRange) => Promise<UsageSnapshot | null>;
+    updateBillingSettings?: (patch: Partial<BillingSettings>) => Promise<UsageSnapshot | null>;
+    upsertModelPricing?: (rule: ModelPricingRule) => Promise<UsageSnapshot | null>;
+    deleteModelPricing?: (modelPattern: string) => Promise<UsageSnapshot | null>;
+    clearUsage?: (conversationId?: string) => Promise<UsageSnapshot | null>;
+    exportUsage?: (format: "json" | "csv", range?: UsageTimeRange) => Promise<string>;
     triggerAutoResume: () => Promise<{
       autoResumedIds: string[];
       resumable: ResumableSessionInfo[];
@@ -144,6 +154,7 @@ export interface ZeroDesktopAPI {
     onMcpChanged: (listener: (servers: McpServerStatus[]) => void) => () => void;
     onTasksChanged: (listener: (tasks: TrackedTaskSnapshot[]) => void) => () => void;
     onResumableChanged: (listener: (sessions: ResumableSessionInfo[]) => void) => () => void;
+    onUsageChanged?: (listener: (snapshot: UsageSnapshot) => void) => () => void;
   };
   browser: {
     getState: () => Promise<BrowserEngineSnapshot | null>;

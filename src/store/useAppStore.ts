@@ -20,6 +20,7 @@ import type {
   AssistantBlock,
   AssistantMessage,
   AttachmentRef,
+  BillingSettings,
   ConfiguredModel,
   ContextBreakdown,
   Conversation,
@@ -31,10 +32,12 @@ import type {
   LlmProvider,
   McpServerStatus,
   McpTransport,
+  ModelPricingRule,
   Project,
   ProviderConfig,
   QueuedPromptItem,
   ResumableSessionInfo,
+  SettingsTab,
   SidePaneTab,
   SidePaneTabItem,
   SkillsSnapshot,
@@ -44,6 +47,8 @@ import type {
   ThemeMode,
   ToolCategory,
   TrackedTaskSnapshot,
+  UsageSnapshot,
+  UsageTimeRange,
   UserMessage,
   WorkspaceInfo,
 } from "../types/agent";
@@ -1143,6 +1148,8 @@ interface AppState {
   subagentsById: Record<string, SubagentViewState>;
   activeSubagentId: string | null;
   contextByConversation: Record<string, ContextBreakdown>;
+  usageSnapshot: UsageSnapshot | null;
+  settingsTab: SettingsTab;
 
   // Actions
   initWorkspace: () => Promise<void>;
@@ -1230,6 +1237,14 @@ interface AppState {
   refreshRunningTasks: () => Promise<void>;
   setCommandPaletteOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
+  setSettingsTab: (tab: SettingsTab) => void;
+  openSettingsTab: (tab: SettingsTab) => void;
+  refreshUsageSnapshot: (range?: UsageTimeRange) => Promise<void>;
+  updateBillingSettings: (patch: Partial<BillingSettings>) => Promise<void>;
+  upsertModelPricing: (rule: ModelPricingRule) => Promise<void>;
+  deleteModelPricing: (modelPattern: string) => Promise<void>;
+  clearUsageHistory: (conversationId?: string) => Promise<void>;
+  exportUsageReport: (format: "json" | "csv", range?: UsageTimeRange) => Promise<string>;
   setAddProjectModalOpen: (open: boolean) => void;
   setIsResizingLayout: (resizing: boolean) => void;
 
@@ -1328,6 +1343,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeChangePath: null,
   commandPaletteOpen: false,
   settingsOpen: false,
+  settingsTab: "providers",
   addProjectModalOpen: false,
   isResizingLayout: false,
   density: persisted.density ?? "comfortable",
@@ -1378,6 +1394,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   coreTools: FALLBACK_CORE_TOOLS,
   mcpServers: [],
+  usageSnapshot: null,
   runningTasks: [],
   resumableSessions: {},
   subagentsById: {},
@@ -1498,6 +1515,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         return { resumableSessions: map };
       });
     });
+    const unsubUsage = agentDesktopBridge.onUsageChanged((snapshot) => {
+      set({ usageSnapshot: snapshot });
+    });
 
     const dispose = () => {
       disposed = true;
@@ -1506,6 +1526,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       unsubMcp();
       unsubTasks();
       unsubResumable();
+      unsubUsage();
       if (activeAgentUnsub === dispose) {
         activeAgentUnsub = null;
       }
@@ -1514,7 +1535,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     // Step 1: Hydrate config, skills, sessions & active runs BEFORE triggering auto-resume
     // so live auto-resumed runs are never overwritten by stale pre-resume snapshots.
-    const [config, skills, coreTools, mcpServers, runningTasks, subRecords, backendSessions] =
+    const [config, skills, coreTools, mcpServers, runningTasks, subRecords, backendSessions, usageSnap] =
       await Promise.all([
         agentDesktopBridge.getConfig(),
         agentDesktopBridge.getSkills(),
@@ -1523,6 +1544,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         agentDesktopBridge.listTasks(),
         agentDesktopBridge.listSubagentSessions(),
         agentDesktopBridge.listSessions(200),
+        agentDesktopBridge.getUsageSnapshot("30d"),
       ]);
     if (disposed) return dispose;
     const { activeRuns, events } = await agentDesktopBridge.attachRenderer();
@@ -1591,6 +1613,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       coreTools,
       mcpServers,
       runningTasks,
+      ...(usageSnap ? { usageSnapshot: usageSnap } : {}),
       pendingInterjectionsByConversation: { ...pending, ...prev.pendingInterjectionsByConversation },
       subagentsById: { ...hydratedSubs, ...prev.subagentsById },
       conversations: prev.conversations.map((c) => {
@@ -2108,6 +2131,41 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? { settingsOpen: true, commandPaletteOpen: false, addProjectModalOpen: false }
         : { settingsOpen: false }
     ),
+  setSettingsTab: (tab) => set({ settingsTab: tab }),
+  openSettingsTab: (tab) => {
+    set({
+      settingsTab: tab,
+      settingsOpen: true,
+      commandPaletteOpen: false,
+      addProjectModalOpen: false,
+    });
+    if (tab === "usage") {
+      void get().refreshUsageSnapshot();
+    }
+  },
+  refreshUsageSnapshot: async (range) => {
+    const snap = await agentDesktopBridge.getUsageSnapshot(range);
+    if (snap) set({ usageSnapshot: snap });
+  },
+  updateBillingSettings: async (patch) => {
+    const snap = await agentDesktopBridge.updateBillingSettings(patch);
+    if (snap) set({ usageSnapshot: snap });
+  },
+  upsertModelPricing: async (rule) => {
+    const snap = await agentDesktopBridge.upsertModelPricing(rule);
+    if (snap) set({ usageSnapshot: snap });
+  },
+  deleteModelPricing: async (modelPattern) => {
+    const snap = await agentDesktopBridge.deleteModelPricing(modelPattern);
+    if (snap) set({ usageSnapshot: snap });
+  },
+  clearUsageHistory: async (conversationId) => {
+    const snap = await agentDesktopBridge.clearUsage(conversationId);
+    if (snap) set({ usageSnapshot: snap });
+  },
+  exportUsageReport: async (format, range) => {
+    return agentDesktopBridge.exportUsage(format, range);
+  },
   setAddProjectModalOpen: (open) =>
     set(
       open

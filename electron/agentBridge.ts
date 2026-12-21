@@ -12,14 +12,19 @@ import { fetchProviderModels } from "./agent/providerFetcher";
 import { SessionStore } from "./agent/sessionStore";
 import { SKILL_LAYER1_THRESHOLD, SkillStore } from "./agent/skillStore";
 import { TaskManager } from "./agent/taskManager";
+import { UsageStore } from "./agent/usageStore";
 import type {
   AgentConfig,
+  BillingSettings,
   CallbackEnvelope,
   ConfiguredModel,
   FetchModelsResult,
   LlmProvider,
+  ModelPricingRule,
   ProviderConfig,
   SkillRecord,
+  UsageSnapshot,
+  UsageTimeRange,
 } from "./agent/types";
 import type { BrowserEngine } from "./browserEngine";
 
@@ -28,6 +33,7 @@ export const SKILLS_CHANGED_CHANNEL = "agent://skills-changed";
 export const MCP_CHANGED_CHANNEL = "agent://mcp-changed";
 export const TASKS_CHANGED_CHANNEL = "agent://tasks-changed";
 export const RESUMABLE_CHANGED_CHANNEL = "agent://resumable-changed";
+export const USAGE_CHANGED_CHANNEL = "agent://usage-changed";
 
 export type AgentRunRequest = AgentLoopRunInput;
 
@@ -45,7 +51,9 @@ export class AgentBridge {
   private sessionStore: SessionStore;
   private taskManager: TaskManager;
   private mcpManager: McpManager;
+  private usageStore: UsageStore;
   private loopEngine: AgentLoopEngine;
+  private activeUsageRange: UsageTimeRange = "30d";
   private autoResumeTriggered = false;
   private disposed = false;
   private shuttingDown = false;
@@ -77,6 +85,8 @@ export class AgentBridge {
     this.taskManager.onChange(() => this.notifyTasksChanged());
     this.mcpManager = new McpManager(storageDir);
     this.mcpManager.onChange(() => this.notifyMcpChanged());
+    this.usageStore = new UsageStore(storageDir);
+    this.usageStore.onChange(() => this.notifyUsageChanged());
     // Best-effort auto-connect enabled MCP servers in background so native tools are ready immediately
     void this.mcpManager.connectAllEnabled();
     this.loopEngine = new AgentLoopEngine({
@@ -86,6 +96,7 @@ export class AgentBridge {
       browserEngine,
       taskManager: this.taskManager,
       mcpManager: this.mcpManager,
+      usageStore: this.usageStore,
     });
 
     // Reload replaces the renderer without stopping its agent. Keep events
@@ -111,6 +122,7 @@ export class AgentBridge {
     this.shuttingDown = true;
     this.rejectAllPendingApprovals();
     this.loopEngine.prepareShutdown();
+    this.usageStore.flushSync();
   }
 
   dispose() {
@@ -118,6 +130,7 @@ export class AgentBridge {
     this.disposed = true;
     this.rejectAllPendingApprovals();
     this.loopEngine.prepareShutdown();
+    this.usageStore.flushSync();
     this.taskManager.disposeAll();
     this.mcpManager.disposeAll();
   }
@@ -178,6 +191,44 @@ export class AgentBridge {
       RESUMABLE_CHANGED_CHANNEL,
       this.listResumableSessions()
     );
+  }
+
+  private notifyUsageChanged() {
+    if (this.disposed || this.mainWindow.isDestroyed()) return;
+    this.mainWindow.webContents.send(
+      USAGE_CHANGED_CHANNEL,
+      this.usageStore.getSnapshot(this.activeUsageRange)
+    );
+  }
+
+  // --- Billing, Traffic & Usage Statistics ---
+  getUsageSnapshot(range?: UsageTimeRange): UsageSnapshot {
+    if (range) this.activeUsageRange = range;
+    return this.usageStore.getSnapshot(this.activeUsageRange);
+  }
+
+  updateBillingSettings(patch: Partial<BillingSettings>): UsageSnapshot {
+    this.usageStore.updateBillingSettings(patch);
+    return this.usageStore.getSnapshot(this.activeUsageRange);
+  }
+
+  upsertModelPricing(rule: ModelPricingRule): UsageSnapshot {
+    this.usageStore.upsertModelPricing(rule);
+    return this.usageStore.getSnapshot(this.activeUsageRange);
+  }
+
+  deleteModelPricing(modelPattern: string): UsageSnapshot {
+    this.usageStore.deleteModelPricing(modelPattern);
+    return this.usageStore.getSnapshot(this.activeUsageRange);
+  }
+
+  clearUsage(conversationId?: string): UsageSnapshot {
+    this.usageStore.clear(conversationId);
+    return this.usageStore.getSnapshot(this.activeUsageRange);
+  }
+
+  exportUsage(format: "json" | "csv", range?: UsageTimeRange): string {
+    return this.usageStore.exportReport(format, range ?? this.activeUsageRange);
   }
 
   listResumableSessions() {
