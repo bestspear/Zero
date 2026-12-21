@@ -10,8 +10,8 @@ export function ThinkingView({ block, isRunning }: { block: ThinkingBlock; isRun
   const [expanded, setExpanded] = useState(active);
   const label = active
     ? t.timeline.thinking
-    : block.durationMs
-      ? t.timeline.thoughtFor((block.durationMs / 1000).toFixed(1))
+    : typeof block.durationMs === "number" && block.durationMs >= 0
+      ? t.timeline.thoughtFor(block.durationMs < 100 ? "<0.1" : (block.durationMs / 1000).toFixed(1))
       : t.timeline.thought;
 
   return (

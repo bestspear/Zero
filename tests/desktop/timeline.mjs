@@ -61,6 +61,7 @@ await withRelay(async ({ url, script, request }) => {
     assert.equal(await header.locator("code").textContent(), command);
     assert.equal(await thinking.getAttribute("aria-expanded"), "false");
     assert.equal(await turn.locator(":scope > :first-child").getByRole("button", { name: /已思考/ }).count(), 1);
+    assert.doesNotMatch(await thinking.innerText(), /已思考 0\.0 秒/);
     await capture("dark");
     await header.press("Space");
     await card.getByText(/Local test token 7419/).waitFor();
