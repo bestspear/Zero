@@ -139,6 +139,7 @@ await withRelay(async ({ url, received, request, script }) => {
     assert.equal(compact.tokenSource, "api");
     assert.ok(compact.beforeTokens >= 309_876);
     await p.getByText("已压缩 1 次", { exact: true }).waitFor();
+    await p.locator('main [data-tool="context_compact"] svg.lucide-layers').first().waitFor();
     await capture("compacted");
     await p.getByRole("button", { name: /关闭右侧面板/ }).click();
     console.log(

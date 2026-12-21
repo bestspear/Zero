@@ -96,7 +96,7 @@ pre,
     monospace;
 }
 
-/* Native macOS Tauri drag region */
+/* Native macOS window drag region */
 [data-tauri-drag-region] {
   -webkit-app-region: drag;
   user-select: none;
@@ -154,6 +154,14 @@ pre,
   background-clip: text;
   color: transparent;
   animation: shimmer-text 2.4s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thinking-shimmer {
+    animation: none;
+    background: none;
+    color: var(--text-secondary);
+  }
 }
 
 @keyframes pulse-ring {

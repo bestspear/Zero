@@ -4,10 +4,9 @@ import {
   ChevronRight,
   GitBranch,
   GitCompareArrows,
-  Loader2,
   Package,
   Square,
-  Terminal,
+  SquareTerminal,
 } from "lucide-react";
 import {
   conversationCommands,
@@ -116,7 +115,7 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
             {collapsed && (
               <span className="inline-flex items-center gap-1 font-mono">
                 <span className="inline-flex items-center gap-0.5">
-                  <Terminal className="h-2.5 w-2.5" />
+                  <SquareTerminal className="h-2.5 w-2.5" />
                   {activeCommands.length}
                 </span>
                 <span className="opacity-35">·</span>
@@ -151,11 +150,10 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
                   className="flex min-w-0 flex-1 items-center justify-between rounded-md px-1 py-0.5 text-left transition hover:bg-[var(--bg-hover)]"
                 >
                   <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                    {activeCommands.length > 0 ? (
-                      <Loader2 className="h-3 w-3 animate-spin text-emerald-400" />
-                    ) : (
-                      <Terminal className="h-3 w-3 text-[var(--text-muted)]" />
-                    )}
+                    <SquareTerminal
+                      aria-hidden="true"
+                      className={`size-3.5 ${activeCommands.length > 0 ? "text-teal-700 dark:text-teal-300" : "text-[var(--text-muted)]"}`}
+                    />
                     <span>{isZh ? "进行中命令" : "Commands"}</span>
                   </span>
                   <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[var(--text-muted)]">

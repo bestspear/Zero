@@ -215,7 +215,13 @@ await withRelay(async ({ url, script, received, request }) => {
     await close();
     ({ page: p } = await restart());
     await p.locator("html[lang='en-US']:not(.dark)").waitFor();
-    await p.locator("main .space-y-4").first().waitFor();
+    const firstReply = p.getByRole("region", { name: "Conversation history" }).locator("[data-assistant-turn]").first();
+    await firstReply.waitFor();
+    const gap = await firstReply.evaluate(el => {
+      const row = el.parentElement;
+      return row.getBoundingClientRect().top - row.previousElementSibling.getBoundingClientRect().bottom;
+    });
+    assert.equal(gap, 4, "compact conversation spacing survives restart");
     assert.equal((await p.evaluate(() => window.zeroDesktop.agent.getSkills())).total, 0);
     await open();
     await click("General");

@@ -1,15 +1,17 @@
 import React, { useEffect, useRef } from "react";
 import { AddProjectModal } from "./components/AddProjectModal";
-import { BrowserPane } from "./components/BrowserPane";
 import { ChatStage } from "./components/ChatStage";
 import { CommandPalette } from "./components/CommandPalette";
-import { FilePreviewModal } from "./components/FilePreviewModal";
-import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
-import { SidePane } from "./components/SidePane";
 import { TopBar } from "./components/TopBar";
 import { useAppStore } from "./store/useAppStore";
 import { CurrentSessionFiles, useSessionFiles } from "./store/useSessionFiles";
+import { PanelBoundary } from "./components/PanelBoundary";
+
+const SettingsModal = React.lazy(() => import("./components/SettingsModal").then(m => ({ default: m.SettingsModal })));
+const FilePreviewModal = React.lazy(() => import("./components/FilePreviewModal").then(m => ({ default: m.FilePreviewModal })));
+const BrowserPane = React.lazy(() => import("./components/BrowserPane").then(m => ({ default: m.BrowserPane })));
+const SidePane = React.lazy(() => import("./components/SidePane").then(m => ({ default: m.SidePane })));
 
 function SessionFilesProvider({ children }: React.PropsWithChildren) {
   const files = useSessionFiles();
@@ -168,7 +170,9 @@ export const App: React.FC = () => {
         {/* Center Main Stage: Full-View Browser OR Conversation Stage */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           {browserFullView ? (
-            <BrowserPane fullView />
+            <PanelBoundary close={() => useAppStore.getState().setBrowserFullView(false)}>
+              <BrowserPane fullView />
+            </PanelBoundary>
           ) : (
             <>
               <TopBar />
@@ -185,14 +189,30 @@ export const App: React.FC = () => {
             className="w-[3px] shrink-0 cursor-col-resize bg-transparent transition hover:bg-[var(--accent)]/40"
           />
         )}
-        {sidePaneOpen && !browserFullView && <SidePane />}
+        {sidePaneOpen && !browserFullView && (
+          <PanelBoundary close={toggleSidePane}>
+            <SidePane />
+          </PanelBoundary>
+        )}
       </SessionFilesProvider>
 
       {/* Overlays — mount only when open so hidden modals never re-render on streaming deltas */}
       {addProjectModalOpen && <AddProjectModal />}
-      {commandPaletteOpen && <CommandPalette />}
-      {settingsOpen && <SettingsModal />}
-      {filePreviewOpen && <FilePreviewModal />}
+      {commandPaletteOpen && (
+        <PanelBoundary close={() => setCommandPaletteOpen(false)}>
+          <CommandPalette />
+        </PanelBoundary>
+      )}
+      {settingsOpen && (
+        <PanelBoundary dialog close={() => setSettingsOpen(false)}>
+          <SettingsModal />
+        </PanelBoundary>
+      )}
+      {filePreviewOpen && (
+        <PanelBoundary dialog close={useAppStore.getState().closeFilePreview}>
+          <FilePreviewModal />
+        </PanelBoundary>
+      )}
     </div>
   );
 };
