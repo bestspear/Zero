@@ -441,6 +441,8 @@ export const agentDesktopBridge = {
     if (!window.zeroDesktop) return [];
     return window.zeroDesktop.agent.listSubagentSessions(parentConversationId);
   },
+  forkSession: async (sourceId: string, targetId: string, title: string) =>
+    window.zeroDesktop?.agent.forkSession(sourceId, targetId, title) ?? null,
   deleteSession: async (conversationId: string): Promise<{ deletedIds: string[] }> => {
     if (!window.zeroDesktop) return { deletedIds: [] };
     return window.zeroDesktop.agent.deleteSession(conversationId);

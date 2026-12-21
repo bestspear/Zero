@@ -385,6 +385,8 @@ export class SessionStore {
             id: item.id,
             title: typeof item.title === "string" && item.title.trim() ? item.title : "Session",
             role: item.role === "subagent" ? "subagent" : "primary",
+            ...(Array.isArray(item.forkSources)
+              ? { forkSources: item.forkSources.filter(id => typeof id === "string" && id) } : {}),
             taskId: typeof item.taskId === "string" ? item.taskId : undefined,
             parentSessionId:
               typeof item.parentSessionId === "string" && item.parentSessionId.trim()
@@ -452,7 +454,7 @@ export class SessionStore {
     }
   }
 
-  private collectPrunedList(): AgentSessionRecord[] {
+  private collectPrunedList(preserveHistory = false): AgentSessionRecord[] {
     const primary: AgentSessionRecord[] = [];
     const subagents: AgentSessionRecord[] = [];
     for (const s of this.sessions.values()) {
@@ -475,8 +477,13 @@ export class SessionStore {
         owner = owner.parentSessionId ? this.sessions.get(owner.parentSessionId) : undefined;
       }
     }
-    const keptPrimary = primary.filter((s, index) => index < MAX_PRIMARY_SESSIONS || protectedIds.has(s.id));
-    const keptSubagents = subagents.filter((s, index) => index < MAX_SUBAGENT_SESSIONS || protectedIds.has(s.id));
+    // Forking the oldest record at the retention limit must not evict its
+    // source. Only recent forks protect a direct source, never a whole chain.
+    for (const fork of primary.slice(0, MAX_PRIMARY_SESSIONS)) {
+      if (fork.forkSources?.[0]) protectedIds.add(fork.forkSources[0]);
+    }
+    const keptPrimary = preserveHistory ? primary : primary.filter((s, index) => index < MAX_PRIMARY_SESSIONS || protectedIds.has(s.id));
+    const keptSubagents = preserveHistory ? subagents : subagents.filter((s, index) => index < MAX_SUBAGENT_SESSIONS || protectedIds.has(s.id));
     const keptIds = new Set<string>([
       ...keptPrimary.map((s) => s.id),
       ...keptSubagents.map((s) => s.id),
@@ -580,24 +587,26 @@ export class SessionStore {
    * Synchronously flushes all pending session updates atomically to disk.
    * Used on shutdown, interruption marking, deletion, and deterministic checkpoints.
    */
-  flushSync() {
+  flushSync(options?: { preserveHistory?: boolean }) {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
     this.writeVersion += 1;
     this.dirty = false;
-    const payload = JSON.stringify(this.collectPrunedList());
     const tmpPath = `${this.filePath}.tmp.sync.${process.pid}`;
     try {
+      const payload = JSON.stringify(this.collectPrunedList(options?.preserveHistory));
       fs.writeFileSync(tmpPath, payload, "utf8");
       fs.renameSync(tmpPath, this.filePath);
+      return true;
     } catch {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
       } catch {
         // ignore
       }
+      return false;
     }
   }
 
@@ -762,6 +771,73 @@ export class SessionStore {
     this.sessions.set(record.id, record);
     this.persist();
     return record;
+  }
+
+  /** Copy model history at one point in the run. No task, approval or inbox changes owner. */
+  forkSession(
+    sourceId: string,
+    targetId: string,
+    title: string,
+    live?: { partialText?: string; toolResults?: MiddleMessage[]; callbackText?: string }
+  ): AgentSessionRecord | null {
+    const source = this.sessions.get(sourceId);
+    if (!source || source.role !== "primary" || !targetId?.trim() || !title?.trim() ||
+        this.sessions.has(targetId)) return null;
+
+    const now = Date.now();
+    const branch: AgentSessionRecord = structuredClone({
+      ...source,
+      id: targetId,
+      forkSources: [sourceId, ...(source.forkSources ?? [])],
+      title: title.trim(),
+      depth: 0,
+      status: "idle",
+      pendingCallbacks: [],
+      pendingInterjections: [],
+      createdAt: now,
+      updatedAt: now,
+    });
+    delete branch.parentSessionId;
+    delete branch.taskId;
+    delete branch.stopReason;
+    delete branch.errorMessage;
+
+    // Only the final tool batch can be unfinished. Keep prior history (including
+    // signed provider blocks and compacted turns) byte-for-byte as stored.
+    const history = branch.middleMessages;
+    let i = history.length - 1;
+    while (i >= 0 && history[i].role === "tool") i--;
+    const tail = history[i];
+    if (tail?.role === "assistant" && tail.toolCalls?.length) {
+      const results = [...history.slice(i + 1), ...structuredClone(live?.toolResults ?? [])];
+      const byId = new Map(results.flatMap(m => m.role === "tool" ? [[m.toolCallId, m] as const] : []));
+      history.length = i + 1;
+      for (const call of tail.toolCalls) {
+        history.push(byId.get(call.id) ?? {
+          role: "tool", toolCallId: call.id, toolName: call.name, status: "error",
+          content: "[No result at fork. This action belongs to the original session. Check its outcome before repeating.]",
+          timestamp: now,
+        });
+      }
+    }
+    if (live?.partialText?.trim()) {
+      history.push({ role: "assistant", content: live.partialText, timestamp: now });
+      branch.lastOutput = live.partialText;
+    }
+
+    if (live?.callbackText) {
+      history.push({ role: "user", synthetic: true, content: live.callbackText, timestamp: now });
+    }
+
+    // The renderer may still roll back if its workspace is full. Defer
+    // retention until the next ordinary save so no unrelated record is lost.
+    this.sessions.set(targetId, branch);
+    if (!this.flushSync({ preserveHistory: true })) {
+      this.sessions.delete(targetId);
+      this.persist();
+      throw new Error("Could not save forked session");
+    }
+    return branch;
   }
 
   createSubagentSession(params: {

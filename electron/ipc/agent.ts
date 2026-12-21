@@ -15,6 +15,9 @@ export function registerAgentIpc(services: Pick<IpcServices, "agentBridge">) {
   ipcMain.handle("agent:listSubagentSessions", (_e, parentConversationId?: string) =>
     services.agentBridge?.listSubagentSessions(parentConversationId) ?? []
   );
+  ipcMain.handle("agent:forkSession", (_e, sourceId: string, targetId: string, title: string) =>
+    services.agentBridge?.forkSession(sourceId, targetId, title) ?? null
+  );
   ipcMain.handle("agent:renameSession", (_e, id: string, title: string) =>
     services.agentBridge?.renameSession(id, title)
   );

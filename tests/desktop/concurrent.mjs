@@ -143,6 +143,39 @@ await withRelay(async ({ url, received, request, script }) => {
     }
 
     {
+      const { parent, children: [a, b], n } = await start("FORK_FLOW", "Early", "Late");
+      const source = p.locator("[data-conversation-id]").filter({ hasText: "FORK_FLOW" }).first();
+      const sourceId = await source.getAttribute("data-conversation-id");
+      parent.delta("PARENT_PREFIX");
+      await visible("PARENT_PREFIX");
+      a.finish("EARLY_FINDING");
+      await callbacks(["Early"]);
+      await source.click({ button: "right" });
+      await p.getByRole("menuitem", { name: "创建分支" }).click();
+      await p.getByTitle("点击重命名").filter({ hasText: "分支" }).waitFor();
+      await visible("PARENT_PREFIX");
+      assert.equal(await chat.getByRole("button", { name: "查看对话" }).count(), 0);
+      assert.equal(parent.closed || b.closed, false);
+      b.finish("LATE_FINDING");
+      await callbacks(["Early", "Late"]);
+      script.push("FORK_ANSWER");
+      await send(p, "NEW_FORK_INPUT");
+      const branch = await request(n + 1);
+      assertOnce(context(branch), "EARLY_FINDING", "PARENT_PREFIX");
+      assert.doesNotMatch(context(branch), /LATE_FINDING/);
+      await visible("FORK_ANSWER");
+      assert.doesNotMatch(await chat.innerText(), /LATE_FINDING/);
+      await p.locator('[data-conversation-id="' + sourceId + '"]').click();
+      script.push("ORIGINAL_MERGED");
+      parent.finish("_SUFFIX");
+      const original = await request(n + 2);
+      assertOnce(context(original), "EARLY_FINDING", "LATE_FINDING", "PARENT_PREFIX_SUFFIX");
+      assert.doesNotMatch(context(original), /NEW_FORK_INPUT|FORK_ANSWER/);
+      await finished("ORIGINAL_MERGED", n + 2);
+      console.log("PASS fork includes returned worker results exactly once and keeps later callbacks with the original");
+    }
+
+    {
       // Hold a real browser tool pending until both callbacks AND steering have reached the owner.
       let navigation;
       const server = createServer((req, res) => {

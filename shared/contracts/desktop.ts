@@ -7,6 +7,7 @@ import type {
   ContextBreakdown,
   CoreToolInfo,
   FetchModelsResult,
+  ForkSessionSnapshot,
   FileContent,
   FileEntry,
   FilePreviewPayload,
@@ -99,6 +100,7 @@ export interface ZeroDesktopAPI {
     } | null>;
     listSessions: (limit?: number) => Promise<SessionSummaryRecord[]>;
     listSubagentSessions: (parentConversationId?: string) => Promise<SubagentSessionRecord[]>;
+    forkSession: (sourceId: string, targetId: string, title: string) => Promise<ForkSessionSnapshot | null>;
     renameSession: (id: string, title: string) => Promise<void>;
     deleteSession: (conversationId: string) => Promise<{ deletedIds: string[] }>;
     attachRenderer: () => Promise<{

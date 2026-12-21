@@ -67,6 +67,18 @@ test("all built-ins dispatch through their registered handlers with the expected
   }
 });
 
+test("forked documents accept ancestor IDs without conflating a worker's same-named document", async () => {
+  const ctx = context();
+  ctx.session = { ...ctx.session, id: "fork", forkSources: ["first", "root"] };
+  const write = async (id) => (await executeCoreTool("artifact", {
+    action: "write", title: "Summary", content: "updated", id,
+  }, ctx)).artifact.id;
+  for (const key of ["doc", "artifact:root:doc", "artifact:first:doc", "artifact:fork:doc"]) {
+    assert.equal(await write(key), "artifact:fork:doc");
+  }
+  assert.equal(await write("artifact:child:doc"), "artifact:fork:artifact:child:doc");
+});
+
 test("native and built-in tools share the pre-dispatch stop and steering checks", async () => {
   for (const name of ["exec", "mcp__test__read"]) {
     let lookups = 0;

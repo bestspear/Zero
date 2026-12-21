@@ -33,6 +33,12 @@ flowchart TB
 4. [内置工具注册表](../electron/agent/coreTools.ts) 统一检查停止与插队，然后分发到原生 MCP 或内置实现。工具通过 [ToolExecutionContext](../electron/agent/tools/contracts.ts) 使用会话、任务、审批及浏览器等服务。
 5. [消息组件](../src/components/timeline/) 分开渲染用户消息、流式思考、命令、工具结果和错误。[应用入口](../src/App.tsx) 按需加载设置、浏览器、侧栏和独立预览。命令面板随主界面加载，方便通过键盘立即搜索。面板渲染失败时，用户可以关闭该面板。
 
+## 会话分支
+
+右键选择「创建分支」后，[执行循环](../electron/agent/agentLoop.ts) 读取当前流式正文、工具批次中已经返回的结果和已到达的回调。[会话存储](../electron/agent/sessionStore.ts) 复制独立的主会话，保留原始目标、计划、压缩摘要、模型校准信息和带签名的历史。未完成的工具调用只在副本中标为结果未知，原会话继续执行并接收后续回调。分支不会自动发出模型请求。
+
+[前端分支逻辑](../src/store/conversationFork.ts) 为消息和产物重新分配引用，移除待审批操作。分支与原会话共用项目文件夹。保存工作区失败时撤销新增会话。相关检查见[快照单测](../tests/fork.test.mjs)、[桌面分支测试](../tests/desktop/fork.mjs)和[并发测试](../tests/desktop/concurrent.mjs)。
+
 ## 模型请求恢复
 
 [llmClient](../electron/agent/llmClient.ts) 区分网络异常、响应超时、限流、服务端临时错误和需要修改配置的错误。重试只重发当前模型请求。协议解析器收到完整的工具调用后才会将其交给执行循环。流式回复中途断开时，界面撤回本次尝试的正文和思考，保留之前的命令及其结果。用户停止或本次重试失败时，界面可以单独查看撤回的未完成正文。该片段不会写入模型历史。

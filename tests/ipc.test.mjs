@@ -48,16 +48,19 @@ test("one IPC registration follows the live agent and browser across window recr
   for (const id of ["original", "reopened"]) {
     assert.deepEqual(invoke("agent:attachRenderer"), { activeRuns: [], events: [] });
     assert.equal(invoke("agent:getConfig"), null);
+    assert.equal(invoke("agent:forkSession", "A", "B", "Fork"), null);
     assert.equal(invoke("browser:getState"), null);
     services.agentBridge = {
       getConfig: () => ({ id }),
       getContextSnapshot: (session) => ({ id, session }),
       compactSession: (session) => ({ id, session }),
+      forkSession: (...args) => ({ id, args }),
     };
     services.browserEngine = { getSnapshot: () => ({ id }) };
     assert.deepEqual(invoke("agent:getConfig"), { id });
     assert.deepEqual(invoke("agent:getContextSnapshot", "A"), { id, session: "A" });
     assert.deepEqual(invoke("agent:compactSession", "B"), { id, session: "B" });
+    assert.deepEqual(invoke("agent:forkSession", "A", "B", "Fork"), { id, args: ["A", "B", "Fork"] });
     assert.deepEqual(invoke("browser:getState"), { id });
     services.agentBridge = services.browserEngine = null;
   }

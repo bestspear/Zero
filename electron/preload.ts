@@ -47,7 +47,7 @@ const desktopApi: Desktop = {
       "getRuntimeInfo", "getConfig", "updateConfig", "upsertProvider", "deleteProvider",
       "setActiveModel", "setSessionModel", "fetchProviderModels", "listCoreTools",
       "getSkills", "deleteSkill", "getContextSnapshot", "compactSession", "listSessions",
-      "listSubagentSessions", "renameSession", "deleteSession", "attachRenderer", "listActiveRuns",
+      "listSubagentSessions", "forkSession", "renameSession", "deleteSession", "attachRenderer", "listActiveRuns",
       "listMcpServers", "upsertMcpServer", "importMcpJson", "connectMcpServer",
       "disconnectMcpServer", "removeMcpServer", "startRun", "interjectSession",
       "cancelInterjection", "cancelRun", "cancelSession", "listTasks", "cancelTask",

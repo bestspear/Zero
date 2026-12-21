@@ -63,7 +63,12 @@ export const artifactTool: CoreTool = {
     // A caller can reuse either a local id or the fully scoped id from a prior write.
     const prefix = `artifact:${encodeURIComponent(ctx.session.id)}:`;
     const key = args.id?.trim() ?? randomUUID();
-    const id = key.startsWith(prefix) ? key : prefix + key;
+    // A fork keeps the original tool transcripts. Reusing a returned document
+    // ID must update the local copy, including when forking a fork.
+    const ancestor = ctx.session.forkSources?.find(source =>
+      key.startsWith(`artifact:${encodeURIComponent(source)}:`));
+    const localKey = ancestor ? key.slice(`artifact:${encodeURIComponent(ancestor)}:`.length) : key;
+    const id = key.startsWith(prefix) ? key : prefix + localKey;
     const title = args.title.trim();
     const summary = args.summary?.trim() ?? "";
     if ([id, title, summary].some((value) => value.length > MAX_ARTIFACT_METADATA)) {

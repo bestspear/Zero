@@ -175,13 +175,9 @@ try {
       await finish("continue after summary", "compact-done");
       assert.match(JSON.stringify(received.at(-1).body), /summary-content/);
       const id = (await p.evaluate(() => window.zeroDesktop.agent.listSessions()))[0].id;
-      const row = p
-        .locator("aside")
-        .first()
-        .getByText("check native", { exact: true })
-        .first()
-        .locator("..");
-      await answerRemoval(app, () => row.getByTitle("删除", { exact: true }).dispatchEvent("click"), true);
+      const row = p.locator(`[data-conversation-id="${id}"]`);
+      await row.click({ button: "right" });
+      await answerRemoval(app, () => p.getByRole("menuitem", { name: "删除", exact: true }).click(), true);
       await eventually(
         async () =>
           !(await p.evaluate(() => window.zeroDesktop.agent.listSessions())).some((s) => s.id === id),

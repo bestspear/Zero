@@ -174,7 +174,7 @@ export interface StepItem {
 
 export type ToolCategory = "file" | "search" | "terminal" | "edit" | "mcp" | "web";
 
-export type ToolStatus = "running" | "success" | "error" | "cancelled";
+export type ToolStatus = "running" | "success" | "error" | "cancelled" | "snapshot";
 
 export interface DiffPayload {
   filePath: string;
@@ -206,6 +206,8 @@ export interface ToolCallBlock {
   input: Record<string, unknown>;
   output?: string;
   status: ToolStatus;
+  /** History copied from a fork cannot open or control the original workers. */
+  inherited?: boolean;
   startedAt?: number;
   durationMs?: number;
   diff?: DiffPayload;
@@ -315,6 +317,13 @@ export interface Conversation {
   modelId?: string;
   /** Latest execution plan / goals pinned at the bottom of this session */
   currentPlan?: StepItem[];
+}
+
+export interface ForkSessionSnapshot {
+  createdAt: number;
+  workspacePath: string;
+  /** Rendered turns still waiting to enter the source history. */
+  pendingRunIds: string[];
 }
 
 export interface SessionSummaryRecord {

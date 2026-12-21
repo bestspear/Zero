@@ -185,6 +185,8 @@ export interface AgentSessionRecord {
   id: string;
   title: string;
   role: "primary" | "subagent";
+  /** Nearest first. Used for document IDs, never for task ownership or deletion. */
+  forkSources?: string[];
   parentSessionId?: string;
   taskId?: string;
   depth: number;

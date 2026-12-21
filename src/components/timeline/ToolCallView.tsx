@@ -32,7 +32,7 @@ export const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean 
 
   const outcomes = React.useMemo(() => subagentOutcomes(block), [block]);
   const single = outcomes.length === 1 ? outcomes[0] : undefined;
-  const linkedSubagentId = single?.id;
+  const linkedSubagentId = block.inherited ? undefined : single?.id;
   const failures = outcomes.filter(item => item.status === "failed");
   const stopped = block.status === "cancelled" ||
     (outcomes.length > 0 && outcomes.every(item => item.status === "cancelled"));
@@ -112,7 +112,12 @@ export const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean 
                 </span>
               )
             )}
-            {!dispatched && (
+            {state === "snapshot" && (
+              <span className="text-[11px] text-[var(--text-secondary)]">
+                {isZh ? "分支时未完成" : "Pending at fork"}
+              </span>
+            )}
+            {!dispatched && state !== "snapshot" && (
               <span className="sr-only">
                 {state === "running" ? (isZh ? "进行中" : "Running") :
                   state === "paused" ? (isZh ? "已暂停" : "Paused") :
@@ -164,7 +169,7 @@ export const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean 
               {block.name === "wait" && item.label && <strong>{item.label} · </strong>}
               {item.error || (isZh ? "子 Agent 执行失败" : "Subagent failed")}
             </div>
-            {!single && item.id && (
+            {!block.inherited && !single && item.id && (
               <button
                 type="button"
                 onClick={() => openSubagentInSidePane(item.id)}

@@ -320,6 +320,19 @@ export class AgentBridge {
     return this.loopEngine.listActiveRuns();
   }
 
+  forkSession(sourceId: string, targetId: string, title: string) {
+    if (this.disposed || this.shuttingDown) return null;
+    const source = this.sessionStore.get(sourceId);
+    if (!source) return null;
+    const branch = this.loopEngine.forkSession(sourceId, targetId, title);
+    if (!branch) return null;
+    return {
+      createdAt: branch.createdAt,
+      workspacePath: branch.workspacePath,
+      pendingRunIds: (source.pendingInterjections ?? []).flatMap(i => i.submittedRunId ? [i.submittedRunId] : []),
+    };
+  }
+
   renameSession(conversationId: string, title: string) {
     if (!this.sessionStore.renameSession(conversationId, title)) return;
     this.usageStore.renameSession(conversationId, title);

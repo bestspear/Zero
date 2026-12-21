@@ -1,5 +1,6 @@
 import { computeCompactionTriggerTokens, MAX_CONTEXT_WINDOW_TOKENS } from "../../shared/compaction";
 import { create } from "zustand";
+import { branchTitle, forkTimeline, replyArtifactId } from "./conversationFork";
 import { resolveRootConversationId } from "./conversationActivity";
 import { callbackBlock, compactFailureOutput, hasCallback } from "./subagentOutcomes";
 import { changeComposer, composerFor, restoreInputs, restorePrompt, setQueueHold, type ComposerInput } from "./conversationInput";
@@ -282,7 +283,7 @@ function sanitizePersistedBlocks(raw: unknown, msgId: string): AssistantBlock[] 
       }
       case "tool_call": {
         const status =
-          obj.status === "success" || obj.status === "error" || obj.status === "cancelled"
+          obj.status === "success" || obj.status === "error" || obj.status === "cancelled" || obj.status === "snapshot"
             ? obj.status
             : "error";
         out.push({
@@ -309,6 +310,7 @@ function sanitizePersistedBlocks(raw: unknown, msgId: string): AssistantBlock[] 
                 ? "Interrupted"
                 : undefined,
           status,
+          ...(obj.inherited === true ? { inherited: true } : {}),
           ...(typeof obj.startedAt === "number" ? { startedAt: obj.startedAt } : {}),
           ...(typeof obj.durationMs === "number" ? { durationMs: obj.durationMs } : {}),
           ...(obj.diff && typeof obj.diff === "object" ? { diff: obj.diff as DiffPayload } : {}),
@@ -543,9 +545,7 @@ function scopedTarget(s: AppState, target: FilePreviewTarget) {
   return { ...target, workspacePath: target.workspacePath || conversation?.workspacePath || s.workspace.path };
 }
 
-export function replyArtifactId(conversationId: string, messageId: string) {
-  return `reply:${conversationId}:${messageId}`;
-}
+export { replyArtifactId };
 
 export function responseText(message: AssistantMessage) {
   return message.blocks.filter((b) => b.kind === "text").map((b) => b.content).join("\n\n");
@@ -1207,6 +1207,11 @@ function flushPersistNow(state: AppState) {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
+  const failed = !writeWorkspace(state);
+  if (failed !== state.workspaceSaveFailed) useAppStore.setState({ workspaceSaveFailed: failed });
+}
+
+function writeWorkspace(state: AppState, allowLogTrimming = true): boolean {
   const writeWithLimits = (maxToolOut: number, keepDiffs: boolean) => {
     const cleanDrafts: Record<string, ComposerInput> = {};
     for (const [cid, draft] of Object.entries(state.draftsByConversation)) {
@@ -1241,17 +1246,15 @@ function flushPersistNow(state: AppState) {
 
   // Keep the prior snapshot intact if even the compact form exceeds quota.
   // Never truncate a saved document or silently report that it was saved.
-  let failed = true;
-  for (const limit of [8000, 1200, 200]) {
+  for (const limit of allowLogTrimming ? [8000, 1200, 200] : [8000]) {
     try {
       writeWithLimits(limit, limit === 8000);
-      failed = false;
-      break;
+      return true;
     } catch {
       // Retry with smaller tool logs, then surface a recoverable warning.
     }
   }
-  if (failed !== state.workspaceSaveFailed) useAppStore.setState({ workspaceSaveFailed: failed });
+  return false;
 }
 
 function schedulePersist(state: AppState) {
@@ -1447,6 +1450,7 @@ interface AppState {
 
   // Conversation Actions
   createConversation: (projectId?: string) => string;
+  forkConversation: (id: string) => Promise<string>;
   selectConversation: (id: string) => void;
   renameConversation: (id: string, title: string) => void;
   togglePinConversation: (id: string) => void;
@@ -2643,6 +2647,58 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (pathChanged) {
       void get().loadDir("");
     }
+    return id;
+  },
+
+  forkConversation: async (sourceId) => {
+    const initial = get();
+    const zh = initial.locale === "zh-CN";
+    const missing = zh
+      ? "原会话的上下文已不可用，无法创建完整分支。"
+      : "The original context is unavailable. A complete fork could not be created.";
+    const saveError = zh
+      ? "无法保存分支，请检查本地存储空间后重试。"
+      : "Could not save the fork. Check local storage and try again.";
+    const original = initial.conversations.find(c => c.id === sourceId);
+    if (!original) throw new Error(missing);
+    const id = makeId("conv");
+    const title = branchTitle(original, initial.conversations, zh);
+    const snapshot = await agentDesktopBridge.forkSession(sourceId, id, title)
+      .catch(() => { throw new Error(saveError); });
+
+    try {
+      // Read after the IPC checkpoint so already emitted deltas are included.
+      const state = get();
+      const source = state.conversations.find(c => c.id === sourceId);
+      if (!source || (!snapshot && (source.messages.length || source.status !== "idle"))) {
+        throw new Error(missing);
+      }
+      // A brand new chat has no main-process record until the first send.
+      const { branch, copies } = forkTimeline(source, state.artifacts, id, title, snapshot ?? {
+        createdAt: Date.now(), workspacePath: source.workspacePath, pendingRunIds: [],
+      });
+      const diffs = state.diffsByConversation[sourceId];
+      const changes = {
+        ...changeComposer(state, { mode: composerFor(state, sourceId).mode }, id),
+        conversations: [branch, ...state.conversations],
+        projects: state.projects.map(p => p.id === source.projectId ? { ...p, collapsed: false } : p),
+        artifacts: Object.keys(copies).length ? { ...state.artifacts, ...copies } : state.artifacts,
+        diffsByConversation: diffs
+          ? { ...state.diffsByConversation, [id]: structuredClone(diffs) }
+          : state.diffsByConversation,
+        workspaceSaveFailed: false,
+      };
+      // Never drop logs and diffs from other chats to make a new copy fit.
+      const candidate = { ...state, ...changes, activeConversationId: id, activeProjectId: source.projectId };
+      if (!writeWorkspace(candidate, false)) {
+        throw new Error(saveError);
+      }
+      set(changes);
+    } catch (error) {
+      if (snapshot) await agentDesktopBridge.deleteSession(id).catch(() => {});
+      throw error;
+    }
+    get().selectConversation(id);
     return id;
   },
 

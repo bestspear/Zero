@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -16,7 +16,9 @@ import {
   Settings,
   Sun,
   Trash2,
+  X,
 } from "lucide-react";
+import { ConversationMenu, type ConversationMenuAnchor } from "./ConversationMenu";
 import type { Messages } from "../i18n/translations";
 import { isMacDesktop } from "../services/desktopBridge";
 import { backgroundActivity } from "../store/conversationActivity";
@@ -84,6 +86,7 @@ export const Sidebar: React.FC = () => {
   const subagentsById = useAppStore((s) => s.subagentsById);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const createConversation = useAppStore((s) => s.createConversation);
+  const forkConversation = useAppStore((s) => s.forkConversation);
   const selectConversation = useAppStore((s) => s.selectConversation);
   const renameConversation = useAppStore((s) => s.renameConversation);
   const togglePinConversation = useAppStore((s) => s.togglePinConversation);
@@ -93,6 +96,11 @@ export const Sidebar: React.FC = () => {
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
+  const [menu, setMenu] = useState<ConversationMenuAnchor | null>(null);
+  const dismissMenu = useCallback(() => setMenu(null), []);
+  const menuTarget = menu && conversations.find(c => c.id === menu.id);
+  const [forking, setForking] = useState(false);
+  const [forkError, setForkError] = useState("");
   const activity = useMemo(
     () => backgroundActivity(runningTasks, subagentsById),
     [runningTasks, subagentsById]
@@ -139,6 +147,23 @@ export const Sidebar: React.FC = () => {
     setEditingId(null);
   };
 
+  const createBranch = async (id: string) => {
+    if (forking) return;
+    setForking(true);
+    setForkError("");
+    try {
+      await forkConversation(id);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message.trim() : "";
+      const fallback = locale === "zh-CN"
+        ? "创建分支失败，请稍后重试。"
+        : "Could not fork this conversation. Try again in a moment.";
+      setForkError(detail && !detail.startsWith("Error invoking remote method") ? detail : fallback);
+    } finally {
+      setForking(false);
+    }
+  };
+
   const confirmRemoval = async (target: Project | Conversation) => {
     const zh = locale === "zh-CN";
     const isProject = "path" in target;
@@ -160,17 +185,43 @@ export const Sidebar: React.FC = () => {
   const renderConversationRow = (conv: Conversation, indented: boolean) => {
     const isActive = conv.id === activeConversationId;
     const isEditing = editingId === conv.id;
+    const menuOpen = menuTarget?.id === conv.id;
     const waitingApproval = conv.status === "waiting_approval" || activity.waitingApproval.has(conv.id);
     const isSessionRunning = conv.status === "running" || activity.running.has(conv.id);
 
     return (
       <div
         key={conv.id}
+        data-conversation-id={conv.id}
+        tabIndex={isEditing ? -1 : 0}
+        role="group"
+        aria-label={conv.title}
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        onContextMenu={event => {
+          if (isEditing) return; // Preserve the native edit menu while renaming.
+          event.preventDefault();
+          setMenu({ id: conv.id, x: event.clientX, y: event.clientY, row: event.currentTarget });
+        }}
+        onKeyDown={event => {
+          if (isEditing || event.target !== event.currentTarget) return;
+          if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+            event.preventDefault();
+            const row = event.currentTarget;
+            const rect = row.getBoundingClientRect();
+            setMenu({ id: conv.id, x: rect.left + 16, y: rect.bottom, row });
+          } else if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            selectConversation(conv.id);
+          }
+        }}
         onClick={() => !isEditing && selectConversation(conv.id)}
-        onDoubleClick={() => startRename(conv)}
-        className={`group relative flex cursor-pointer items-center gap-2 rounded-lg py-1.5 pr-2 text-[13px] transition-colors ${
+        onDoubleClick={event => {
+          if (!isEditing && !(event.target as Element).closest("button")) startRename(conv);
+        }}
+        className={`group relative flex cursor-pointer items-center gap-2 rounded-lg py-1.5 pr-2 text-[13px] transition-colors focus-visible:outline-1 focus-visible:outline-[var(--border-focus)] ${
           indented ? "pl-7" : "pl-2.5"
-        } ${
+        } ${menuOpen ? "ring-1 ring-inset ring-[var(--border-focus)]" : ""} ${
           isActive
             ? "bg-[var(--bg-active)] text-[var(--text-primary)] font-medium"
             : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -228,17 +279,6 @@ export const Sidebar: React.FC = () => {
                 className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
               >
                 <Pencil className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                title={t.sidebar.delete}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void confirmRemoval(conv);
-                }}
-                className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
-              >
-                <Trash2 className="h-3 w-3" />
               </button>
             </div>
           </>
@@ -405,7 +445,7 @@ export const Sidebar: React.FC = () => {
       </div>
 
       {/* Scrollable Pinned + Projects Hierarchy */}
-      <div className="flex-1 overflow-y-auto px-2 pb-3">
+      <div className="flex-1 overflow-y-auto px-2 pb-3" onScroll={menu ? dismissMenu : undefined}>
         {pinnedConversations.length > 0 && (
           <div className="mb-4">
             <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
@@ -435,6 +475,27 @@ export const Sidebar: React.FC = () => {
           <div>{projects.map(renderProjectGroup)}</div>
         </div>
       </div>
+
+      {menu && menuTarget && (
+        <ConversationMenu
+          anchor={menu}
+          pinned={menuTarget.pinned}
+          forking={forking}
+          dismiss={dismissMenu}
+          onFork={() => void createBranch(menuTarget.id)}
+          onPin={() => togglePinConversation(menuTarget.id)}
+          onRename={() => startRename(menuTarget)}
+          onDelete={() => void confirmRemoval(menuTarget)}
+        />
+      )}
+      {forkError && (
+        <div role="alert" className="mx-2 mb-2 flex items-start gap-1 rounded-lg bg-rose-500/10 p-2 text-[12px] text-rose-700 dark:text-rose-300">
+          <span className="max-h-24 min-w-0 flex-1 overflow-y-auto [overflow-wrap:anywhere]">{forkError}</span>
+          <button type="button" aria-label={t.common.close} onClick={() => setForkError("")} className="rounded p-0.5 hover:bg-rose-500/10">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Minimal Bottom Footer */}
       <div className="shrink-0 border-t border-[var(--border-subtle)] px-2 py-2">

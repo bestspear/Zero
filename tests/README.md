@@ -4,7 +4,7 @@
 
 | 命令 | 覆盖范围 |
 | --- | --- |
-| `npm test` | 主进程类型检查、Node 测试、前端类型检查、生产构建、二十二组 Electron 桌面测试 |
+| `npm test` | 主进程类型检查、Node 测试、前端类型检查、生产构建、二十三组 Electron 桌面测试 |
 | `npm run test:contracts` | 检查模块依赖边界、桌面通信配对、工具定义顺序和上下文压缩行为 |
 | `npm run test:unit` | 队列与会话、运行时、活动面板、供应商协议、MCP |
 | `npm run test:desktop` | 构建并从设置页开始操作真实 Electron 窗口，模型响应由本机测试服务控制 |
@@ -35,7 +35,8 @@
 | `desktop/network.mjs` | 本地服务停机与重启、流式中断、网络恢复、切换模型、限流时刷新、手动重连、停止、重试耗尽、恢复规划模式及队列。设置 `ZERO_NETWORK_SHOTS` 可保存截图。 |
 | `desktop/providers.mjs` | 拉取模型期间修改地址、关闭设置、删除供应商、保留手动模型与默认项 |
 | `desktop/settings.mjs` | 首次配置、默认模型、模型重名和异常模型列表、四种协议的本机请求与重启、约束清空、偏好、MCP 和技能保存失败 |
-| `desktop/organization.mjs` | 项目路径校验、重命名、原生删除确认的取消和确认、异地启动后的文件与工具目录、损坏的历史路径 |
+| `desktop/organization.mjs` | 项目路径校验、会话右键菜单、键盘导航、重命名、原生删除确认的取消和确认、异地启动后的文件与工具目录、损坏的历史路径 |
+| `desktop/fork.mjs` | 流式输出与审批期间创建分支，核对模型请求、压缩摘要、队列隔离、产物更新、重启与删除原会话，模拟写满和上下文缺失。设置 `ZERO_FORK_SHOTS` 可保存菜单截图。 |
 | `desktop/interactions.mjs` | 规划、快速、自动模式，插队与排队时的模式，斜杠命令、代码块与消息复制失败重试、长历史导航 |
 | `desktop/composer-layout.mjs` | 输入框工具栏在窗口缩放、拖动侧栏、中英文切换和长模型名下的对齐与点击范围，最小窗口的图标菜单、排队、插队、停止和继续。设置 `ZERO_COMPOSER_SHOTS` 可保存截图。 |
 | `desktop/timeline.mjs` | 回复起始、思考展开、减少动态效果、实际命令输出、明暗主题与窄窗口。设置 `ZERO_TIMELINE_SHOTS` 可保存截图。 |

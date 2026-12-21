@@ -31,6 +31,7 @@ import type {
   ContextBreakdown,
   ImageAttachmentRef,
   LlmResponse,
+  MiddleMessage,
   PlanStep,
   ResolvedLlmConfig,
   UsageRole,
@@ -352,6 +353,8 @@ export class AgentLoopEngine {
     callbackWakeup: boolean;
     absorbedInputs: Set<string>;
     nextStep: number;
+    partialReply?: () => string;
+    batchResults?: Map<string, Extract<MiddleMessage, { role: "tool" }>>;
   }>();
   private shuttingDown = false;
 
@@ -606,6 +609,19 @@ export class AgentLoopEngine {
         durationMs: tk.durationMs,
         subagentSessionId: tk.subagentSessionId,
       }));
+  }
+
+  forkSession(sourceId: string, targetId: string, title: string) {
+    // Read the active attempt without stopping, draining or persisting the source.
+    const run = this.runs.get(sourceId);
+    const callbacks = this.sessionStore.get(sourceId)?.pendingCallbacks;
+    return this.sessionStore.forkSession(sourceId, targetId, title, {
+      // Already visible results can arrive between two provider attempts.
+      // Include the result once as history, without a second wakeup.
+      callbackText: callbacks?.length ? formatCallbacksForContext(callbacks) : undefined,
+      partialText: run?.partialReply?.(),
+      toolResults: run?.batchResults && [...run.batchResults.values()],
+    });
   }
 
   getContextSnapshot(conversationId: string): ContextBreakdown | null {
@@ -2225,6 +2241,7 @@ export class AgentLoopEngine {
           });
         };
         let sentToProvider = false;
+        run.partialReply = () => partialText;
         signal.addEventListener("abort", savePartialText, { once: true });
         try {
           const hydrate = () => hydrateMultimodalMessages(
@@ -2569,6 +2586,7 @@ export class AgentLoopEngine {
             compiled = compileStep();
           }
         } finally {
+          run.partialReply = undefined;
           signal.removeEventListener("abort", savePartialText);
         }
       }
@@ -2837,6 +2855,11 @@ export class AgentLoopEngine {
           onOutputDelta: emitToUi
             ? (liveOutput: string) => {
                 if (ctrl.signal.aborted) return;
+                run.batchResults?.set(tc.id, {
+                  role: "tool", toolCallId: tc.id, toolName: tc.name, status: "error",
+                  content: liveOutput + "\n[Partial output at fork. Check the original session before repeating this action.]",
+                  timestamp: Date.now(),
+                });
                 hooks.emit({
                   ...currentBase(),
                   type: "tool_output_delta",
@@ -2960,27 +2983,37 @@ export class AgentLoopEngine {
             }
           }
 
+          // Keep already finished siblings visible to a fork while Promise.all
+          // is waiting. The original still commits in provider call order.
+          const finished = new Map<string, Extract<MiddleMessage, { role: "tool" }>>();
+          run.batchResults = finished;
+          const execute = async (call: (typeof batch.items)[number]) => {
+            const { tc, execResult } = await runOneTool(call);
+            const message = {
+              role: "tool", toolCallId: tc.id, toolName: tc.name,
+              status: execResult.ok ? "success" : "error",
+              content: execResult.output || "(empty output)",
+              timestamp: Date.now(),
+            } as const;
+            finished.set(tc.id, message);
+            return { message, execResult };
+          };
           const results = batch.parallel && batch.items.length > 1
-            ? await Promise.all(batch.items.map((tc) => runOneTool(tc)))
-            : [await runOneTool(batch.items[0])];
+            ? await Promise.all(batch.items.map(execute))
+            : [await execute(batch.items[0])];
+          run.batchResults = undefined;
 
           if (ctrl.signal.aborted) break;
           if (!this.isLatestRunForSession(session.id, ctrl)) break;
 
-          for (const { tc, execResult } of results) {
+          for (const { message, execResult } of results) {
             if ("subagentFailed" in execResult && execResult.subagentFailed) failedBatch = true;
-            session.middleMessages.push({
-              role: "tool",
-              toolCallId: tc.id,
-              toolName: tc.name,
-              status: execResult.ok ? "success" : "error",
-              content: execResult.output || "(empty output)",
-              timestamp: Date.now(),
-            });
+            session.middleMessages.push(message);
           }
           this.sessionStore.update(session);
         }
       } finally {
+        run.batchResults = undefined;
         // CRITICAL: Even if the user clicked Stop mid-batch, process is shutting down, or a tool
         // threw an exception, NEVER leave `response.toolCalls` with missing `role: "tool"` replies!
         if (this.isLatestRunForSession(session.id, ctrl)) {
