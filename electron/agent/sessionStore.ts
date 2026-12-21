@@ -90,9 +90,32 @@ function normalizeRawMiddleMessages(raw: unknown): {
     if (m.role === "user") {
       const content = typeof m.content === "string" ? m.content : m.content == null ? "" : String(m.content);
       if (content !== m.content) changed = true;
+      let images: Array<{ path: string; name: string; mimeType: string }> | undefined;
+      if (Array.isArray(m.images)) {
+        const cleanImgs: Array<{ path: string; name: string; mimeType: string }> = [];
+        for (const rawImg of m.images) {
+          if (!rawImg || typeof rawImg !== "object") continue;
+          const imgObj = rawImg as Record<string, unknown>;
+          if (typeof imgObj.path === "string" && imgObj.path.trim()) {
+            cleanImgs.push({
+              path: imgObj.path.trim(),
+              name:
+                typeof imgObj.name === "string" && imgObj.name.trim()
+                  ? imgObj.name.trim()
+                  : path.basename(imgObj.path.trim()),
+              mimeType:
+                typeof imgObj.mimeType === "string" && imgObj.mimeType.trim()
+                  ? imgObj.mimeType.trim()
+                  : "image/png",
+            });
+          }
+        }
+        if (cleanImgs.length > 0) images = cleanImgs;
+      }
       cleaned.push({
         role: "user",
         content,
+        ...(images ? { images } : {}),
         timestamp: ts,
         ...(m.synthetic === true ? { synthetic: true } : {}),
       });
@@ -220,7 +243,21 @@ function normalizePendingInterjections(raw: unknown): {
     }
     const obj = entry as Record<string, unknown>;
     const prompt = typeof obj.prompt === "string" ? obj.prompt.trim() : "";
-    if (!prompt) {
+    const attachments = Array.isArray(obj.attachments)
+      ? obj.attachments
+          .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === "object"))
+          .map((a) => ({
+            id: typeof a.id === "string" ? a.id : undefined,
+            name: typeof a.name === "string" ? a.name : String(a.path || "file"),
+            path: typeof a.path === "string" ? a.path : "",
+            kind: typeof a.kind === "string" ? a.kind : "file",
+            ...(typeof a.mimeType === "string" && a.mimeType.trim()
+              ? { mimeType: a.mimeType.trim() }
+              : {}),
+          }))
+          .filter((a) => Boolean(a.path))
+      : undefined;
+    if (!prompt && (!attachments || attachments.length === 0)) {
       changed = true;
       continue;
     }
@@ -230,17 +267,6 @@ function normalizePendingInterjections(raw: unknown): {
         : `intj-mig-${Date.now().toString(36)}-${items.length}`;
     const createdAt =
       typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : Date.now();
-    const attachments = Array.isArray(obj.attachments)
-      ? obj.attachments
-          .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === "object"))
-          .map((a) => ({
-            id: typeof a.id === "string" ? a.id : undefined,
-            name: typeof a.name === "string" ? a.name : String(a.path || "file"),
-            path: typeof a.path === "string" ? a.path : "",
-            kind: typeof a.kind === "string" ? a.kind : "file",
-          }))
-          .filter((a) => Boolean(a.path))
-      : undefined;
     items.push({ id, prompt, ...(attachments && attachments.length > 0 ? { attachments } : {}), createdAt });
   }
   return { items, changed };
@@ -368,6 +394,19 @@ export class SessionStore {
               typeof item.compactionCount === "number" && Number.isFinite(item.compactionCount)
                 ? Math.max(0, item.compactionCount)
                 : 0,
+            ...(typeof item.lastMeasuredPromptTokens === "number" &&
+            Number.isFinite(item.lastMeasuredPromptTokens) &&
+            item.lastMeasuredPromptTokens > 0
+              ? { lastMeasuredPromptTokens: Math.round(item.lastMeasuredPromptTokens) }
+              : {}),
+            ...(typeof item.lastMeasuredEstimatedTokens === "number" &&
+            Number.isFinite(item.lastMeasuredEstimatedTokens) &&
+            item.lastMeasuredEstimatedTokens > 0
+              ? { lastMeasuredEstimatedTokens: Math.round(item.lastMeasuredEstimatedTokens) }
+              : {}),
+            ...(typeof item.lastMeasuredModel === "string" && item.lastMeasuredModel.trim()
+              ? { lastMeasuredModel: item.lastMeasuredModel.trim() }
+              : {}),
             middleMessages: messages,
             pendingCallbacks: Array.isArray(item.pendingCallbacks) ? item.pendingCallbacks : [],
             pendingInterjections,
@@ -441,7 +480,30 @@ export class SessionStore {
       }
     }
 
-    return [...keptPrimary, ...keptSubagents].sort((a, b) => b.updatedAt - a.updatedAt);
+    return [...keptPrimary, ...keptSubagents]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map((s) => {
+        // Guarantee raw image base64 is NEVER serialized to sessions.json
+        const hasBase64 = s.middleMessages.some(
+          (m) => m.role === "user" && m.images?.some((img) => Boolean(img.base64))
+        );
+        if (!hasBase64) return s;
+        return {
+          ...s,
+          middleMessages: s.middleMessages.map((m) =>
+            m.role === "user" && m.images
+              ? {
+                  ...m,
+                  images: m.images.map(({ path: p, name, mimeType }) => ({
+                    path: p,
+                    name,
+                    mimeType,
+                  })),
+                }
+              : m
+          ),
+        };
+      });
   }
 
   private persist() {

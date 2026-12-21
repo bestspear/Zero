@@ -33,10 +33,15 @@ export function changeComposer(
 export function restorePrompt(state: InputState, id: string, item: QueuedPromptItem) {
   const draft = composerFor(state, id);
   const paths = new Set(draft.attachments.map((a) => a.path));
+  const nextText = draft.text.trim()
+    ? item.prompt.trim()
+      ? draft.text + "\n" + item.prompt
+      : draft.text
+    : item.prompt;
   return changeComposer(
     state,
     {
-      text: draft.text.trim() ? draft.text + "\n" + item.prompt : item.prompt,
+      text: nextText,
       attachments: [...draft.attachments, ...item.attachments.filter((a) => !paths.has(a.path))],
       mode: draft.text.trim() ? draft.mode : (item.mode ?? draft.mode),
     },
@@ -75,15 +80,16 @@ export function restoreInputs(
         typeof item.id !== "string" ||
         !item.id ||
         seen.has(item.id) ||
-        typeof item.prompt !== "string" ||
-        !item.prompt.trim()
+        typeof item.prompt !== "string"
       )
         continue;
+      const cleanAttachments = sanitizeAttachments(item.attachments);
+      if (!item.prompt.trim() && cleanAttachments.length === 0) continue;
       seen.add(item.id);
       (queuedMessagesByConversation[id] ??= []).push({
         id: item.id,
         prompt: item.prompt,
-        attachments: sanitizeAttachments(item.attachments),
+        attachments: cleanAttachments,
         createdAt: Number.isFinite(item.createdAt) ? item.createdAt : Date.now(),
         mode: mode(item.mode),
         ...(item.held === true ? { held: true } : {}),

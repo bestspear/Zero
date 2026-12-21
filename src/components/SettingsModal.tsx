@@ -23,7 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { isDesktopRuntime } from "../services/desktopBridge";
-import { useAppStore, useI18n } from "../store/useAppStore";
+import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
 import type {
   ConfiguredModel,
   LlmProvider,
@@ -120,7 +120,10 @@ export const SettingsModal: React.FC = () => {
   const setDensity = useAppStore((s) => s.setDensity);
 
   const agentConfig = useAppStore((s) => s.agentConfig);
+  const conversations = useAppStore((s) => s.conversations);
+  const activeConversationId = useAppStore((s) => s.activeConversationId);
   const updateAgentConfig = useAppStore((s) => s.updateAgentConfig);
+  const setModelContextWindow = useAppStore((s) => s.setModelContextWindow);
   const upsertProvider = useAppStore((s) => s.upsertProvider);
   const deleteProvider = useAppStore((s) => s.deleteProvider);
   const setActiveModel = useAppStore((s) => s.setActiveModel);
@@ -172,12 +175,22 @@ export const SettingsModal: React.FC = () => {
   const [contextWindowTokens, setContextWindowTokens] = useState(200_000);
   const [contextWindowDraft, setContextWindowDraft] = useState("200000");
   const [compactionThreshold, setCompactionThreshold] = useState(0.78);
+  const [compactionTriggerDraft, setCompactionTriggerDraft] = useState("156000");
   const [maxOutputTokens, setMaxOutputTokens] = useState(4096);
   const [maxOutputDraft, setMaxOutputDraft] = useState("4096");
   const [autoApprove, setAutoApprove] = useState(true);
   const [fullAccess, setFullAccess] = useState(true);
   const [constraintsText, setConstraintsText] = useState("");
   const [ctxSaved, setCtxSaved] = useState(false);
+  const ctxSavedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sliderSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (ctxSavedTimerRef.current) clearTimeout(ctxSavedTimerRef.current);
+      if (sliderSaveTimerRef.current) clearTimeout(sliderSaveTimerRef.current);
+    };
+  }, []);
 
   const [expandedSkillId, setExpandedSkillId] = useState<string | null>(null);
   const fetchSeqRef = useRef(0);
@@ -199,6 +212,9 @@ export const SettingsModal: React.FC = () => {
     setContextWindowTokens(agentConfig.contextWindowTokens);
     setContextWindowDraft(String(agentConfig.contextWindowTokens));
     setCompactionThreshold(agentConfig.compactionThreshold);
+    setCompactionTriggerDraft(
+      String(Math.max(1024, Math.round(agentConfig.contextWindowTokens * agentConfig.compactionThreshold)))
+    );
     setMaxOutputTokens(agentConfig.maxOutputTokens);
     setMaxOutputDraft(String(agentConfig.maxOutputTokens));
     setAutoApprove(agentConfig.autoApprove ?? true);
@@ -439,6 +455,65 @@ export const SettingsModal: React.FC = () => {
     }
   };
 
+  const flashCtxSaved = () => {
+    setCtxSaved(true);
+    if (ctxSavedTimerRef.current) clearTimeout(ctxSavedTimerRef.current);
+    ctxSavedTimerRef.current = setTimeout(() => setCtxSaved(false), 1500);
+  };
+
+  const persistContextPatch = async (patch: {
+    contextWindowTokens?: number;
+    compactionThreshold?: number;
+    maxOutputTokens?: number;
+    autoApprove?: boolean;
+    fullAccess?: boolean;
+    hardConstraints?: string[];
+  }) => {
+    await updateAgentConfig(patch);
+    flashCtxSaved();
+  };
+
+  const commitContextWindow = async (rawVal: number) => {
+    const clamped = Math.min(
+      MAX_CONTEXT_TOKENS,
+      Math.max(4096, Number.isFinite(rawVal) && rawVal > 0 ? Math.round(rawVal) : contextWindowTokens || 200_000)
+    );
+    const nextTrigger = Math.max(1024, Math.round(clamped * compactionThreshold));
+    setContextWindowTokens(clamped);
+    setContextWindowDraft(String(clamped));
+    setCompactionTriggerDraft(String(nextTrigger));
+    await persistContextPatch({ contextWindowTokens: clamped, compactionThreshold });
+  };
+
+  const commitCompactionRatio = async (rawRatio: number) => {
+    const clampedRatio = Math.max(
+      0.1,
+      Math.min(0.98, Number.isFinite(rawRatio) ? rawRatio : compactionThreshold || 0.78)
+    );
+    const nextTrigger = Math.max(1024, Math.round(contextWindowTokens * clampedRatio));
+    setCompactionThreshold(clampedRatio);
+    setCompactionTriggerDraft(String(nextTrigger));
+    await persistContextPatch({ compactionThreshold: clampedRatio });
+  };
+
+  const commitCompactionTriggerTokens = async (rawTokens: number) => {
+    const minTrigger = Math.max(1024, Math.round(contextWindowTokens * 0.1));
+    const maxTrigger = Math.max(minTrigger, Math.round(contextWindowTokens * 0.98));
+    const clampedTokens = Math.min(
+      maxTrigger,
+      Math.max(
+        minTrigger,
+        Number.isFinite(rawTokens) && rawTokens > 0
+          ? Math.round(rawTokens)
+          : Math.round(contextWindowTokens * compactionThreshold)
+      )
+    );
+    const derivedRatio = Math.max(0.1, Math.min(0.98, clampedTokens / contextWindowTokens));
+    setCompactionThreshold(derivedRatio);
+    setCompactionTriggerDraft(String(clampedTokens));
+    await persistContextPatch({ compactionThreshold: derivedRatio });
+  };
+
   const handleSaveContextSettings = async () => {
     const hardConstraints = constraintsText
       .split("\n")
@@ -449,6 +524,10 @@ export const SettingsModal: React.FC = () => {
       MAX_CONTEXT_TOKENS,
       Math.max(4096, Number.isFinite(parsedCtx) && parsedCtx > 0 ? Math.round(parsedCtx) : contextWindowTokens || 200_000)
     );
+    const clampedThreshold = Math.max(
+      0.1,
+      Math.min(0.98, Number.isFinite(Number(compactionThreshold)) ? Number(compactionThreshold) : 0.78)
+    );
     const parsedMaxOut = Number(maxOutputDraft);
     const clampedMaxOut = Math.min(
       65536,
@@ -456,18 +535,18 @@ export const SettingsModal: React.FC = () => {
     );
     setContextWindowTokens(clampedCtx);
     setContextWindowDraft(String(clampedCtx));
+    setCompactionThreshold(clampedThreshold);
+    setCompactionTriggerDraft(String(Math.max(1024, Math.round(clampedCtx * clampedThreshold))));
     setMaxOutputTokens(clampedMaxOut);
     setMaxOutputDraft(String(clampedMaxOut));
-    await updateAgentConfig({
+    await persistContextPatch({
       contextWindowTokens: clampedCtx,
-      compactionThreshold: Number(compactionThreshold) || 0.78,
+      compactionThreshold: clampedThreshold,
       maxOutputTokens: clampedMaxOut,
       autoApprove,
       fullAccess,
       hardConstraints,
     });
-    setCtxSaved(true);
-    setTimeout(() => setCtxSaved(false), 1500);
   };
 
   const handleImportMcpJson = async () => {
@@ -1058,7 +1137,27 @@ export const SettingsModal: React.FC = () => {
           )}
 
           {/* TAB 2: Context Window, Compaction & Hard Constraints */}
-          {tab === "context" && (
+          {tab === "context" && (() => {
+            const activeConv = conversations.find((c) => c.id === activeConversationId);
+            const activeResolved = resolveConversationModel(activeConv, agentConfig);
+            const effectiveActiveWindow =
+              activeResolved?.contextWindowTokens || contextWindowTokens;
+            const effectiveActiveTrigger = Math.max(
+              1024,
+              Math.round(effectiveActiveWindow * compactionThreshold)
+            );
+            const customModelOverrides = providers.flatMap((p) =>
+              p.models
+                .filter((m) => typeof m.contextWindowTokens === "number")
+                .map((m) => ({
+                  providerId: p.id,
+                  providerName: p.name,
+                  modelId: m.id,
+                  contextWindowTokens: m.contextWindowTokens!,
+                }))
+            );
+
+            return (
             <div className="flex-1 space-y-5 overflow-y-auto p-5 text-[13px]">
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] p-3.5">
                 <div className="flex items-center justify-between gap-2">
@@ -1076,17 +1175,21 @@ export const SettingsModal: React.FC = () => {
                       setContextWindowDraft(raw);
                       const val = Number(raw);
                       if (raw.trim() !== "" && Number.isFinite(val) && val > 0) {
-                        setContextWindowTokens(Math.min(MAX_CONTEXT_TOKENS, Math.round(val)));
+                        const clamped = Math.min(MAX_CONTEXT_TOKENS, Math.round(val));
+                        setContextWindowTokens(clamped);
+                        setCompactionTriggerDraft(
+                          String(Math.max(1024, Math.round(clamped * compactionThreshold)))
+                        );
                       }
                     }}
                     onBlur={() => {
-                      const val = Number(contextWindowDraft);
-                      const clamped = Math.min(
-                        MAX_CONTEXT_TOKENS,
-                        Math.max(4096, Number.isFinite(val) && val > 0 ? Math.round(val) : 200_000)
-                      );
-                      setContextWindowTokens(clamped);
-                      setContextWindowDraft(String(clamped));
+                      void commitContextWindow(Number(contextWindowDraft));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void commitContextWindow(Number(contextWindowDraft));
+                      }
                     }}
                     className="w-28 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-right font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
                   />
@@ -1098,8 +1201,7 @@ export const SettingsModal: React.FC = () => {
                       key={preset}
                       type="button"
                       onClick={() => {
-                        setContextWindowTokens(preset);
-                        setContextWindowDraft(String(preset));
+                        void commitContextWindow(preset);
                       }}
                       className={`rounded-md px-2 py-0.5 font-mono text-[11px] transition ${
                         contextWindowTokens === preset
@@ -1112,23 +1214,133 @@ export const SettingsModal: React.FC = () => {
                   ))}
                 </div>
 
-                <div className="mt-3 flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
-                  <span>
-                    {isZh ? "自动压缩触发阈值" : "Auto-compaction threshold"}:{" "}
-                    <strong className="font-mono text-[var(--text-primary)]">
-                      {Math.round(compactionThreshold * 100)}%
-                    </strong>{" "}
-                    ({Math.round(contextWindowTokens * compactionThreshold).toLocaleString()} tokens)
-                  </span>
-                  <input
-                    type="range"
-                    min={0.5}
-                    max={0.9}
-                    step={0.02}
-                    value={compactionThreshold}
-                    onChange={(e) => setCompactionThreshold(Number(e.target.value))}
-                    className="w-28 accent-[var(--text-primary)]"
-                  />
+                <div className="mt-3 space-y-2 border-t border-[var(--border-subtle)] pt-3 text-[12px] text-[var(--text-secondary)]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>
+                      {isZh ? "自动压缩触发比例" : "Auto-compaction ratio"}:{" "}
+                      <strong className="font-mono text-[var(--text-primary)]">
+                        {Number((compactionThreshold * 100).toFixed(1))}%
+                      </strong>
+                    </span>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={0.98}
+                      step={0.01}
+                      value={compactionThreshold}
+                      onChange={(e) => {
+                        const nextRatio = Number(e.target.value);
+                        setCompactionThreshold(nextRatio);
+                        setCompactionTriggerDraft(
+                          String(Math.max(1024, Math.round(contextWindowTokens * nextRatio)))
+                        );
+                        if (sliderSaveTimerRef.current) clearTimeout(sliderSaveTimerRef.current);
+                        sliderSaveTimerRef.current = setTimeout(() => {
+                          sliderSaveTimerRef.current = null;
+                          void persistContextPatch({ compactionThreshold: nextRatio });
+                        }, 120);
+                      }}
+                      onBlur={(e) => {
+                        if (sliderSaveTimerRef.current) {
+                          clearTimeout(sliderSaveTimerRef.current);
+                          sliderSaveTimerRef.current = null;
+                        }
+                        void commitCompactionRatio(Number(e.target.value));
+                      }}
+                      className="w-36 accent-[var(--text-primary)]"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span>
+                      {isZh ? "压缩触发大小（Tokens）" : "Compaction trigger size (Tokens)"}
+                    </span>
+                    <input
+                      type="number"
+                      min={Math.max(1024, Math.round(contextWindowTokens * 0.1))}
+                      max={Math.round(contextWindowTokens * 0.98)}
+                      step={1000}
+                      value={compactionTriggerDraft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setCompactionTriggerDraft(raw);
+                        const val = Number(raw);
+                        if (raw.trim() !== "" && Number.isFinite(val) && val > 0) {
+                          const ratio = Math.max(0.1, Math.min(0.98, val / contextWindowTokens));
+                          setCompactionThreshold(ratio);
+                        }
+                      }}
+                      onBlur={() => {
+                        void commitCompactionTriggerTokens(Number(compactionTriggerDraft));
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void commitCompactionTriggerTokens(Number(compactionTriggerDraft));
+                        }
+                      }}
+                      className="w-28 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-right font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
+                    />
+                  </div>
+
+                  {activeResolved && (
+                    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-2.5 py-1.5 text-[11.5px] text-[var(--text-secondary)]">
+                      {isZh ? "当前会话生效配置：" : "Active session effective: "}
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {activeResolved.modelId}
+                      </span>{" "}
+                      ·{" "}
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {formatCtxLabel(effectiveActiveWindow)}
+                      </span>
+                      <span className="text-[var(--text-muted)]">
+                        {activeResolved.contextWindowTokens
+                          ? isZh
+                            ? "（单模型覆盖）"
+                            : " (per-model)"
+                          : isZh
+                            ? "（跟随默认）"
+                            : " (default)"}
+                      </span>{" "}
+                      →{" "}
+                      <strong className="font-mono text-[var(--text-primary)]">
+                        {effectiveActiveTrigger.toLocaleString()} tokens
+                      </strong>{" "}
+                      ({Number((compactionThreshold * 100).toFixed(1))}%)
+                    </div>
+                  )}
+
+                  {customModelOverrides.length > 0 && (
+                    <div className="space-y-1.5 rounded-lg border border-amber-500/25 bg-amber-500/5 px-2.5 py-2 text-[11px]">
+                      <div className="font-medium text-amber-700 dark:text-amber-300">
+                        {isZh
+                          ? "以下模型设置了单独上下文窗口（优先于上方默认大小）："
+                          : "Models with per-model context overrides (take precedence over default):"}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {customModelOverrides.map((ov) => (
+                          <span
+                            key={`${ov.providerId}:${ov.modelId}`}
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-primary)]"
+                          >
+                            <span>
+                              {ov.modelId}: {formatCtxLabel(ov.contextWindowTokens)}
+                            </span>
+                            <button
+                              type="button"
+                              title={isZh ? "恢复跟随默认上下文大小" : "Reset to follow default"}
+                              onClick={() =>
+                                void setModelContextWindow(ov.providerId, ov.modelId, undefined)
+                              }
+                              className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-rose-400"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="mt-3 flex items-center justify-between border-t border-[var(--border-subtle)] pt-3 text-[12px] text-[var(--text-secondary)]">
@@ -1154,6 +1366,7 @@ export const SettingsModal: React.FC = () => {
                       );
                       setMaxOutputTokens(clamped);
                       setMaxOutputDraft(String(clamped));
+                      void persistContextPatch({ maxOutputTokens: clamped });
                     }}
                     className="w-24 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-right font-mono text-[12px] text-[var(--text-primary)]"
                   />
@@ -1174,7 +1387,11 @@ export const SettingsModal: React.FC = () => {
                     <input
                       type="checkbox"
                       checked={autoApprove}
-                      onChange={(e) => setAutoApprove(e.target.checked)}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setAutoApprove(checked);
+                        void persistContextPatch({ autoApprove: checked });
+                      }}
                       className="h-4 w-4 shrink-0 accent-[var(--text-primary)]"
                     />
                   </label>
@@ -1192,7 +1409,11 @@ export const SettingsModal: React.FC = () => {
                     <input
                       type="checkbox"
                       checked={fullAccess}
-                      onChange={(e) => setFullAccess(e.target.checked)}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setFullAccess(checked);
+                        void persistContextPatch({ fullAccess: checked });
+                      }}
                       className="h-4 w-4 shrink-0 accent-[var(--text-primary)]"
                     />
                   </label>
@@ -1200,8 +1421,8 @@ export const SettingsModal: React.FC = () => {
 
                 <p className="mt-2.5 text-[11.5px] leading-relaxed text-[var(--text-muted)]">
                   {isZh
-                    ? "若单个模型自带上下文窗口大小则优先使用模型配置；触发压缩时仅摘要中间历史，用户原始问题、明确硬性约束、当前 Plan、核心 Tools 与 Skill 模块永不压缩。"
-                    : "Per-model context window overrides this default when set. Compaction summarizes ONLY middle history and preserves all 5 core modules."}
+                    ? "上下文大小与压缩阈值修改后实时生效（含运行中会话与子 Agent），并以模型 API 实测 prompt tokens 校准触发；若模型自身真实上下文上限小于此处配置，超限时才会触发上游应急压缩。压缩仅摘要中间历史，5 大核心模块永不压缩。"
+                    : "Context window and compaction threshold save and take effect live (calibrated by real API prompt tokens). If an upstream model's hard limit is smaller than configured, emergency recovery triggers on upstream overflow. Compaction preserves all 5 core modules."}
                 </p>
               </div>
 
@@ -1235,7 +1456,8 @@ export const SettingsModal: React.FC = () => {
                 </button>
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {/* TAB 3: Progressive 3-Layer Skills (Prompt-Only Creation) */}
           {tab === "skills" && (

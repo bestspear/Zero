@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
 import type { AssistantMessage, UserMessage } from "../types/agent";
+import { AttachmentImageThumb, isImageFilePath } from "./AttachmentThumbnail";
 import { Composer } from "./Composer";
 import { RightActivityCard } from "./RightActivityCard";
 import { ZeroLogo } from "./Sidebar";
@@ -21,13 +22,25 @@ import { buildTurnNavItems, TurnNavigator } from "./TurnNavigator";
 const UserTurn: React.FC<{ msg: UserMessage }> = React.memo(({ msg }) => {
   const t = useI18n();
   const locale = useAppStore((s) => s.locale);
+  const workspace = useAppStore((s) => s.workspace);
   const isZh = locale === "zh-CN";
   const [copied, setCopied] = useState(false);
-  const openFileInPane = useAppStore((s) => s.openFileInPane);
+  const openFilePreview = useAppStore((s) => s.openFilePreview);
   const setSidePaneTab = useAppStore((s) => s.setSidePaneTab);
   const toggleDir = useAppStore((s) => s.toggleDir);
 
+  const imageAttachments = useMemo(
+    () => msg.attachments.filter((att) => att.kind === "image" || isImageFilePath(att.path)),
+    [msg.attachments]
+  );
+  const otherAttachments = useMemo(
+    () => msg.attachments.filter((att) => att.kind !== "image" && !isImageFilePath(att.path)),
+    [msg.attachments]
+  );
+  const hasText = msg.content.trim().length > 0;
+
   const handleCopy = async () => {
+    if (!hasText) return;
     try {
       await navigator.clipboard.writeText(msg.content);
       setCopied(true);
@@ -46,9 +59,23 @@ const UserTurn: React.FC<{ msg: UserMessage }> = React.memo(({ msg }) => {
             <span>{isZh ? "插队引导" : "Interjected"}</span>
           </div>
         )}
-        {msg.attachments.length > 0 && (
-          <div className="mb-2 flex flex-wrap gap-1.5">
-            {msg.attachments.map((att) => (
+        {imageAttachments.length > 0 && (
+          <div className={`flex flex-wrap gap-2 ${hasText || otherAttachments.length > 0 ? "mb-2.5" : ""}`}>
+            {imageAttachments.map((att) => (
+              <AttachmentImageThumb
+                key={att.id}
+                attachment={att}
+                workspacePath={workspace.path}
+                variant="bubble"
+                singleInBubble={imageAttachments.length === 1}
+                onPreview={() => openFilePreview({ path: att.path })}
+              />
+            ))}
+          </div>
+        )}
+        {otherAttachments.length > 0 && (
+          <div className={`flex flex-wrap gap-1.5 ${hasText ? "mb-2" : ""}`}>
+            {otherAttachments.map((att) => (
               <button
                 key={att.id}
                 type="button"
@@ -57,7 +84,7 @@ const UserTurn: React.FC<{ msg: UserMessage }> = React.memo(({ msg }) => {
                     setSidePaneTab("files");
                     void toggleDir(att.path);
                   } else {
-                    void openFileInPane(att.path);
+                    openFilePreview({ path: att.path });
                   }
                 }}
                 className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -72,18 +99,22 @@ const UserTurn: React.FC<{ msg: UserMessage }> = React.memo(({ msg }) => {
             ))}
           </div>
         )}
-        <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{msg.content}</div>
+        {hasText && (
+          <div className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{msg.content}</div>
+        )}
       </div>
-      <div className="mt-1 flex items-center gap-1 pr-1 opacity-0 transition group-hover:opacity-100">
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-          <span>{copied ? t.common.copied : t.common.copy}</span>
-        </button>
-      </div>
+      {hasText && (
+        <div className="mt-1 flex items-center gap-1 pr-1 opacity-0 transition group-hover:opacity-100">
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+            <span>{copied ? t.common.copied : t.common.copy}</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 });

@@ -10,6 +10,7 @@ import {
   getDefaultWorkspace,
   listWorkspaceDir,
   pickWorkspaceFolder,
+  previewWorkspaceFile,
   readWorkspaceFile,
 } from "../services/desktopBridge";
 import type {
@@ -29,6 +30,8 @@ import type {
   FetchModelsResult,
   FileContent,
   FileEntry,
+  FilePreviewPayload,
+  FilePreviewTarget,
   LlmProvider,
   McpServerStatus,
   McpTransport,
@@ -187,6 +190,17 @@ function sanitizePersistedPlan(raw: unknown): StepItem[] | undefined {
   return out;
 }
 
+function stripAttachmentPreviewUrls(attachments: AttachmentRef[]): AttachmentRef[] {
+  let changed = false;
+  const out = attachments.map((att) => {
+    if (!att.previewDataUrl) return att;
+    changed = true;
+    const { previewDataUrl: _drop, ...rest } = att;
+    return rest;
+  });
+  return changed ? out : attachments;
+}
+
 function sanitizePersistedAttachments(raw: unknown): AttachmentRef[] {
   if (!Array.isArray(raw)) return [];
   const out: AttachmentRef[] = [];
@@ -203,7 +217,9 @@ function sanitizePersistedAttachments(raw: unknown): AttachmentRef[] {
     const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : `att-${pathStr}-${i}`;
     const kind: AttachmentRef["kind"] =
       obj.kind === "folder" || obj.kind === "image" ? obj.kind : "file";
-    out.push({ id, name, path: pathStr, kind });
+    const mimeType =
+      typeof obj.mimeType === "string" && obj.mimeType.trim() ? obj.mimeType.trim() : undefined;
+    out.push({ id, name, path: pathStr, kind, ...(mimeType ? { mimeType } : {}) });
   }
   return out;
 }
@@ -402,7 +418,10 @@ function pruneConversationsForStorage(
   return conversations.map((c) => ({
     ...c,
     messages: c.messages.map((m) => {
-      if (m.role !== "assistant") return m;
+      if (m.role === "user") {
+        const cleanAtts = stripAttachmentPreviewUrls(m.attachments);
+        return cleanAtts === m.attachments ? m : { ...m, attachments: cleanAtts };
+      }
       return {
         ...m,
         blocks: m.blocks.map((b) => {
@@ -623,16 +642,24 @@ function syncContextWindowOnBreakdowns(
   if (!config) return current;
   let changed = false;
   const next: Record<string, ContextBreakdown> = { ...current };
+  const threshold = Math.max(0.1, Math.min(0.98, config.compactionThreshold || 0.78));
   for (const conv of conversations) {
     const existing = next[conv.id];
     if (!existing) continue;
     const resolved = resolveConversationModel(conv, config);
     const targetWindow = resolved?.effectiveContextWindowTokens ?? (config.contextWindowTokens || 200_000);
-    if (existing.contextWindowTokens !== targetWindow) {
+    const targetTrigger = Math.max(1024, Math.round(targetWindow * threshold));
+    if (
+      existing.contextWindowTokens !== targetWindow ||
+      existing.compactionThreshold !== threshold ||
+      existing.compactionTriggerTokens !== targetTrigger
+    ) {
       changed = true;
       next[conv.id] = {
         ...existing,
         contextWindowTokens: targetWindow,
+        compactionThreshold: threshold,
+        compactionTriggerTokens: targetTrigger,
         usageRatio: Number((existing.totalTokens / Math.max(1, targetWindow)).toFixed(3)),
       };
     }
@@ -1039,13 +1066,27 @@ function flushPersistNow(state: AppState) {
     persistTimer = null;
   }
   const writeWithLimits = (maxToolOut: number, keepDiffs: boolean) => {
+    const cleanDrafts: Record<string, ComposerInput> = {};
+    for (const [cid, draft] of Object.entries(state.draftsByConversation)) {
+      cleanDrafts[cid] = {
+        ...draft,
+        attachments: stripAttachmentPreviewUrls(draft.attachments),
+      };
+    }
+    const cleanQueues: Record<string, QueuedPromptItem[]> = {};
+    for (const [cid, items] of Object.entries(state.queuedMessagesByConversation)) {
+      cleanQueues[cid] = items.map((item) => ({
+        ...item,
+        attachments: stripAttachmentPreviewUrls(item.attachments),
+      }));
+    }
     const payload: PersistedWorkspaceData = {
       schemaVersion: WORKSPACE_SCHEMA_VERSION,
       theme: state.theme,
       density: state.density,
       lastSelectedModel: state.lastSelectedModel,
-      draftsByConversation: state.draftsByConversation,
-      queuedMessagesByConversation: state.queuedMessagesByConversation,
+      draftsByConversation: cleanDrafts,
+      queuedMessagesByConversation: cleanQueues,
       projects: state.projects,
       activeProjectId: state.activeProjectId,
       conversations: pruneConversationsForStorage(state.conversations, maxToolOut),
@@ -1104,6 +1145,7 @@ interface AppState {
   commandPaletteOpen: boolean;
   settingsOpen: boolean;
   addProjectModalOpen: boolean;
+  filePreviewTarget: FilePreviewTarget | null;
   isResizingLayout: boolean;
   density: "comfortable" | "compact";
 
@@ -1116,6 +1158,7 @@ interface AppState {
   expandedDirs: Record<string, boolean>;
   selectedFilePath: string | null;
   selectedFileContent: FileContent | null;
+  selectedFilePreview: FilePreviewPayload | null;
   loadingFile: boolean;
 
   // Conversations & Agent State
@@ -1246,6 +1289,8 @@ interface AppState {
   clearUsageHistory: (conversationId?: string) => Promise<void>;
   exportUsageReport: (format: "json" | "csv", range?: UsageTimeRange) => Promise<string>;
   setAddProjectModalOpen: (open: boolean) => void;
+  openFilePreview: (target: FilePreviewTarget) => void;
+  closeFilePreview: () => void;
   setIsResizingLayout: (resizing: boolean) => void;
 
   // Project & Workspace Actions
@@ -1256,7 +1301,10 @@ interface AppState {
   removeProject: (projectId: string) => void;
   loadDir: (relPath?: string) => Promise<void>;
   toggleDir: (relPath: string) => Promise<void>;
-  openFileInPane: (relPath: string) => Promise<void>;
+  openFileInPane: (
+    relPath: string,
+    options?: { line?: number; endLine?: number }
+  ) => Promise<void>;
   refreshWorkspace: () => Promise<void>;
 
   // Conversation Actions
@@ -1273,7 +1321,7 @@ interface AppState {
   setAgentMode: (mode: AgentMode) => void;
 
   // Artifact Actions
-  openArtifact: (artifactId: string) => void;
+  openArtifact: (artifactId?: string | null) => void;
   approveArtifactFeedback: (artifactId: string) => void;
 
   // Real Agent Loop Dispatch, Input Queueing & Mid-Run Interjection
@@ -1345,6 +1393,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   settingsOpen: false,
   settingsTab: "providers",
   addProjectModalOpen: false,
+  filePreviewTarget: null,
   isResizingLayout: false,
   density: persisted.density ?? "comfortable",
 
@@ -1359,6 +1408,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   expandedDirs: {},
   selectedFilePath: null,
   selectedFileContent: null,
+  selectedFilePreview: null,
   loadingFile: false,
 
   conversations: persisted.conversations,
@@ -2172,6 +2222,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? { addProjectModalOpen: true, commandPaletteOpen: false, settingsOpen: false }
         : { addProjectModalOpen: false }
     ),
+  openFilePreview: (target) =>
+    set({
+      filePreviewTarget: target,
+      commandPaletteOpen: false,
+    }),
+  closeFilePreview: () => set({ filePreviewTarget: null }),
   setIsResizingLayout: (resizing) => set({ isResizingLayout: resizing }),
 
   pickFolderForNewProject: async () => {
@@ -2209,6 +2265,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       expandedDirs: {},
       selectedFilePath: null,
       selectedFileContent: null,
+      selectedFilePreview: null,
     }));
 
     get().createConversation(id);
@@ -2240,6 +2297,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             expandedDirs: {},
             selectedFilePath: null,
             selectedFileContent: null,
+            selectedFilePreview: null,
           }
         : {}),
     });
@@ -2380,6 +2438,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       expandedDirs: {},
       selectedFilePath: null,
       selectedFileContent: null,
+      selectedFilePreview: null,
     });
     void get().loadDir("");
   },
@@ -2408,7 +2467,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  openFileInPane: async (relPath) => {
+  openFileInPane: async (relPath, options) => {
     const reqSeq = ++openFileRequestSeq;
     const targetRoot = get().workspace.path;
     set((s) => ({
@@ -2416,15 +2475,48 @@ export const useAppStore = create<AppState>((set, get) => ({
         filePath: relPath,
       }),
       selectedFilePath: relPath,
+      selectedFilePreview: null,
       loadingFile: true,
     }));
     try {
+      let preview: FilePreviewPayload | null = null;
+      try {
+        preview = await previewWorkspaceFile(targetRoot, relPath, options);
+      } catch {
+        preview = null;
+      }
+
+      if (preview) {
+        if (reqSeq !== openFileRequestSeq || get().workspace.path !== targetRoot) return;
+        const legacyContent: FileContent = {
+          path: preview.path,
+          content: preview.text ?? "",
+          truncated: Boolean(preview.truncated),
+          isBinary: preview.kind === "binary",
+          size: preview.size,
+          lineCount: preview.lineCount ?? 0,
+        };
+        set((s) => ({
+          selectedFilePath: preview!.path,
+          selectedFileContent: legacyContent,
+          selectedFilePreview: preview,
+          loadingFile: false,
+          sidePaneTabs: s.sidePaneTabs.map((tb) =>
+            tb.kind === "files" && tb.filePath === relPath
+              ? { ...tb, filePath: preview!.path }
+              : tb
+          ),
+        }));
+        return;
+      }
+
       const content = await readWorkspaceFile(targetRoot, relPath);
       if (reqSeq !== openFileRequestSeq || get().workspace.path !== targetRoot) return;
       // Sync `selectedFilePath` to the canonical normalized `content.path` (fixes infinite spinner on `./relative` links)
       set((s) => ({
         selectedFilePath: content.path,
         selectedFileContent: content,
+        selectedFilePreview: null,
         loadingFile: false,
         sidePaneTabs: s.sidePaneTabs.map((tb) =>
           tb.kind === "files" && tb.filePath === relPath
@@ -2446,6 +2538,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           size: 0,
           lineCount: 1,
         },
+        selectedFilePreview: null,
         loadingFile: false,
       });
     }
@@ -2502,6 +2595,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             expandedDirs: {},
             selectedFilePath: null,
             selectedFileContent: null,
+            selectedFilePreview: null,
           }
         : {}),
     }));
@@ -2536,6 +2630,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             expandedDirs: {},
             selectedFilePath: null,
             selectedFileContent: null,
+            selectedFilePreview: null,
           }
         : {}),
     });
@@ -2716,9 +2811,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   openArtifact: (artifactId) => {
     set((s) => ({
       ...upsertSidePaneTab(s.sidePaneTabs, s.activeSidePaneTabId, s.sidePaneWidth, "artifacts", {
-        artifactId,
+        ...(artifactId ? { artifactId } : {}),
       }),
-      activeArtifactId: artifactId,
+      ...(artifactId !== undefined ? { activeArtifactId: artifactId } : {}),
     }));
   },
 
@@ -2741,7 +2836,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     const state = get();
     const draft = composerFor(state, options?.conversationId);
     const text = (promptOverride ?? draft.text).trim();
-    if (!text) return;
+    const keepComposer = Boolean(options?.keepComposer);
+    const attachments = options?.attachments
+      ? [...options.attachments]
+      : keepComposer
+        ? []
+        : [...draft.attachments];
+    if (!text && attachments.length === 0) return;
 
     if (text === "/clear") {
       if (!options?.keepComposer) {
@@ -2754,13 +2855,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     const targetConvId = options?.conversationId ?? state.activeConversationId;
     const conv = state.conversations.find((c) => c.id === targetConvId);
     if (!conv) return;
-
-    const keepComposer = Boolean(options?.keepComposer);
-    const attachments = options?.attachments
-      ? [...options.attachments]
-      : keepComposer
-        ? []
-        : [...draft.attachments];
 
     // When this session is already running or waiting for approval, enqueue FIFO instead of dropping!
     if (conv.status === "running" || conv.status === "waiting_approval") {
@@ -2775,7 +2869,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
       set((s) => ({
         ...(!keepComposer && changeComposer(s, {
-          text: promptOverride ? draft.text : "",
+          text: promptOverride !== undefined ? draft.text : "",
           attachments: options?.attachments ? draft.attachments : [],
         }, conv.id)),
         conversations: s.conversations.map((c) =>
@@ -2796,9 +2890,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     const runId = makeId("run");
     cancellingConversationIds.delete(conv.id);
     const now = Date.now();
+    const imageTitlePrefix = state.locale === "zh-CN" ? "[图片] " : "[Image] ";
+    const fallbackAttachmentTitle =
+      attachments.length > 0
+        ? (attachments[0].kind === "image" ? imageTitlePrefix : "") + attachments[0].name
+        : conv.title;
     const autoTitle =
       conv.messages.length === 0
-        ? text.replace(/^\/\S+\s*/, "").slice(0, 42) || text.slice(0, 42)
+        ? (text.replace(/^\/\S+\s*/, "").slice(0, 42) || text.slice(0, 42) || fallbackAttachmentTitle.slice(0, 42))
         : conv.title;
 
     const userMsg: UserMessage = {
@@ -2822,7 +2921,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     set((s) => ({
       ...(!keepComposer && changeComposer(s, {
-        text: promptOverride ? draft.text : "",
+        text: promptOverride !== undefined ? draft.text : "",
         attachments: options?.attachments ? draft.attachments : [],
       }, conv.id)),
       conversations: s.conversations.map((c) =>
@@ -2856,6 +2955,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? conv.workspacePath
         : owningProject?.path || get().workspace.path || get().defaultWorkspacePath;
 
+    const ipcAttachments = stripAttachmentPreviewUrls(attachments);
     await electronRuntime.startRun(
       {
         runId,
@@ -2865,7 +2965,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         mode: options?.mode ?? draft.mode,
         providerId: resolvedModel?.providerId,
         model: resolvedModel?.modelId ?? "",
-        attachments,
+        attachments: ipcAttachments,
         locale: get().locale,
       },
       (ev) => get().applyAgentEvent(ev)
@@ -2880,9 +2980,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     const state = get();
     const draft = composerFor(state, options?.conversationId);
     const text = (promptOverride ?? draft.text).trim();
-    if (!text) return;
+    const keepComposer = Boolean(options?.keepComposer);
+    const attachments = attachmentsOverride
+      ? [...attachmentsOverride]
+      : keepComposer
+        ? []
+        : [...draft.attachments];
+    if (!text && attachments.length === 0) return;
     if (text === "/clear") {
-      if (!options?.keepComposer && !promptOverride) {
+      if (!options?.keepComposer && promptOverride === undefined) {
         set(changeComposer(state, { text: "", attachments: [] }));
       }
       get().createConversation();
@@ -2892,13 +2998,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     const targetConvId = options?.conversationId ?? state.activeConversationId;
     const conv = state.conversations.find((c) => c.id === targetConvId);
     if (!conv) return;
-
-    const keepComposer = Boolean(options?.keepComposer);
-    const attachments = attachmentsOverride
-      ? [...attachmentsOverride]
-      : keepComposer
-        ? []
-        : [...draft.attachments];
 
     // If session is idle, dispatch immediately as a normal turn
     if (conv.status === "idle") {
@@ -2926,7 +3025,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     set((s) => ({
       ...(!keepComposer && changeComposer(s, {
-        text: promptOverride ? draft.text : "",
+        text: promptOverride !== undefined ? draft.text : "",
         attachments: attachmentsOverride ? draft.attachments : [],
       }, conv.id)),
       conversations: s.conversations.map((c) =>
@@ -2943,7 +3042,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       res = await agentDesktopBridge.interjectSession(conv.id, {
         id: item.id,
         prompt: item.prompt,
-        attachments: item.attachments,
+        attachments: stripAttachmentPreviewUrls(item.attachments),
       });
     } catch {
       res = { ok: false, mode: "run_now" };
@@ -4321,6 +4420,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           case "interjection_absorbed": {
             if (isStaleRunEvent) return conv;
             const curPending = nextPendingInterjections[conv.id];
+            const absorbedPendingItem = curPending?.find(
+              (item) => item.id === event.interjectionId
+            );
+            const previewUrlByPath = new Map<string, string>();
+            for (const att of absorbedPendingItem?.attachments ?? []) {
+              if (att.previewDataUrl) previewUrlByPath.set(att.path, att.previewDataUrl);
+            }
             if (curPending && curPending.length > 0) {
               nextPendingInterjections = {
                 ...nextPendingInterjections,
@@ -4352,12 +4458,17 @@ export const useAppStore = create<AppState>((set, get) => ({
               id: makeId("msg-u-int"),
               role: "user",
               content: event.prompt,
-              attachments: (event.attachments || []).map((a) => ({
-                id: a.id || makeId("att"),
-                name: a.name,
-                path: a.path,
-                kind: a.kind === "folder" || a.kind === "image" ? a.kind : "file",
-              })),
+              attachments: (event.attachments || []).map((a) => {
+                const cachedPreview = previewUrlByPath.get(a.path);
+                return {
+                  id: a.id || makeId("att"),
+                  name: a.name,
+                  path: a.path,
+                  kind: a.kind === "folder" || a.kind === "image" ? a.kind : "file",
+                  ...(a.mimeType ? { mimeType: a.mimeType } : {}),
+                  ...(cachedPreview ? { previewDataUrl: cachedPreview } : {}),
+                };
+              }),
               createdAt: event.timestamp,
               interjected: true,
             };

@@ -13,6 +13,16 @@ const desktopApi = {
       ipcRenderer.invoke("workspace:listDir", root, relPath),
     readFile: (root: string, relPath: string) =>
       ipcRenderer.invoke("workspace:readFile", root, relPath),
+    previewFile: (
+      root: string,
+      targetPath: string,
+      options?: { line?: number; endLine?: number }
+    ) => ipcRenderer.invoke("workspace:previewFile", root, targetPath, options),
+    savePastedImage: (payload: {
+      dataBase64: string;
+      mimeType?: string;
+      suggestedName?: string;
+    }) => ipcRenderer.invoke("workspace:savePastedImage", payload),
     searchFiles: (root: string, query: string, limit?: number) =>
       ipcRenderer.invoke("workspace:searchFiles", root, query, limit),
   },
@@ -59,7 +69,7 @@ const desktopApi = {
       payload: {
         id: string;
         prompt: string;
-        attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
+        attachments?: Array<{ id?: string; name: string; path: string; kind: string; mimeType?: string }>;
       }
     ) => ipcRenderer.invoke("agent:interjectSession", conversationId, payload),
     cancelInterjection: (conversationId: string, interjectionId: string) =>
@@ -154,6 +164,10 @@ const desktopApi = {
   },
   shell: {
     openExternal: (url: string) => ipcRenderer.invoke("shell:openExternal", url),
+    openPath: (root: string, targetPath: string) =>
+      ipcRenderer.invoke("shell:openPath", root, targetPath),
+    showItemInFolder: (root: string, targetPath: string) =>
+      ipcRenderer.invoke("shell:showItemInFolder", root, targetPath),
   },
 };
 

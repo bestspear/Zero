@@ -1,3 +1,4 @@
+import { computeCompactionTriggerTokens } from "./configStore";
 import type { McpManager } from "./mcpManager";
 import { sanitizeMiddleMessages } from "./messageSanitizer";
 import { SKILL_AUTHORING_GUIDE, type SkillStore } from "./skillStore";
@@ -47,14 +48,16 @@ export type SummarizeFn = (
 ) => Promise<string>;
 
 /**
- * Fast CJK + Latin aware token estimator.
- * - CJK characters average ~1.4-1.6 chars/token
- * - ASCII / code averages ~3.8-4.0 chars/token
+ * Fast CJK + Code/JSON/Hex-aware token estimator.
+ * - CJK characters average ~1.4 chars/token
+ * - ASCII letters & spaces average ~3.8 chars/token
+ * - Digits, punctuation & symbols (JSON, hex addresses, disassembly, code) average ~2.2 chars/token
  */
 export function estimateTokens(text: string): number {
   if (!text) return 0;
   let cjk = 0;
-  let other = 0;
+  let alphaSpace = 0;
+  let denseAscii = 0;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
     if (
@@ -64,11 +67,19 @@ export function estimateTokens(text: string): number {
       (code >= 0xff00 && code <= 0xffef)
     ) {
       cjk += 1;
+    } else if (
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a) ||
+      code === 0x20 ||
+      code === 0x0a ||
+      code === 0x09
+    ) {
+      alphaSpace += 1;
     } else {
-      other += 1;
+      denseAscii += 1;
     }
   }
-  return Math.ceil(cjk / 1.5 + other / 4);
+  return Math.ceil(cjk / 1.4 + alphaSpace / 3.8 + denseAscii / 2.2);
 }
 
 function isPlanAllCompleted(plan: AgentSessionRecord["currentPlan"]): boolean {
@@ -247,6 +258,10 @@ function serializeMiddleMessage(m: MiddleMessage): string {
 
 function estimateMiddleMessageTokens(m: MiddleMessage): number {
   let tokens = estimateTokens(serializeMiddleMessage(m)) + 8;
+  // Multimodal images typically consume ~800-1400 vision tokens each across OpenAI/Anthropic/Gemini
+  if (m.role === "user" && m.images && m.images.length > 0) {
+    tokens += m.images.length * 1000;
+  }
   // Reasoning providers (DeepSeek/Kimi/MiniMax/GLM/Qwen & Anthropic) replay thinking blocks
   // on assistant tool-calling turns; include them in budget accounting so compaction triggers on time.
   if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
@@ -272,6 +287,7 @@ export type ContextConfig = Pick<
   AgentConfig,
   "contextWindowTokens" | "compactionThreshold" | "hardConstraints"
 > & {
+  model?: string;
   autoApprove?: boolean;
   fullAccess?: boolean;
 };
@@ -502,7 +518,7 @@ export class ContextManager {
     const skillAuthoringTokens = authoringSection ? estimateTokens(authoringSection) : 0;
     const loopPromptTokens = loopPromptText ? estimateTokens(loopPromptText) : 0;
 
-    const totalTokens =
+    const estimatedTotalTokens =
       estimateTokens(identityLine) +
       originalRequestTokens +
       hardConstraintsTokens +
@@ -517,6 +533,36 @@ export class ContextManager {
       middleHistoryTokens +
       32;
 
+    const hasValidApiCalibration =
+      typeof session.lastMeasuredPromptTokens === "number" &&
+      Number.isFinite(session.lastMeasuredPromptTokens) &&
+      session.lastMeasuredPromptTokens > 0 &&
+      typeof session.lastMeasuredEstimatedTokens === "number" &&
+      Number.isFinite(session.lastMeasuredEstimatedTokens) &&
+      session.lastMeasuredEstimatedTokens > 0 &&
+      (!config.model ||
+        !session.lastMeasuredModel ||
+        session.lastMeasuredModel === config.model);
+
+    let totalTokens = estimatedTotalTokens;
+    let tokenSource: "api" | "estimated" = "estimated";
+    if (hasValidApiCalibration) {
+      const measured = session.lastMeasuredPromptTokens!;
+      const baseEst = session.lastMeasuredEstimatedTokens!;
+      const ratio = Math.max(0.75, Math.min(2.8, measured / baseEst));
+      const deltaEst = estimatedTotalTokens - baseEst;
+      totalTokens =
+        deltaEst >= 0
+          ? Math.max(1, Math.round(measured + deltaEst * ratio))
+          : Math.max(1, Math.round(estimatedTotalTokens * ratio));
+      tokenSource = "api";
+    }
+
+    const compactionTriggerTokens = computeCompactionTriggerTokens(
+      config.contextWindowTokens,
+      config.compactionThreshold
+    );
+
     const breakdown: ContextBreakdown = {
       originalRequestTokens,
       hardConstraintsTokens,
@@ -528,8 +574,12 @@ export class ContextManager {
       skillAuthoringTokens,
       compactedSummaryTokens,
       middleHistoryTokens,
+      estimatedTotalTokens,
       totalTokens,
+      tokenSource,
       contextWindowTokens: config.contextWindowTokens,
+      compactionThreshold: config.compactionThreshold,
+      compactionTriggerTokens,
       usageRatio: Number((totalTokens / Math.max(1, config.contextWindowTokens)).toFixed(3)),
       skillCount: skillView.count,
       skillDisclosureLayer: skillView.layer,
@@ -547,7 +597,10 @@ export class ContextManager {
   }
 
   needsCompaction(compiled: CompiledContext, config: ContextConfig): boolean {
-    const budget = Math.floor(config.contextWindowTokens * config.compactionThreshold);
+    const budget = computeCompactionTriggerTokens(
+      config.contextWindowTokens,
+      config.compactionThreshold
+    );
     return compiled.breakdown.totalTokens >= budget;
   }
 
@@ -670,6 +723,10 @@ export class ContextManager {
     session.compactedSummary = summary;
     session.middleMessages = sanitizeMiddleMessages(preservedTail).messages;
     session.compactionCount += 1;
+    // Reset pre-compaction API token calibration so post-compaction accounting starts fresh
+    session.lastMeasuredPromptTokens = undefined;
+    session.lastMeasuredEstimatedTokens = undefined;
+    session.lastMeasuredModel = undefined;
 
     const after = this.compile(session, config, coreTools);
     return {
@@ -763,6 +820,9 @@ export class ContextManager {
     session.compactedSummary = digest;
     session.middleMessages = sanitizeMiddleMessages(preservedTail).messages;
     session.compactionCount += 1;
+    session.lastMeasuredPromptTokens = undefined;
+    session.lastMeasuredEstimatedTokens = undefined;
+    session.lastMeasuredModel = undefined;
 
     const after = this.compile(session, config, coreTools);
     return {

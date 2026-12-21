@@ -8,6 +8,7 @@ import type {
   FetchModelsResult,
   FileContent,
   FileEntry,
+  FilePreviewPayload,
   LlmProvider,
   McpServerStatus,
   McpTransport,
@@ -142,6 +143,54 @@ export async function readWorkspaceFile(
     throw new Error("请在 Electron 桌面端中访问本地文件（npm run electron:dev）");
   }
   return window.zeroDesktop.workspace.readFile(root, relPath);
+}
+
+export async function previewWorkspaceFile(
+  root: string,
+  targetPath: string,
+  options?: { line?: number; endLine?: number }
+): Promise<FilePreviewPayload> {
+  if (!window.zeroDesktop?.workspace?.previewFile) {
+    throw new Error("请在 Electron 桌面端中预览本地文件（npm run electron:dev）");
+  }
+  return window.zeroDesktop.workspace.previewFile(root, targetPath, options);
+}
+
+export async function savePastedImage(payload: {
+  dataBase64: string;
+  mimeType?: string;
+  suggestedName?: string;
+}): Promise<{
+  path: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  dimensions?: { width: number; height: number };
+} | null> {
+  if (!window.zeroDesktop?.workspace?.savePastedImage) {
+    return null;
+  }
+  return window.zeroDesktop.workspace.savePastedImage(payload);
+}
+
+export async function openPathWithSystem(
+  root: string,
+  targetPath: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!window.zeroDesktop?.shell?.openPath) {
+    return { ok: false, error: "仅桌面端支持系统默认应用打开" };
+  }
+  return window.zeroDesktop.shell.openPath(root, targetPath);
+}
+
+export async function revealPathInFolder(
+  root: string,
+  targetPath: string
+): Promise<{ ok: boolean }> {
+  if (!window.zeroDesktop?.shell?.showItemInFolder) {
+    return { ok: false };
+  }
+  return window.zeroDesktop.shell.showItemInFolder(root, targetPath);
 }
 
 export async function searchWorkspaceFiles(
@@ -405,7 +454,7 @@ export const agentDesktopBridge = {
     payload: {
       id: string;
       prompt: string;
-      attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
+      attachments?: Array<{ id?: string; name: string; path: string; kind: string; mimeType?: string }>;
     }
   ): Promise<{ ok: boolean; mode: "interjected" | "run_now" }> => {
     if (!window.zeroDesktop) return { ok: false, mode: "run_now" };

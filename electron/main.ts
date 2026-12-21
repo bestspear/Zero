@@ -21,6 +21,11 @@ import {
 } from "./browserEngine";
 import { attachContextMenu, setContextMenuLocale } from "./contextMenu";
 import {
+  previewWorkspaceFile,
+  resolvePreviewFilePath,
+  savePastedImageToDir,
+} from "./filePreviewService";
+import {
   getDefaultWorkspace,
   listWorkspaceDir,
   readWorkspaceFile,
@@ -339,6 +344,22 @@ function registerIpcHandlers() {
   ipcMain.handle("workspace:readFile", (_e, root: string, relPath: string) =>
     readWorkspaceFile(root, relPath, Boolean(agentBridge?.getConfig()?.fullAccess))
   );
+  const pastedImagesDir = path.join(app.getPath("userData"), "zero-agent-data", "pasted-images");
+  ipcMain.handle(
+    "workspace:previewFile",
+    (_e, root: string, targetPath: string, options?: { line?: number; endLine?: number }) =>
+      previewWorkspaceFile(root, targetPath, {
+        allowOutsideRoot: Boolean(agentBridge?.getConfig()?.fullAccess),
+        allowedExtraDirs: [pastedImagesDir],
+        line: options?.line,
+        endLine: options?.endLine,
+      })
+  );
+  ipcMain.handle(
+    "workspace:savePastedImage",
+    (_e, payload: { dataBase64: string; mimeType?: string; suggestedName?: string }) =>
+      savePastedImageToDir(path.join(app.getPath("userData"), "zero-agent-data"), payload)
+  );
   ipcMain.handle(
     "workspace:searchFiles",
     (_e, root: string, query: string, limit?: number) =>
@@ -437,7 +458,7 @@ function registerIpcHandlers() {
       payload: {
         id: string;
         prompt: string;
-        attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
+        attachments?: Array<{ id?: string; name: string; path: string; kind: string; mimeType?: string }>;
       }
     ) => agentBridge?.interjectSession(conversationId, payload) ?? { ok: false, mode: "run_now" }
   );
@@ -577,12 +598,24 @@ function registerIpcHandlers() {
       browserEngine ? browserEngine.clearSharedSessionData(options) : null
   );
 
-  // External links
+  // External links & local file reveal/open
   ipcMain.handle("shell:openExternal", (_e, url: string) => {
     if (/^(https?:|mailto:)/i.test(url)) {
       return shell.openExternal(url);
     }
     return Promise.resolve();
+  });
+  ipcMain.handle("shell:openPath", async (_e, root: string, targetPath: string) => {
+    const allowOutsideRoot = Boolean(agentBridge?.getConfig()?.fullAccess);
+    const { targetCanon } = await resolvePreviewFilePath(root, targetPath, allowOutsideRoot, [pastedImagesDir]);
+    const errMsg = await shell.openPath(targetCanon);
+    return { ok: !errMsg, error: errMsg || undefined };
+  });
+  ipcMain.handle("shell:showItemInFolder", async (_e, root: string, targetPath: string) => {
+    const allowOutsideRoot = Boolean(agentBridge?.getConfig()?.fullAccess);
+    const { targetCanon } = await resolvePreviewFilePath(root, targetPath, allowOutsideRoot, [pastedImagesDir]);
+    shell.showItemInFolder(targetCanon);
+    return { ok: true };
   });
 }
 

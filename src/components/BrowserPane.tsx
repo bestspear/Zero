@@ -69,6 +69,7 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
   const settingsOpen = useAppStore((s) => s.settingsOpen);
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
   const addProjectModalOpen = useAppStore((s) => s.addProjectModalOpen);
+  const filePreviewOpen = useAppStore((s) => Boolean(s.filePreviewTarget));
   const isResizingLayout = useAppStore((s) => s.isResizingLayout);
   const conversations = useAppStore((s) => s.conversations);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
@@ -111,7 +112,11 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
 
   // Any modal overlay, layout resize drag, or non-webview tab must cleanly detach the native Chromium WebContentsView
   const hasOverlay =
-    settingsOpen || commandPaletteOpen || addProjectModalOpen || isResizingLayout;
+    settingsOpen ||
+    commandPaletteOpen ||
+    addProjectModalOpen ||
+    filePreviewOpen ||
+    isResizingLayout;
   const isBrowserVisible = fullView
     ? browserFullView
     : sidePaneOpen && sidePaneTab === "browser" && !browserFullView;

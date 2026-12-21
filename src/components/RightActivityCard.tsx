@@ -2,9 +2,21 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  File,
+  FileArchive,
+  FileCode2,
+  FileJson,
+  FileSpreadsheet,
+  FileText,
+  Film,
   GitBranch,
   GitCompareArrows,
+  Image as ImageIcon,
   Loader2,
+  Music,
+  Package,
+  PanelRightOpen,
+  Presentation,
   Square,
   Terminal,
 } from "lucide-react";
@@ -13,7 +25,9 @@ import {
   conversationSubagents,
   isSubagentWaitingApproval,
 } from "../store/conversationActivity";
+import { collectSessionArtifacts, type SessionArtifactItem } from "../store/sessionArtifacts";
 import { useAppStore } from "../store/useAppStore";
+import type { DetectedFileCategory } from "../utils/filePathDetector";
 
 function formatElapsedCompact(startMs: number, endMs: number): string {
   const sec = Math.max(0, Math.floor((endMs - startMs) / 1000));
@@ -27,33 +41,88 @@ function baseName(filePath: string): string {
   return parts[parts.length - 1] || filePath;
 }
 
+function artifactCategoryIcon(category: DetectedFileCategory) {
+  switch (category) {
+    case "image":
+      return ImageIcon;
+    case "spreadsheet":
+      return FileSpreadsheet;
+    case "data":
+      return FileJson;
+    case "archive":
+      return FileArchive;
+    case "audio":
+      return Music;
+    case "video":
+      return Film;
+    case "presentation":
+      return Presentation;
+    case "pdf":
+    case "document":
+    case "markdown":
+      return FileText;
+    case "code":
+      return FileCode2;
+    default:
+      return File;
+  }
+}
+
+function artifactSourceBadge(item: SessionArtifactItem, isZh: boolean): string {
+  switch (item.source) {
+    case "document":
+      return isZh ? "文档" : "Doc";
+    case "created":
+      return isZh ? "新建" : "New";
+    case "screenshot":
+      return isZh ? "截图" : "Shot";
+    case "edited":
+      return isZh ? "修改" : "Edit";
+    default:
+      return isZh ? "产物" : "Out";
+  }
+}
+
 /**
  * Claude Code GUI-inspired floating top-right activity card showing:
- * 1. Current file changes (diffs)
+ * 1. Active running commands & MCP calls (supports multi-command concurrent runs)
  * 2. Active & recent subagents (supports multi-subagent concurrent runs)
- * 3. Active running commands & MCP calls (supports multi-command concurrent runs)
+ * 3. Session artifacts / deliverables (images, reports, tables, docs, generated files — click to preview)
+ * 4. Current file changes (diffs)
  *
- * Clicking any section header or individual item opens the Right Side Pane
- * directly to that specific module & focused item.
+ * Clicking any section header or individual item opens the preview modal
+ * or the Right Side Pane directly to that specific module & focused item.
  */
 export const RightActivityCard: React.FC = () => {
   const locale = useAppStore((s) => s.locale);
   const isZh = locale === "zh-CN";
   const sidePaneOpen = useAppStore((s) => s.sidePaneOpen);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
+  const conversations = useAppStore((s) => s.conversations);
+  const workspacePath = useAppStore((s) => s.workspace?.path ?? "");
   const diffsByConversation = useAppStore((s) => s.diffsByConversation);
   const subagentsById = useAppStore((s) => s.subagentsById);
+  const artifacts = useAppStore((s) => s.artifacts);
   const runningTasks = useAppStore((s) => s.runningTasks);
 
   const openChangeInSidePane = useAppStore((s) => s.openChangeInSidePane);
   const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
   const openCommandInSidePane = useAppStore((s) => s.openCommandInSidePane);
+  const openArtifact = useAppStore((s) => s.openArtifact);
+  const openFilePreview = useAppStore((s) => s.openFilePreview);
   const setSidePaneTab = useAppStore((s) => s.setSidePaneTab);
   const cancelTask = useAppStore((s) => s.cancelTask);
   const stopSubagent = useAppStore((s) => s.stopSubagent);
 
   const [collapsed, setCollapsed] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
+
+  const activeConv = useMemo(
+    () => conversations.find((c) => c.id === activeConversationId),
+    [conversations, activeConversationId]
+  );
+
+  const effectiveWorkspacePath = activeConv?.workspacePath || workspacePath;
 
   const diffs = useMemo(
     () => diffsByConversation[activeConversationId] ?? [],
@@ -68,6 +137,18 @@ export const RightActivityCard: React.FC = () => {
   const activeCommands = useMemo(
     () => conversationCommands(activeConversationId, runningTasks, subagentsById),
     [activeConversationId, runningTasks, subagentsById]
+  );
+
+  const sessionArtifacts = useMemo(
+    () =>
+      collectSessionArtifacts({
+        conversation: activeConv,
+        diffs,
+        subagentsById,
+        artifacts,
+        workspacePath: effectiveWorkspacePath,
+      }),
+    [activeConv, diffs, subagentsById, artifacts, effectiveWorkspacePath]
   );
 
   const runningSubCount = useMemo(
@@ -98,8 +179,19 @@ export const RightActivityCard: React.FC = () => {
   // Step aside cleanly when the Right Side Pane is already open
   if (sidePaneOpen) return null;
 
+  const handleOpenArtifactItem = (item: SessionArtifactItem) => {
+    if (item.filePath) {
+      openFilePreview({
+        path: item.filePath,
+        workspacePath: effectiveWorkspacePath,
+      });
+    } else if (item.artifactId) {
+      openArtifact(item.id);
+    }
+  };
+
   return (
-    <div className="flex w-[232px] shrink-0 flex-col pt-3 pr-3 pl-2">
+    <div className="flex w-[236px] shrink-0 flex-col pt-3 pr-3 pl-2">
       <div className="flex w-full flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[11.5px]">
         {/* Persistent Fixed-Width Header (zero layout shift between expanded & collapsed) */}
         <button
@@ -114,12 +206,12 @@ export const RightActivityCard: React.FC = () => {
             {hasLiveActivity && (
               <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" />
             )}
-            <span className="truncate">{isZh ? "运行与变更" : "Activity"}</span>
+            <span className="truncate">{isZh ? "运行与产物" : "Activity"}</span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
+          <div className="flex shrink-0 items-center gap-1 text-[10.5px] text-[var(--text-muted)]">
             {collapsed && (
-              <span className="inline-flex items-center gap-1.5 font-mono">
+              <span className="inline-flex items-center gap-1 font-mono">
                 <span className="inline-flex items-center gap-0.5">
                   <Terminal className="h-2.5 w-2.5" />
                   {activeCommands.length}
@@ -131,8 +223,8 @@ export const RightActivityCard: React.FC = () => {
                 </span>
                 <span className="opacity-35">·</span>
                 <span className="inline-flex items-center gap-0.5">
-                  <GitCompareArrows className="h-2.5 w-2.5" />
-                  {diffs.length}
+                  <Package className="h-2.5 w-2.5" />
+                  {sessionArtifacts.length}
                 </span>
               </span>
             )}
@@ -337,7 +429,86 @@ export const RightActivityCard: React.FC = () => {
               )}
             </div>
 
-            {/* Section 3: File Changes (Diffs) */}
+            {/* Section 3: Session Artifacts (Deliverables, Images, Reports, Generated Files) */}
+            <div className="border-b border-[var(--border-subtle)] px-2 py-1.5">
+              <button
+                type="button"
+                onClick={() => openArtifact(sessionArtifacts[0]?.id ?? null)}
+                className="flex w-full items-center justify-between rounded-md px-1 py-0.5 text-left transition hover:bg-[var(--bg-hover)]"
+              >
+                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                  <Package className="h-3 w-3 text-[var(--text-muted)]" />
+                  <span>{isZh ? "会话产物" : "Artifacts"}</span>
+                </span>
+                <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[var(--text-muted)]">
+                  <span>{sessionArtifacts.length}</span>
+                  <ChevronRight className="h-3 w-3 opacity-60" />
+                </span>
+              </button>
+
+              {sessionArtifacts.length > 0 ? (
+                <div className="mt-1 max-h-36 space-y-0.5 overflow-y-auto">
+                  {sessionArtifacts.slice(0, 12).map((item) => {
+                    const Icon = artifactCategoryIcon(item.category);
+                    const badge = artifactSourceBadge(item, isZh);
+                    return (
+                      <div
+                        key={item.id}
+                        className="group flex items-center justify-between gap-1 rounded-md px-1.5 py-0.5 transition hover:bg-[var(--bg-hover)]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleOpenArtifactItem(item)}
+                          title={
+                            item.filePath
+                              ? `${item.filePath}${item.sourceLabel ? ` (${item.sourceLabel})` : ""}`
+                              : item.name
+                          }
+                          className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left"
+                        >
+                          <Icon className="h-3 w-3 shrink-0 text-[var(--accent-text)] opacity-80" />
+                          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]">
+                            {item.name}
+                          </span>
+                          <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1 py-0.2 text-[9.5px] text-[var(--text-muted)]">
+                            {badge}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openArtifact(item.id);
+                          }}
+                          title={isZh ? "在右侧产物栏查看" : "Open in Artifacts pane"}
+                          aria-label={isZh ? `在侧栏查看 ${item.name}` : `Inspect ${item.name}`}
+                          className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                        >
+                          <PanelRightOpen className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                  {sessionArtifacts.length > 12 && (
+                    <button
+                      type="button"
+                      onClick={() => openArtifact(sessionArtifacts[0]?.id ?? null)}
+                      className="w-full rounded-md px-1.5 py-0.5 text-left text-[10.5px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      {isZh
+                        ? `查看全部 ${sessionArtifacts.length} 个产物…`
+                        : `View all ${sessionArtifacts.length} artifacts…`}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)]">
+                  {isZh ? "暂无会话产物" : "No session artifacts"}
+                </div>
+              )}
+            </div>
+
+            {/* Section 4: File Changes (Diffs) */}
             <div className="px-2 py-1.5">
               <button
                 type="button"

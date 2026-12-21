@@ -190,6 +190,7 @@ const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean }> = ({
   const [expanded, setExpanded] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const openChangeInSidePane = useAppStore((s) => s.openChangeInSidePane);
+  const openFilePreview = useAppStore((s) => s.openFilePreview);
   const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
   const Icon = TOOL_ICONS[block.category] || Terminal;
 
@@ -319,14 +320,19 @@ const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean }> = ({
           )}
 
           {block.diff && (
-            <div className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5">
-              <span className="font-mono text-[11.5px] text-[var(--text-secondary)]">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5">
+              <button
+                type="button"
+                onClick={() => openFilePreview({ path: block.diff!.filePath })}
+                className="min-w-0 truncate text-left font-mono text-[11.5px] text-[var(--accent-text)] hover:underline"
+                title={block.diff.filePath}
+              >
                 {block.diff.filePath}
-              </span>
+              </button>
               <button
                 type="button"
                 onClick={() => openChangeInSidePane(block.diff!.filePath)}
-                className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--accent-text)] hover:underline"
+                className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-[var(--accent-text)] hover:underline"
               >
                 {t.timeline.inspectDiff}
                 <ArrowUpRight className="h-3 w-3" />

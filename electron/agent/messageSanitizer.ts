@@ -238,9 +238,20 @@ export function sanitizeMiddleMessages(
       } else if (prev && prev.role === "user") {
         repaired = true;
         fixes.push("Merged consecutive user messages");
+        let combinedImages: NonNullable<Extract<MiddleMessage, { role: "user" }>["images"]> | undefined;
+        if ((prev.images && prev.images.length > 0) || (m.images && m.images.length > 0)) {
+          const seenPaths = new Set<string>();
+          combinedImages = [];
+          for (const img of [...(prev.images || []), ...(m.images || [])]) {
+            if (!img?.path || seenPaths.has(img.path)) continue;
+            seenPaths.add(img.path);
+            combinedImages.push(img);
+          }
+        }
         merged[merged.length - 1] = {
           role: "user",
           content: `${prev.content}\n\n${m.content}`,
+          ...(combinedImages ? { images: combinedImages } : {}),
           ...(prev.synthetic && m.synthetic ? { synthetic: true } : {}),
           timestamp: m.timestamp,
         };

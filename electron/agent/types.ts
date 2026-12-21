@@ -49,7 +49,7 @@ export interface AgentConfig {
   activeModelId: string | null;
   /** Default model context window in tokens (overridden if model defines contextWindowTokens) */
   contextWindowTokens: number;
-  /** Ratio (0.45 - 0.92) of contextWindowTokens at which middle history is auto-compacted via LLM */
+  /** Ratio (0.10 - 0.98) of contextWindowTokens at which middle history is auto-compacted via LLM */
   compactionThreshold: number;
   maxOutputTokens: number;
   temperature: number;
@@ -101,8 +101,23 @@ export interface ToolCallItem {
   thoughtSignature?: string;
 }
 
+export interface ImageAttachmentRef {
+  /** Disk path (workspace-relative or absolute) */
+  path: string;
+  name: string;
+  mimeType: string;
+  /** Hydrated on-demand right before LLM call (never persisted raw to sessions.json) */
+  base64?: string;
+}
+
 export type MiddleMessage =
-  | { role: "user"; content: string; timestamp: number; synthetic?: boolean }
+  | {
+      role: "user";
+      content: string;
+      images?: ImageAttachmentRef[];
+      timestamp: number;
+      synthetic?: boolean;
+    }
   | {
       role: "assistant";
       content: string;
@@ -154,7 +169,7 @@ export interface SessionLastRunConfig {
 export interface PendingInterjection {
   id: string;
   prompt: string;
-  attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
+  attachments?: Array<{ id?: string; name: string; path: string; kind: string; mimeType?: string }>;
   createdAt: number;
 }
 
@@ -173,6 +188,12 @@ export interface AgentSessionRecord {
   pinnedOverrides?: PinnedCoreOverrides;
   compactedSummary: string;
   compactionCount: number;
+  /** Latest real API-reported promptTokens (used to calibrate local token estimates for accurate compaction triggering) */
+  lastMeasuredPromptTokens?: number;
+  /** Raw local estimatedTotalTokens corresponding to lastMeasuredPromptTokens */
+  lastMeasuredEstimatedTokens?: number;
+  /** Model ID associated with lastMeasuredPromptTokens (prevents cross-model tokenizer drift) */
+  lastMeasuredModel?: string;
   middleMessages: MiddleMessage[];
   pendingCallbacks: CallbackEnvelope[];
   pendingInterjections?: PendingInterjection[];
@@ -196,8 +217,17 @@ export interface ContextBreakdown {
   skillAuthoringTokens: number;
   compactedSummaryTokens: number;
   middleHistoryTokens: number;
+  /** Raw local estimate before API promptTokens calibration */
+  estimatedTotalTokens?: number;
+  /** Effective token total (API-calibrated when available, otherwise estimated) */
   totalTokens: number;
+  /** Whether totalTokens is calibrated against live API prompt_tokens or purely locally estimated */
+  tokenSource?: "api" | "estimated";
   contextWindowTokens: number;
+  /** Configured auto-compaction trigger ratio (0.10 - 0.98) */
+  compactionThreshold?: number;
+  /** Exact token threshold at which auto-compaction triggers (round(contextWindowTokens * compactionThreshold)) */
+  compactionTriggerTokens?: number;
   usageRatio: number;
   skillCount: number;
   skillDisclosureLayer: 1 | 2;

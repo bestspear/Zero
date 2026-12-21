@@ -90,8 +90,14 @@ function isThinkingParamRejection(
   allowOpaqueFallback = false
 ): boolean {
   if (status !== 400 && status !== 422) return false;
-  // Never confuse context length / quota / billing / auth errors with thinking param rejection
-  if (isContextOverflowError(errText) || isAuthOrQuotaError(errText)) {
+  // Never confuse context length / quota / billing / auth / vision-unsupported errors with thinking param rejection
+  if (
+    isContextOverflowError(errText) ||
+    isAuthOrQuotaError(errText) ||
+    /(image_url|inlineData|does not support image|image.{0,24}not supported|vision.{0,24}not supported|multimodal.{0,24}not supported)/i.test(
+      errText
+    )
+  ) {
     return false;
   }
   if (
@@ -761,7 +767,22 @@ function toOpenAiMessages(
   for (let i = 0; i < safeMessages.length; i++) {
     const m = safeMessages[i];
     if (m.role === "user") {
-      out.push({ role: "user", content: m.content || "(empty)" });
+      const textContent = m.content || "(empty)";
+      const validImages = (m.images || []).filter((img) => Boolean(img.base64));
+      if (validImages.length > 0) {
+        const parts: Array<Record<string, unknown>> = [
+          { type: "text", text: textContent },
+          ...validImages.map((img) => ({
+            type: "image_url",
+            image_url: {
+              url: `data:${img.mimeType || "image/png"};base64,${img.base64}`,
+            },
+          })),
+        ];
+        out.push({ role: "user", content: parts });
+      } else {
+        out.push({ role: "user", content: textContent });
+      }
     } else if (m.role === "assistant") {
       const hasTools = Boolean(m.toolCalls && m.toolCalls.length > 0);
       const msg: Record<string, unknown> = {
@@ -1466,15 +1487,35 @@ async function callAnthropic(
     const anthropicMessages: Array<{ role: "user" | "assistant"; content: unknown }> = [];
     for (const m of safeMessages) {
       if (m.role === "user") {
+        const validImages = (m.images || []).filter((img) => Boolean(img.base64));
+        const userBlocks: Array<Record<string, unknown>> = [
+          ...validImages.map((img) => ({
+            type: "image",
+            source: {
+              type: "base64",
+              media_type: img.mimeType || "image/png",
+              data: img.base64,
+            },
+          })),
+          ...(m.content && m.content.trim() ? [{ type: "text", text: m.content }] : []),
+        ];
+        if (userBlocks.length === 0) {
+          userBlocks.push({ type: "text", text: "(empty)" });
+        }
         const prev = anthropicMessages[anthropicMessages.length - 1];
         if (prev && prev.role === "user") {
           if (Array.isArray(prev.content)) {
-            (prev.content as unknown[]).push({ type: "text", text: m.content });
+            (prev.content as unknown[]).push(...userBlocks);
+          } else if (validImages.length > 0) {
+            prev.content = [{ type: "text", text: String(prev.content) }, ...userBlocks];
           } else {
             prev.content = `${String(prev.content)}\n\n${m.content}`;
           }
         } else {
-          anthropicMessages.push({ role: "user", content: m.content });
+          anthropicMessages.push({
+            role: "user",
+            content: validImages.length > 0 ? userBlocks : m.content,
+          });
         }
       } else if (m.role === "assistant") {
         const blocks: Record<string, unknown>[] = [];
@@ -1926,11 +1967,21 @@ async function callGemini(
   const contents: Array<{ role: "user" | "model"; parts: Record<string, unknown>[] }> = [];
   for (const m of safeMessages) {
     if (m.role === "user") {
+      const validImages = (m.images || []).filter((img) => Boolean(img.base64));
+      const userParts: Record<string, unknown>[] = [
+        ...validImages.map((img) => ({
+          inlineData: {
+            mimeType: img.mimeType || "image/png",
+            data: img.base64,
+          },
+        })),
+        { text: m.content || "(empty)" },
+      ];
       const prev = contents[contents.length - 1];
       if (prev && prev.role === "user") {
-        prev.parts.push({ text: m.content });
+        prev.parts.push(...userParts);
       } else {
-        contents.push({ role: "user", parts: [{ text: m.content }] });
+        contents.push({ role: "user", parts: userParts });
       }
     } else if (m.role === "assistant") {
       const parts: Record<string, unknown>[] = [];

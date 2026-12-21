@@ -25,14 +25,17 @@ export async function fetchProviderModels(params: {
   const mergeModel = (
     id: string,
     name?: string,
-    contextWindowTokens?: number,
     defaultEnabled = false
   ): ConfiguredModel => {
     const prev = existingById.get(id);
+    // Only preserve explicit user-configured per-model context overrides; never auto-stamp
+    // remote/hardcoded 200K limits onto fetched models so Settings' default context window stays authoritative.
     return {
       id,
       name: prev?.name || name || id,
-      contextWindowTokens: prev?.contextWindowTokens ?? contextWindowTokens,
+      ...(typeof prev?.contextWindowTokens === "number"
+        ? { contextWindowTokens: prev.contextWindowTokens }
+        : {}),
       enabled: prev ? prev.enabled : defaultEnabled,
     };
   };
@@ -63,7 +66,7 @@ export async function fetchProviderModels(params: {
       const raw = json.models || [];
       const models = appendManualModels(
         raw
-          .map((m, idx) => mergeModel(m.name || m.model || "", m.name, undefined, idx < 5))
+          .map((m, idx) => mergeModel(m.name || m.model || "", m.name, idx < 5))
           .filter((m) => Boolean(m.id))
       );
       return { ok: true, models, latencyMs: Date.now() - start };
@@ -95,7 +98,7 @@ export async function fetchProviderModels(params: {
       };
       const raw = json.data || [];
       const models = appendManualModels(
-        raw.map((m, idx) => mergeModel(m.id, m.display_name || m.id, 200000, idx < 4))
+        raw.map((m, idx) => mergeModel(m.id, m.display_name || m.id, idx < 4))
       );
       return { ok: true, models, latencyMs: Date.now() - start };
     }
@@ -130,7 +133,7 @@ export async function fetchProviderModels(params: {
       const models = appendManualModels(
         raw.map((m, idx) => {
           const cleanId = m.name.replace(/^models\//, "");
-          return mergeModel(cleanId, m.displayName || cleanId, m.inputTokenLimit, idx < 4);
+          return mergeModel(cleanId, m.displayName || cleanId, idx < 4);
         })
       );
       return { ok: true, models, latencyMs: Date.now() - start };
@@ -200,11 +203,10 @@ export async function fetchProviderModels(params: {
     for (const item of sorted) {
       if (seen.has(item.id)) continue;
       seen.add(item.id);
-      const ctxLen = item.context_length || item.max_model_len;
       // Enable up to first 6 models automatically if none were enabled previously
       const shouldEnableDefault =
         existingById.size === 0 && models.length < 6;
-      models.push(mergeModel(item.id, item.name || item.id, ctxLen, shouldEnableDefault));
+      models.push(mergeModel(item.id, item.name || item.id, shouldEnableDefault));
     }
 
     // Preserve any user-manually-added models that weren't in the remote response

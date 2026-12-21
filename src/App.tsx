@@ -3,6 +3,7 @@ import { AddProjectModal } from "./components/AddProjectModal";
 import { BrowserPane } from "./components/BrowserPane";
 import { ChatStage } from "./components/ChatStage";
 import { CommandPalette } from "./components/CommandPalette";
+import { FilePreviewModal } from "./components/FilePreviewModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { SidePane } from "./components/SidePane";
@@ -19,6 +20,7 @@ export const App: React.FC = () => {
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
   const settingsOpen = useAppStore((s) => s.settingsOpen);
   const addProjectModalOpen = useAppStore((s) => s.addProjectModalOpen);
+  const filePreviewOpen = useAppStore((s) => Boolean(s.filePreviewTarget));
   const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
   const setSidePaneWidth = useAppStore((s) => s.setSidePaneWidth);
   const setIsResizingLayout = useAppStore((s) => s.setIsResizingLayout);
@@ -165,6 +167,7 @@ export const App: React.FC = () => {
       {addProjectModalOpen && <AddProjectModal />}
       {commandPaletteOpen && <CommandPalette />}
       {settingsOpen && <SettingsModal />}
+      {filePreviewOpen && <FilePreviewModal />}
     </div>
   );
 };

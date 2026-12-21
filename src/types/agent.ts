@@ -57,11 +57,102 @@ export interface FileContent {
   lineCount: number;
 }
 
+export type FilePreviewKind =
+  | "image"
+  | "svg"
+  | "pdf"
+  | "audio"
+  | "video"
+  | "csv"
+  | "json"
+  | "jsonl"
+  | "markdown"
+  | "html"
+  | "docx"
+  | "xlsx"
+  | "pptx"
+  | "archive"
+  | "code"
+  | "text"
+  | "binary";
+
+export interface FilePreviewTable {
+  headers: string[];
+  rows: string[][];
+  totalRows: number;
+  delimiter: string;
+}
+
+export interface FilePreviewDocBlock {
+  type: "heading" | "paragraph" | "table";
+  level?: number;
+  text?: string;
+  rows?: string[][];
+}
+
+export interface FilePreviewSheet {
+  name: string;
+  rows: string[][];
+  totalRows: number;
+  truncated?: boolean;
+}
+
+export interface FilePreviewSlide {
+  index: number;
+  texts: string[];
+}
+
+export interface FilePreviewArchiveEntry {
+  name: string;
+  compressedSize: number;
+  uncompressedSize: number;
+  isDir: boolean;
+}
+
+export interface FilePreviewPayload {
+  path: string;
+  absolutePath: string;
+  name: string;
+  extension: string;
+  mimeType: string;
+  kind: FilePreviewKind;
+  size: number;
+  modifiedAt: number;
+  truncated?: boolean;
+  line?: number;
+  endLine?: number;
+  language?: string;
+  lineCount?: number;
+  text?: string;
+  base64?: string;
+  dimensions?: { width: number; height: number };
+  table?: FilePreviewTable;
+  parsedJson?: unknown;
+  jsonlRows?: unknown[];
+  parseError?: string;
+  docBlocks?: FilePreviewDocBlock[];
+  sheets?: FilePreviewSheet[];
+  slides?: FilePreviewSlide[];
+  archiveEntries?: FilePreviewArchiveEntry[];
+  hexPreview?: string;
+  oversizedReason?: string;
+}
+
+export interface FilePreviewTarget {
+  path: string;
+  line?: number;
+  endLine?: number;
+  workspacePath?: string;
+}
+
 export interface AttachmentRef {
   id: string;
   name: string;
   path: string;
   kind: "file" | "folder" | "image";
+  mimeType?: string;
+  /** Ephemeral in-memory data URL for instant thumbnail rendering (stripped before localStorage persist) */
+  previewDataUrl?: string;
 }
 
 export type StepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
@@ -481,8 +572,12 @@ export interface ContextBreakdown {
   skillAuthoringTokens: number;
   compactedSummaryTokens: number;
   middleHistoryTokens: number;
+  estimatedTotalTokens?: number;
   totalTokens: number;
+  tokenSource?: "api" | "estimated";
   contextWindowTokens: number;
+  compactionThreshold?: number;
+  compactionTriggerTokens?: number;
   usageRatio: number;
   skillCount: number;
   skillDisclosureLayer: 1 | 2;

@@ -97,6 +97,7 @@ export class AgentBridge {
       taskManager: this.taskManager,
       mcpManager: this.mcpManager,
       usageStore: this.usageStore,
+      pastedImagesDir: path.join(storageDir, "pasted-images"),
     });
 
     // Reload replaces the renderer without stopping its agent. Keep events
@@ -436,7 +437,7 @@ export class AgentBridge {
     payload: {
       id: string;
       prompt: string;
-      attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
+      attachments?: Array<{ id?: string; name: string; path: string; kind: string; mimeType?: string }>;
     }
   ): { ok: boolean; mode: "interjected" | "run_now" } {
     if (this.loopEngine.isSessionRunning(conversationId)) {

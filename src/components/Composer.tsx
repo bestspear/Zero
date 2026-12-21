@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Compass,
   FileCode2,
+  ImagePlus,
   ListOrdered,
   Paperclip,
   Pencil,
@@ -20,12 +21,20 @@ import {
 import {
   isDesktopRuntime,
   pickAttachmentFiles,
+  savePastedImage,
   searchWorkspaceFiles,
 } from "../services/desktopBridge";
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
 import type { AgentMode, FileEntry, StepItem, ThinkingEffort } from "../types/agent";
 import { composerFor } from "../store/conversationInput";
 import { resolveRootConversationId } from "../store/conversationActivity";
+import {
+  AttachmentImageThumb,
+  cacheImageThumbUrl,
+  guessImageMimeFromPath,
+  isImageFilePath,
+  readBlobAsDataUrl,
+} from "./AttachmentThumbnail";
 import { PinnedGoalDock } from "./PinnedGoalDock";
 
 const MODE_ICONS: Record<AgentMode, React.FC<{ className?: string }>> = {
@@ -57,6 +66,11 @@ export const Composer: React.FC = () => {
   const setConversationModel = useAppStore((s) => s.setConversationModel);
   const setModelContextWindow = useAppStore((s) => s.setModelContextWindow);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
+  const openFilePreview = useAppStore((s) => s.openFilePreview);
+  const settingsOpen = useAppStore((s) => s.settingsOpen);
+  const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
+  const addProjectModalOpen = useAppStore((s) => s.addProjectModalOpen);
+  const filePreviewTarget = useAppStore((s) => s.filePreviewTarget);
   const workspace = useAppStore((s) => s.workspace);
   const sendPrompt = useAppStore((s) => s.sendPrompt);
   const enqueuePrompt = useAppStore((s) => s.enqueuePrompt);
@@ -118,14 +132,44 @@ export const Composer: React.FC = () => {
     (isBusy || sessionTasks.length > 0 || Boolean(resumableInfo));
   const isZh = locale === "zh-CN";
 
+  const composerBoxRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const isComposingRef = useRef(false);
   const lastCompositionEndAtRef = useRef(0);
   const [focused, setFocused] = useState(false);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [pasteError, setPasteError] = useState<string | null>(null);
+  const pasteErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [openMenu, setOpenMenu] = useState<"mode" | "permission" | "thinking" | "model" | null>(
     null
   );
   const [editingModelCtxKey, setEditingModelCtxKey] = useState<string | null>(null);
+
+  const imageAttachments = useMemo(
+    () => attachments.filter((a) => a.kind === "image" || isImageFilePath(a.path)),
+    [attachments]
+  );
+  const fileAttachments = useMemo(
+    () => attachments.filter((a) => a.kind !== "image" && !isImageFilePath(a.path)),
+    [attachments]
+  );
+  const canSubmit = composerDraft.trim().length > 0 || attachments.length > 0;
+
+  const showPasteError = (msg: string) => {
+    setPasteError(msg);
+    if (pasteErrorTimerRef.current) clearTimeout(pasteErrorTimerRef.current);
+    pasteErrorTimerRef.current = setTimeout(() => {
+      setPasteError(null);
+      pasteErrorTimerRef.current = null;
+    }, 4500);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (pasteErrorTimerRef.current) clearTimeout(pasteErrorTimerRef.current);
+    };
+  }, []);
 
   const [slashIndex, setSlashIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
@@ -230,11 +274,13 @@ export const Composer: React.FC = () => {
   };
 
   const applyMention = (entry: FileEntry) => {
+    const isImg = !entry.isDir && isImageFilePath(entry.path);
     addAttachment({
       id: `att-${entry.path}`,
       name: entry.name,
       path: entry.path,
-      kind: entry.isDir ? "folder" : "file",
+      kind: entry.isDir ? "folder" : isImg ? "image" : "file",
+      ...(isImg ? { mimeType: guessImageMimeFromPath(entry.path) } : {}),
     });
     const replaced = composerDraft.replace(/(?:^|\s)@[^\s@]*$/, (m) =>
       m.length > 0 && /\s/.test(m[0]) ? m[0] : ""
@@ -244,11 +290,205 @@ export const Composer: React.FC = () => {
     textareaRef.current?.focus();
   };
 
+  const attachImageBlobs = async (files: File[], targetConvId: string) => {
+    for (const file of files) {
+      const isImg = file.type.startsWith("image/") || isImageFilePath(file.name);
+      if (!isImg) continue;
+      try {
+        const dataUrl = await readBlobAsDataUrl(file);
+        const mime =
+          (file.type && file.type.startsWith("image/") ? file.type : undefined) ||
+          guessImageMimeFromPath(file.name) ||
+          "image/png";
+        const suggestedName = file.name || `image.${mime.split("/")[1]?.replace("jpeg", "jpg") || "png"}`;
+        if (isDesktopRuntime()) {
+          const saved = await savePastedImage({
+            dataBase64: dataUrl,
+            mimeType: mime,
+            suggestedName,
+          });
+          if (saved) {
+            cacheImageThumbUrl(workspace.path, saved.path, dataUrl);
+            addAttachment(
+              {
+                id: `att-img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+                name: saved.name,
+                path: saved.path,
+                kind: "image",
+                mimeType: saved.mimeType,
+                previewDataUrl: dataUrl,
+              },
+              targetConvId
+            );
+            continue;
+          }
+        }
+        // Web preview fallback (outside Electron)
+        const webPath = `pasted/${Date.now().toString(36)}-${suggestedName}`;
+        cacheImageThumbUrl(workspace.path, webPath, dataUrl);
+        addAttachment(
+          {
+            id: `att-img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            name: suggestedName,
+            path: webPath,
+            kind: "image",
+            mimeType: mime,
+            previewDataUrl: dataUrl,
+          },
+          targetConvId
+        );
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        showPasteError(
+          isZh ? `添加图片失败：${errMsg}` : `Failed to attach image: ${errMsg}`
+        );
+      }
+    }
+  };
+
+  const handleComposerPaste = (e: React.ClipboardEvent<HTMLElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const imageFiles: File[] = [];
+    const seen = new Set<File>();
+
+    if (dt.items && dt.items.length > 0) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind !== "file") continue;
+        const file = item.getAsFile();
+        if (!file || seen.has(file)) continue;
+        if (item.type.startsWith("image/") || file.type.startsWith("image/") || isImageFilePath(file.name)) {
+          seen.add(file);
+          imageFiles.push(file);
+        }
+      }
+    }
+    if (imageFiles.length === 0 && dt.files && dt.files.length > 0) {
+      for (const file of Array.from(dt.files)) {
+        if (seen.has(file)) continue;
+        if (file.type.startsWith("image/") || isImageFilePath(file.name)) {
+          seen.add(file);
+          imageFiles.push(file);
+        }
+      }
+    }
+
+    if (imageFiles.length === 0) return;
+
+    // Prevent Finder-copied image filenames from polluting the textarea; keep real mixed text pastes intact
+    const plainText = (dt.getData("text/plain") || "").trim();
+    const isJustFilename =
+      !plainText ||
+      imageFiles.some((f) => f.name && f.name.trim() === plainText);
+    if (isJustFilename) {
+      e.preventDefault();
+    }
+    void attachImageBlobs(imageFiles, activeConversationId);
+  };
+
+  // Allow ⌘V image paste anywhere in the main chat view even if the textarea isn't focused yet
+  const attachImageBlobsRef = useRef(attachImageBlobs);
+  attachImageBlobsRef.current = attachImageBlobs;
+  useEffect(() => {
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (settingsOpen || commandPaletteOpen || addProjectModalOpen || filePreviewTarget) return;
+      const target = e.target as HTMLElement | null;
+      if (target && composerBoxRef.current?.contains(target)) return;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const dt = e.clipboardData;
+      if (!dt) return;
+      const imageFiles: File[] = [];
+      const seen = new Set<File>();
+      for (const item of Array.from(dt.items ?? [])) {
+        if (item.kind !== "file") continue;
+        const file = item.getAsFile();
+        if (!file || seen.has(file)) continue;
+        if (item.type.startsWith("image/") || file.type.startsWith("image/") || isImageFilePath(file.name)) {
+          seen.add(file);
+          imageFiles.push(file);
+        }
+      }
+      if (imageFiles.length === 0) return;
+      e.preventDefault();
+      void attachImageBlobsRef.current(imageFiles, activeConversationId);
+      textareaRef.current?.focus();
+    };
+    window.addEventListener("paste", onWindowPaste);
+    return () => window.removeEventListener("paste", onWindowPaste);
+  }, [activeConversationId, addProjectModalOpen, commandPaletteOpen, filePreviewTarget, settingsOpen]);
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes("Files")) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      if (!isDraggingOver) setIsDraggingOver(true);
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setIsDraggingOver(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    setIsDraggingOver(false);
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length === 0) return;
+    e.preventDefault();
+
+    const imgFiles: File[] = [];
+    const normRoot = workspace.path.replace(/\/+$/, "");
+    for (const file of files) {
+      if (file.type.startsWith("image/") || isImageFilePath(file.name)) {
+        imgFiles.push(file);
+      } else {
+        const electronPath = (file as File & { path?: string }).path;
+        if (electronPath) {
+          const rel =
+            normRoot && electronPath.startsWith(`${normRoot}/`)
+              ? electronPath.slice(normRoot.length + 1)
+              : electronPath;
+          const name = rel.split("/").pop() || file.name || rel;
+          addAttachment(
+            {
+              id: `att-${rel}`,
+              name,
+              path: rel,
+              kind: "file",
+            },
+            activeConversationId
+          );
+        }
+      }
+    }
+    if (imgFiles.length > 0) {
+      void attachImageBlobs(imgFiles, activeConversationId);
+    }
+    textareaRef.current?.focus();
+  };
+
+  const handleImageInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    if (files.length > 0) {
+      void attachImageBlobs(files, activeConversationId);
+      textareaRef.current?.focus();
+    }
+  };
+
   const handleAttachClick = async () => {
     if (isDesktopRuntime()) {
       const files = await pickAttachmentFiles(
         workspace.path,
-        isZh ? "选择上下文文件" : "Attach Files to Context"
+        isZh ? "选择上下文文件或图片" : "Attach Files or Images"
       );
       const normRoot = workspace.path.replace(/\/+$/, "");
       for (const fullPath of files) {
@@ -257,11 +497,13 @@ export const Composer: React.FC = () => {
             ? fullPath.slice(normRoot.length + 1)
             : fullPath;
         const name = rel.split("/").pop() || rel;
+        const isImg = isImageFilePath(rel);
         addAttachment({
           id: `att-${rel}`,
           name,
           path: rel,
-          kind: "file",
+          kind: isImg ? "image" : "file",
+          ...(isImg ? { mimeType: guessImageMimeFromPath(rel) } : {}),
         }, activeConversationId);
       }
       return;
@@ -345,7 +587,7 @@ export const Composer: React.FC = () => {
 
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (!composerDraft.trim()) return;
+      if (!canSubmit) return;
       if (isBusy) {
         if (e.metaKey || e.ctrlKey) {
           void interjectPrompt();
@@ -386,7 +628,12 @@ export const Composer: React.FC = () => {
                       <span>{isZh ? "插队待注入" : "Steering next"}</span>
                     </span>
                     <span className="min-w-0 flex-1 truncate text-[var(--text-primary)]">
-                      {item.prompt}
+                      {item.prompt ||
+                        (item.attachments.length > 0
+                          ? item.attachments
+                              .map((a) => (a.kind === "image" ? `[${isZh ? "图片" : "Image"}] ${a.name}` : a.name))
+                              .join(", ")
+                          : "")}
                     </span>
                     {item.attachments.length > 0 && (
                       <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
@@ -466,7 +713,12 @@ export const Composer: React.FC = () => {
                         #{idx + 1}
                       </span>
                       <span className="min-w-0 truncate text-[var(--text-primary)]">
-                        {item.prompt}
+                        {item.prompt ||
+                          (item.attachments.length > 0
+                            ? item.attachments
+                                .map((a) => (a.kind === "image" ? `[${isZh ? "图片" : "Image"}] ${a.name}` : a.name))
+                                .join(", ")
+                            : "")}
                       </span>
                       {item.attachments.length > 0 && (
                         <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
@@ -606,31 +858,94 @@ export const Composer: React.FC = () => {
 
       {/* Main Composer Box */}
       <div
+        ref={composerBoxRef}
         style={{ boxShadow: "var(--shadow-composer)" }}
+        onPaste={handleComposerPaste}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
         className={`rounded-2xl border bg-[var(--bg-elevated)] transition-colors ${
-          focused
-            ? "border-[var(--border-focus)]"
-            : "border-[var(--border-subtle)]"
+          isDraggingOver
+            ? "border-dashed border-[var(--accent)] bg-[var(--bg-subtle)]/70"
+            : focused
+              ? "border-[var(--border-focus)]"
+              : "border-[var(--border-subtle)]"
         }`}
       >
-        {attachments.length > 0 && (
-          <div className="flex max-h-[10vh] flex-wrap items-center gap-1.5 overflow-y-auto px-3.5 pt-2.5">
-            {attachments.map((att) => (
-              <span
-                key={att.id}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11.5px] text-[var(--text-primary)]"
-              >
-                <FileCode2 className="h-3 w-3 text-[var(--text-muted)]" />
-                <span className="max-w-[180px] truncate font-mono">{att.path}</span>
-                <button
-                  type="button"
-                  onClick={() => removeAttachment(att.id)}
-                  className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
+        <input
+          ref={imageInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/gif,image/webp,image/bmp,image/avif,image/svg+xml,image/*"
+          multiple
+          onChange={handleImageInputChange}
+          className="hidden"
+        />
+
+        {isDraggingOver && (
+          <div className="px-3.5 pt-2.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+            {isZh ? "松开以添加图片或文件到对话上下文" : "Drop images or files to attach"}
+          </div>
+        )}
+
+        {pasteError && (
+          <div className="mx-3.5 mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11.5px] text-rose-600 dark:text-rose-300">
+            <span className="truncate">{pasteError}</span>
+            <button
+              type="button"
+              onClick={() => setPasteError(null)}
+              className="shrink-0 rounded p-0.5 hover:bg-rose-500/15"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
+        {/* Attached Image Thumbnails & File Pills — Displayed Right Above the Textarea */}
+        {(imageAttachments.length > 0 || fileAttachments.length > 0) && (
+          <div className="space-y-2 px-3.5 pt-3">
+            {imageAttachments.length > 0 && (
+              <div className="flex max-h-[156px] flex-wrap items-center gap-2.5 overflow-y-auto pt-1 pr-1">
+                {imageAttachments.map((att) => (
+                  <AttachmentImageThumb
+                    key={att.id}
+                    attachment={att}
+                    workspacePath={workspace.path}
+                    variant="composer"
+                    onPreview={() => openFilePreview({ path: att.path })}
+                    onRemove={() => removeAttachment(att.id)}
+                    removeLabel={isZh ? "移除图片" : "Remove image"}
+                  />
+                ))}
+              </div>
+            )}
+            {fileAttachments.length > 0 && (
+              <div className="flex max-h-[10vh] flex-wrap items-center gap-1.5 overflow-y-auto">
+                {fileAttachments.map((att) => (
+                  <span
+                    key={att.id}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11.5px] text-[var(--text-primary)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (att.kind !== "folder") openFilePreview({ path: att.path });
+                      }}
+                      className="inline-flex items-center gap-1.5 text-left hover:underline"
+                    >
+                      <FileCode2 className="h-3 w-3 text-[var(--text-muted)]" />
+                      <span className="max-w-[180px] truncate font-mono">{att.path}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeAttachment(att.id)}
+                      className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -672,6 +987,20 @@ export const Composer: React.FC = () => {
               className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <Paperclip className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => imageInputRef.current?.click()}
+              title={
+                isZh
+                  ? "添加图片（支持 ⌘V 直接粘贴或拖拽）"
+                  : "Attach images (or paste ⌘V / drag & drop)"
+              }
+              aria-label={isZh ? "添加图片" : "Attach images"}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <ImagePlus className="h-3.5 w-3.5" />
             </button>
 
             {/* Mode Selector */}
@@ -1066,15 +1395,25 @@ export const Composer: React.FC = () => {
                                     </button>
                                   </div>
 
-                                  {isEditingCtx && (
+                                  {isEditingCtx && (() => {
+                                    const effCtx = isCustomCtx ? m.contextWindowTokens! : defaultCtx;
+                                    const ratio = agentConfig?.compactionThreshold ?? 0.78;
+                                    const triggerTok = Math.max(1024, Math.round(effCtx * ratio));
+                                    return (
                                     <div
                                       onClick={(e) => e.stopPropagation()}
                                       className="mx-1 mt-1 mb-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] p-2"
                                     >
-                                      <div className="mb-1.5 text-[10.5px] text-[var(--text-muted)]">
-                                        {isZh
-                                          ? "上下文大小（默认沿用设置项）"
-                                          : "Context window (default uses Settings)"}
+                                      <div className="mb-1.5 flex items-center justify-between gap-2 text-[10.5px] text-[var(--text-muted)]">
+                                        <span>
+                                          {isZh
+                                            ? "上下文大小（默认沿用设置项）"
+                                            : "Context window (default uses Settings)"}
+                                        </span>
+                                        <span className="shrink-0 font-mono text-[10px] text-[var(--text-secondary)]">
+                                          {isZh ? "压缩触发 " : "Compact "}
+                                          {formatCtxSize(triggerTok)} ({Math.round(ratio * 100)}%)
+                                        </span>
                                       </div>
                                       <div className="flex flex-wrap gap-1">
                                         <button
@@ -1120,7 +1459,8 @@ export const Composer: React.FC = () => {
                                         ))}
                                       </div>
                                     </div>
-                                  )}
+                                    );
+                                  })()}
                                 </div>
                               );
                             })}
@@ -1158,7 +1498,7 @@ export const Composer: React.FC = () => {
           >
             {isBusy ? (
               <>
-                {composerDraft.trim() && (
+                {canSubmit && (
                   <>
                     <button
                       type="button"
@@ -1214,14 +1554,14 @@ export const Composer: React.FC = () => {
                   }
                   aria-label={isZh ? "继续执行" : "Resume"}
                   className={
-                    composerDraft.trim()
+                    canSubmit
                       ? "flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-primary)] transition hover:bg-[var(--bg-active)]"
                       : "flex h-7 w-7 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-fg)] transition hover:opacity-90"
                   }
                 >
                   <Play className="h-3 w-3 translate-x-[0.5px] fill-current" />
                 </button>
-                {composerDraft.trim() && (
+                {canSubmit && (
                   <button
                     type="button"
                     onClick={() => void sendPrompt()}
@@ -1236,7 +1576,7 @@ export const Composer: React.FC = () => {
             ) : (
               <button
                 type="button"
-                disabled={!composerDraft.trim()}
+                disabled={!canSubmit}
                 onClick={() => void sendPrompt()}
                 title={t.composer.sendMessage}
                 aria-label={t.composer.sendMessage}

@@ -9,6 +9,7 @@ import type {
   FetchModelsResult,
   FileContent,
   FileEntry,
+  FilePreviewPayload,
   LlmProvider,
   McpServerStatus,
   McpTransport,
@@ -41,6 +42,22 @@ export interface ZeroDesktopAPI {
     pickFiles: (defaultPath?: string, title?: string) => Promise<string[]>;
     listDir: (root: string, relPath?: string | null) => Promise<FileEntry[]>;
     readFile: (root: string, relPath: string) => Promise<FileContent>;
+    previewFile?: (
+      root: string,
+      targetPath: string,
+      options?: { line?: number; endLine?: number }
+    ) => Promise<FilePreviewPayload>;
+    savePastedImage?: (payload: {
+      dataBase64: string;
+      mimeType?: string;
+      suggestedName?: string;
+    }) => Promise<{
+      path: string;
+      name: string;
+      mimeType: string;
+      size: number;
+      dimensions?: { width: number; height: number };
+    }>;
     searchFiles: (root: string, query: string, limit?: number) => Promise<FileEntry[]>;
   };
   agent: {
@@ -114,7 +131,7 @@ export interface ZeroDesktopAPI {
       payload: {
         id: string;
         prompt: string;
-        attachments?: Array<{ id?: string; name: string; path: string; kind: string }>;
+        attachments?: Array<{ id?: string; name: string; path: string; kind: string; mimeType?: string }>;
       }
     ) => Promise<{ ok: boolean; mode: "interjected" | "run_now" }>;
     cancelInterjection: (
@@ -187,6 +204,11 @@ export interface ZeroDesktopAPI {
   };
   shell: {
     openExternal: (url: string) => Promise<void>;
+    openPath?: (
+      root: string,
+      targetPath: string
+    ) => Promise<{ ok: boolean; error?: string }>;
+    showItemInFolder?: (root: string, targetPath: string) => Promise<{ ok: boolean }>;
   };
 }
 

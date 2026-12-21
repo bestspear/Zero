@@ -3,7 +3,34 @@ import path from "node:path";
 import type { AgentConfig, ProviderConfig, ResolvedLlmConfig } from "./types";
 
 export const MAX_CONTEXT_WINDOW_TOKENS = 1_000_000;
+export const MIN_COMPACTION_THRESHOLD = 0.1;
+export const MAX_COMPACTION_THRESHOLD = 0.98;
 export const CURRENT_CONFIG_SCHEMA_VERSION = 2;
+
+/**
+ * Single authoritative calculation for the auto-compaction token trigger across
+ * ConfigStore, ContextManager, AgentLoop, and UI displays.
+ */
+export function computeCompactionTriggerTokens(
+  contextWindowTokens: number,
+  compactionThreshold: number
+): number {
+  const safeWindow = Math.max(
+    4096,
+    Math.min(
+      MAX_CONTEXT_WINDOW_TOKENS,
+      Math.round(Number.isFinite(contextWindowTokens) ? contextWindowTokens : 200_000)
+    )
+  );
+  const safeRatio = Math.max(
+    MIN_COMPACTION_THRESHOLD,
+    Math.min(
+      MAX_COMPACTION_THRESHOLD,
+      Number.isFinite(compactionThreshold) ? compactionThreshold : 0.78
+    )
+  );
+  return Math.max(1024, Math.round(safeWindow * safeRatio));
+}
 
 const LEGACY_RESTRICTIVE_CONSTRAINT =
   "所有文件读写与命令执行必须限定在当前项目工作区内，破坏性操作前必须明确确认。";
@@ -173,9 +200,9 @@ export class ConfigStore {
           )
         ),
         compactionThreshold: Math.max(
-          0.45,
+          MIN_COMPACTION_THRESHOLD,
           Math.min(
-            0.92,
+            MAX_COMPACTION_THRESHOLD,
             Number(raw.compactionThreshold) || DEFAULT_AGENT_CONFIG.compactionThreshold
           )
         ),
@@ -264,6 +291,7 @@ export class ConfigStore {
 
   updateConfig(patch: Partial<AgentConfig>): AgentConfig {
     const clampFinite = (val: unknown, fallback: number, min: number, max: number): number => {
+      if (val === undefined || val === null || val === "") return fallback;
       const n = typeof val === "number" ? val : Number(val);
       return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
     };
@@ -277,17 +305,19 @@ export class ConfigStore {
           : this.config.activeProviderId,
       activeModelId:
         patch.activeModelId !== undefined ? patch.activeModelId : this.config.activeModelId,
-      contextWindowTokens: clampFinite(
-        patch.contextWindowTokens,
-        this.config.contextWindowTokens,
-        4096,
-        MAX_CONTEXT_WINDOW_TOKENS
+      contextWindowTokens: Math.round(
+        clampFinite(
+          patch.contextWindowTokens,
+          this.config.contextWindowTokens,
+          4096,
+          MAX_CONTEXT_WINDOW_TOKENS
+        )
       ),
       compactionThreshold: clampFinite(
         patch.compactionThreshold,
         this.config.compactionThreshold,
-        0.45,
-        0.92
+        MIN_COMPACTION_THRESHOLD,
+        MAX_COMPACTION_THRESHOLD
       ),
       maxOutputTokens: clampFinite(
         patch.maxOutputTokens,
