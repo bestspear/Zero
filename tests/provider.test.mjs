@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
@@ -528,4 +529,261 @@ test("stream usage rejection retries once without that field and preserves promp
   assert.equal(stream_options.include_usage, true);
   assert.deepEqual(bodies[1], initial);
   assert.deepEqual(bodies[2], initial);
+});
+
+function reconnect({ patch = {}, callbacks, ctrl = new AbortController(), options = {} } = {}) {
+  return callLlm(
+    { ...config, ...patch }, "system", [user("original")], [], ctrl.signal, callbacks,
+    { maxRetries: 2, retryBaseDelayMs: 0, ...options }
+  );
+}
+
+test("a stalled header request is abandoned even if the transport ignores abort", { timeout: 1500 }, async (t) => {
+  const signals = [];
+  const retries = [];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    signals.push(init.signal);
+    if (signals.length === 1) return new Promise(() => {});
+    return streamingResponse(sse(delta({ content: "new response" }), "[DONE]"));
+  });
+  const answer = await reconnect({
+    callbacks: { onRetry: info => retries.push(info.reason) },
+    options: { requestTimeoutMs: 60 },
+  });
+  assert.equal(answer.text, "new response");
+  assert.deepEqual(retries, ["request timeout"]);
+  assert.deepEqual(signals.map(s => s.aborted), [true, false]);
+});
+
+for (const provider of ["openai", "anthropic"]) {
+  test(provider + " keepalives and empty deltas cannot mask a stalled worker", { timeout: 1500 }, async (t) => {
+    const anthropic = provider === "anthropic";
+    const retries = [];
+    let timer, attempts = 0, cancelled = false;
+    t.after(() => clearInterval(timer));
+    t.mock.method(globalThis, "fetch", async () => {
+      if (++attempts > 1) {
+        return Response.json(anthropic
+          ? { content: [{ type: "text", text: "ok" }] }
+          : { choices: [{ message: { content: "ok" } }] });
+      }
+      const heartbeat = anthropic ? sse({ type: "ping" }) : sse(delta({ content: "" }), {});
+      const body = new ReadableStream({
+        start(out) {
+          timer = setInterval(() => {
+            out.enqueue(new TextEncoder().encode(": keep-alive\n\n" + heartbeat));
+          }, 10);
+        },
+        cancel() {
+          clearInterval(timer);
+          cancelled = true;
+        },
+      });
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    });
+    const answer = await reconnect({
+      patch: { provider, model: "test" },
+      callbacks: { onRetry: info => retries.push(info.reason) },
+      options: { streamInactivityTimeoutMs: 60 },
+    });
+    assert.equal(cancelled, true);
+    assert.deepEqual(retries, ["stream timeout"]);
+    assert.equal(answer.text, "ok");
+  });
+
+  test(provider + " never publishes tool calls at EOF without protocol confirmation", async (t) => {
+    const anthropic = provider === "anthropic";
+    const retries = [];
+    let attempts = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      const id = ++attempts === 1 ? "discard" : "confirmed";
+      const tool = anthropic
+        ? { type: "content_block_start", index: 0, content_block: { type: "tool_use", name: "fs", id, input: {} } }
+        : delta({ tool_calls: [{ id, function: { name: "fs", arguments: "{}" } }] });
+      if (attempts === 1) return streamingResponse(sse(tool));
+      return streamingResponse(sse(tool, anthropic ? { type: "message_stop" } : "[DONE]"));
+    });
+    const answer = await reconnect({
+      patch: { provider, model: "test" },
+      callbacks: { onRetry: info => retries.push(info.reason) },
+    });
+    assert.deepEqual(retries, ["truncated tool stream"]);
+    assert.deepEqual(answer.toolCalls.map(tc => tc.id), ["confirmed"]);
+  });
+}
+
+test("OpenAI finish_reason ends a half-open stream, preserving trailer usage without replay", async (t) => {
+  const finish = { choices: [{ delta: { content: "answer" }, finish_reason: "stop" }] };
+  const fetch = t.mock.method(globalThis, "fetch", async () =>
+    streamingResponse(sse(finish, finish, { choices: [], usage: { prompt_tokens: 77 } }), true));
+  const answer = await reconnect({ options: { streamInactivityTimeoutMs: 60 } });
+  assert.equal(answer.text, "answer");
+  assert.equal(answer.usage.promptTokens, 77);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("a malformed SSE delta cannot silently produce a shorter answer", async (t) => {
+  const attempts = [];
+  t.mock.method(globalThis, "fetch", async () => {
+    attempts.push(1);
+    return attempts.length === 1
+      ? streamingResponse(sse(delta({ content: "partial" }), '{"choices":[{"delta":', "[DONE]"))
+      : streamingResponse(sse(delta({ content: "complete" }), "[DONE]"));
+  });
+  const answer = await reconnect();
+  assert.equal(answer.text, "complete");
+  assert.equal(answer.metrics.retryCount, 1);
+});
+
+test("retry refresh uses returned worker context, discards stale partial text and preserves the retry budget", async (t) => {
+  const requests = [], order = [], visible = [];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    if (requests.length === 1) {
+      return streamingResponse(sse(delta({ content: "stale" }), { error: { code: 503, message: "try later" } }));
+    }
+    if (requests.length === 2) return new Response("unavailable", { status: 503 });
+    return streamingResponse(sse(delta({ content: "fresh" }), "[DONE]"));
+  });
+  const response = await reconnect({
+    callbacks: {
+      onTextDelta: text => visible.push(text),
+      onRetry(info) {
+        order.push(["retry", info.attempt, info.hadPartialOutput]);
+        if (info.hadPartialOutput) visible.length = 0;
+      },
+      async beforeRetry(info) {
+        order.push(["refresh", info.attempt]);
+        if (info.attempt === 1) {
+          return {
+            messages: [user("original\nworker finished")],
+            systemPrompt: "updated",
+            tools: [{ name: "inspect", description: "test", parameters: { type: "object" } }],
+          };
+        }
+      },
+    },
+  });
+  assert.deepEqual(visible, ["fresh"]);
+  assert.deepEqual(order, [["retry", 1, true], ["refresh", 1], ["retry", 2, false], ["refresh", 2]]);
+  assert.equal(response.metrics.retryCount, 2);
+  assert.equal(requests.length, 3);
+  assert.equal(requests[0].messages[0].content, "system");
+  for (const request of requests.slice(1)) {
+    assert.equal(request.messages[0].content, "updated");
+    assert.match(request.messages.at(-1).content, /worker finished/);
+    assert.equal(request.tools[0].function.name, "inspect");
+  }
+});
+
+test("retry preparation cannot reset the retry limit or suppress the last failure", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () =>
+    streamingResponse(sse({ type: "error", error: { type: "overloaded_error", message: "try later" } })));
+  const refreshed = [];
+  await assert.rejects(reconnect({
+    patch: { provider: "anthropic" },
+    callbacks: {
+      async beforeRetry(info) {
+        refreshed.push(info.attempt);
+        return { messages: [user("update")], systemPrompt: "new", tools: [] };
+      },
+    },
+  }), /overloaded_error/);
+  assert.deepEqual(refreshed, [1, 2]);
+  assert.equal(fetch.mock.callCount(), 3);
+});
+
+for (const phase of ["backoff", "refresh"]) {
+  test("Stop during retry " + phase + " prevents any subsequent request", { timeout: 1500 }, async (t) => {
+    const ctrl = new AbortController();
+    let refreshes = 0;
+    const fetch = t.mock.method(globalThis, "fetch", async () => new Response("busy", { status: 503 }));
+    await assert.rejects(reconnect({
+      ctrl,
+      callbacks: {
+        onRetry() {
+          if (phase === "backoff") setImmediate(() => ctrl.abort());
+        },
+        async beforeRetry() {
+          refreshes++;
+          setImmediate(() => ctrl.abort());
+          return new Promise(() => {});
+        },
+      },
+      options: { retryBaseDelayMs: phase === "backoff" ? 5000 : 0 },
+    }), { name: "AbortError" });
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(refreshes, phase === "refresh" ? 1 : 0);
+  });
+}
+
+test("permanent errors and unresettable visible text never replay", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () =>
+    streamingResponse(sse(delta({ content: "partial" }), { error: { message: "503 temporarily unavailable" } })));
+  await assert.rejects(reconnect({ callbacks: { onTextDelta() {} } }), /503/);
+  assert.equal(fetch.mock.callCount(), 1);
+  fetch.mock.mockImplementation(async () =>
+    streamingResponse(sse({ error: { code: "invalid_api_key", message: "authentication temporarily unavailable" } })));
+  await assert.rejects(reconnect({ callbacks: { onRetry() {} } }), /invalid_api_key/);
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("a real socket drop after partial output reconnects only the failed request", { timeout: 4000 }, async (t) => {
+  let dropped, attempts = 0, resets = 0;
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) { /* consume request */ }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (++attempts === 1) {
+      dropped = res;
+      res.write(sse(delta({ content: "before" })));
+    } else {
+      res.end(sse(delta({ content: "after" }), "[DONE]"));
+    }
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  let visible = "";
+  const response = await reconnect({
+    patch: { baseUrl: "http://127.0.0.1:" + server.address().port + "/v1" },
+    callbacks: {
+      onTextDelta(text) {
+        visible += text;
+        if (text === "before") dropped.destroy();
+      },
+      onRetry(info) {
+        assert.ok(info.hadPartialOutput);
+        resets++;
+        visible = "";
+      },
+    },
+  });
+  assert.equal(visible, "after");
+  assert.equal(response.text, "after");
+  assert.equal(resets, 1);
+  assert.equal(attempts, 2);
+});
+
+test("a provider abort is distinct from a user cancellation", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    throw new DOMException("connection lost", "AbortError");
+  });
+  await assert.rejects(reconnect({ options: { maxRetries: 1 } }), { name: "LlmTransportError" });
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("rate limiting respects the delay cap, while exhausted quota is final", async (t) => {
+  const delays = [];
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    const message = delays.length ? "insufficient_quota" : "rate limit";
+    return new Response(message, { status: 429, headers: { "Retry-After": "90" } });
+  });
+  await assert.rejects(reconnect({
+    callbacks: { onRetry: info => delays.push(info.delayMs) },
+    options: { retryBaseDelayMs: 100, retryMaxDelayMs: 20 },
+  }), /insufficient_quota/);
+  assert.deepEqual(delays, [20]);
+  assert.equal(fetch.mock.callCount(), 2);
 });

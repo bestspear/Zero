@@ -20,12 +20,18 @@ export interface StreamCallbacks {
   onThinkingDelta?: (delta: string) => void;
   onTextDelta?: (delta: string) => void;
   onRetry?: (info: LlmRetryInfo) => void;
+  /** After backoff, include any new session context without resetting the retry budget. */
+  beforeRetry?: (info: LlmRetryInfo) => Promise<{
+    messages: MiddleMessage[];
+    systemPrompt: string;
+    tools: CoreToolSchema[];
+  } | void>;
 }
 
 export interface LlmRequestOptions {
   /** Max wait for TCP connect + HTTP response headers (TTFB). Defaults to 120s. */
   requestTimeoutMs?: number;
-  /** Max idle gap between SSE chunks / JSON body read. Defaults to 120s. */
+  /** Max idle gap between SSE progress events / timeout for a JSON response. Defaults to 120s. */
   streamInactivityTimeoutMs?: number;
   /** Max automatic retries on timeout, 408/429/5xx, or transient transport errors. Defaults to 3. */
   maxRetries?: number;
@@ -355,88 +361,66 @@ async function fetchWithTimeout(
 ): Promise<TimedFetchHandle> {
   if (signal.aborted) throw makeAbortError();
   const reqCtrl = new AbortController();
-  let timedOut = false;
-  const onCallerAbort = () => reqCtrl.abort();
-  signal.addEventListener("abort", onCallerAbort, { once: true });
-
-  const headerTimer = setTimeout(() => {
-    timedOut = true;
-    reqCtrl.abort();
-  }, timeoutMs);
-
-  const cleanup = () => {
-    clearTimeout(headerTimer);
-    signal.removeEventListener("abort", onCallerAbort);
-  };
-  const abortRequest = () => {
-    cleanup();
-    reqCtrl.abort();
-  };
-
+  const abortRequest = () => reqCtrl.abort();
+  const cleanup = () => signal.removeEventListener("abort", abortRequest);
+  signal.addEventListener("abort", abortRequest, { once: true });
   try {
-    const response = await fetch(url, { ...init, signal: reqCtrl.signal });
-    clearTimeout(headerTimer);
-    if (signal.aborted) {
-      abortRequest();
-      throw makeAbortError();
-    }
+    const response = await awaitWithSignal(
+      fetch(url, { ...init, signal: reqCtrl.signal }),
+      signal,
+      timeoutMs,
+      abortRequest,
+      "request"
+    );
+    if (signal.aborted) throw makeAbortError();
     return { response, abortRequest, cleanup };
   } catch (err) {
     cleanup();
-    if (signal.aborted) throw makeAbortError();
-    if (timedOut) {
-      throw new LlmTimeoutError(
-        `LLM request timed out after ${Math.round(timeoutMs / 1000)}s waiting for response`,
-        "request"
-      );
-    }
     throw err;
   }
 }
 
-async function readBodyWithTimeout<T>(
-  readPromise: Promise<T>,
+// Bound headers, body reads and retry preparation independently. Reject on
+// cancellation even when a transport or an async refresh ignores the signal.
+function awaitWithSignal<T>(
+  pending: Promise<T>,
   signal: AbortSignal,
-  timeoutMs: number,
-  onTimeout?: () => void
+  timeoutMs?: number,
+  abortRequest?: () => void,
+  phase: "request" | "stream" = "stream"
 ): Promise<T> {
-  if (signal.aborted) throw makeAbortError();
-  return await new Promise<T>((resolve, reject) => {
-    let settled = false;
+  return new Promise<T>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const cleanup = () => {
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
     };
     const onAbort = () => {
-      if (settled) return;
-      settled = true;
       cleanup();
-      onTimeout?.();
       reject(makeAbortError());
+      abortRequest?.();
     };
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      onTimeout?.();
-      reject(
-        new LlmTimeoutError(
-          `LLM response body stalled for ${Math.round(timeoutMs / 1000)}s without data`,
-          "stream"
-        )
-      );
-    }, timeoutMs);
-    signal.addEventListener("abort", onAbort, { once: true });
-    readPromise.then(
-      (val) => {
-        if (settled) return;
-        settled = true;
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
         cleanup();
-        resolve(val);
+        const seconds = Math.max(1, Math.round(timeoutMs / 1000));
+        reject(new LlmTimeoutError(
+          phase === "request"
+            ? `LLM request timed out after ${seconds}s waiting for response headers`
+            : `LLM response stalled for ${seconds}s without progress`,
+          phase
+        ));
+        abortRequest?.();
+      }, timeoutMs);
+    }
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    pending.then(
+      value => {
+        cleanup();
+        resolve(value);
       },
-      (err) => {
-        if (settled) return;
-        settled = true;
+      err => {
         cleanup();
         reject(signal.aborted ? makeAbortError() : err);
       }
@@ -463,25 +447,25 @@ async function sleepWithSignal(delayMs: number, signal: AbortSignal): Promise<vo
 function classifyRetryableError(
   err: unknown,
   signal: AbortSignal,
-  emittedText: boolean,
-  hasOnRetry: boolean
+  canReplay: boolean
 ): { retryable: boolean; reason: string; retryAfterMs?: number } {
-  if (signal.aborted || isAbortError(err)) {
-    return { retryable: false, reason: "aborted" };
-  }
+  if (signal.aborted) return { retryable: false, reason: "aborted" };
   if (err instanceof LlmTimeoutError) {
     return {
-      retryable: !emittedText || hasOnRetry,
+      retryable: canReplay,
       reason: err.phase === "request" ? "request timeout" : "stream timeout",
     };
   }
   if (err instanceof LlmTransportError) {
     return {
-      retryable: !emittedText || hasOnRetry,
+      retryable: canReplay,
       reason: err.code,
     };
   }
   if (err instanceof LlmHttpError) {
+    if (err.status === 429 && /insufficient.?quota|billing.?hard.?limit/i.test(err.rawBody)) {
+      return { retryable: false, reason: "quota exhausted" };
+    }
     if (RETRYABLE_HTTP_STATUSES.has(err.status)) {
       return {
         retryable: true,
@@ -492,23 +476,15 @@ function classifyRetryableError(
     return { retryable: false, reason: `HTTP ${err.status}` };
   }
   if (err instanceof LlmStreamError) {
-    // Explicit mid-stream application error after text already streamed must reject immediately
-    if (emittedText) return { retryable: false, reason: "stream error" };
-    if (
-      /(timeout|timed out|rate.?limit|overloaded|temporarily unavailable|server_error|internal_error|bad gateway|service unavailable|\b(408|429|500|502|503|504|529)\b)/i.test(
-        err.message
-      )
-    ) {
+    if (canReplay &&
+        !/(insufficient.?quota|unauthorized|invalid.?api.?key|authentication|forbidden|billing|payment|\b40[123]\b)/i.test(err.message) &&
+        /(timeout|timed out|rate.?limit|overloaded|temporarily unavailable|server_error|internal_error|bad gateway|service unavailable|connection reset|ECONNRESET|\b(408|429|500|502|503|504|52[0-49])\b)/i.test(err.message)) {
       return { retryable: true, reason: "transient stream error" };
     }
     return { retryable: false, reason: "stream error" };
   }
 
-  if (
-    err instanceof SyntaxError &&
-    !emittedText &&
-    /unexpected end of json|unterminated string/i.test(err.message)
-  ) {
+  if (err instanceof SyntaxError && canReplay && /unexpected end of json|unterminated string/i.test(err.message)) {
     return { retryable: true, reason: "truncated JSON response" };
   }
 
@@ -521,89 +497,51 @@ function classifyRetryableError(
   ) {
     const code = errObj?.cause?.code || errObj?.code;
     return {
-      retryable: !emittedText || hasOnRetry,
+      retryable: canReplay,
       reason: code ? `network ${code}` : "network error",
     };
   }
   return { retryable: false, reason: "non-retryable" };
 }
 
-type StreamReadChunk = Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>>;
+type SseEvent = "progress" | "terminal" | "stop" | void;
 
-async function readStreamChunkWithTimeout(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  signal?: AbortSignal,
-  timeoutMs = STREAM_INACTIVITY_TIMEOUT_MS,
-  onTimeout?: () => void
-): Promise<StreamReadChunk> {
-  if (signal?.aborted) {
-    throw makeAbortError();
-  }
-  return await new Promise<StreamReadChunk>((resolve, reject) => {
-    let settled = false;
-    const cleanup = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-    };
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(makeAbortError());
-    };
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      onTimeout?.();
-      reject(
-        new LlmTimeoutError(
-          `LLM stream stalled for ${Math.round(timeoutMs / 1000)}s without data`,
-          "stream"
-        )
-      );
-    }, timeoutMs);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    reader.read().then(
-      (res) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(res);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(signal?.aborted ? makeAbortError() : err);
-      }
-    );
-  });
-}
-
-// A protocol terminal event finishes a turn even if a proxy leaves the HTTP
-// response open. Check cancellation between events batched in one network read.
-async function readSseData(
+// Some proxies keep sending comments, pings and empty deltas after their
+// upstream has stopped. Measure model progress, not socket activity.
+async function readSseData<T extends object>(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
-  onData: (data: string) => "stop" | void,
-  streamTimeoutMs = STREAM_INACTIVITY_TIMEOUT_MS,
-  onTimeout?: () => void
-): Promise<{ sawDone: boolean; dataEvents: number; bytesReceived: number }> {
+  onData: (event: T, terminal: boolean) => SseEvent,
+  streamTimeoutMs: number,
+  abortRequest: () => void
+): Promise<{ sawDone: boolean; bytesReceived: number }> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  let dataEvents = 0;
   let bytesReceived = 0;
+  let terminal = false;
+  let deadline = Date.now() + streamTimeoutMs;
   try {
     while (true) {
-      const { done, value } = await readStreamChunkWithTimeout(
-        reader,
-        signal,
-        streamTimeoutMs,
-        onTimeout
-      );
       signal.throwIfAborted();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        if (terminal) return { sawDone: true, bytesReceived };
+        abortRequest();
+        throw new LlmTimeoutError("LLM stream stalled without progress", "stream");
+      }
+      let chunk: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        chunk = await awaitWithSignal(reader.read(), signal, remaining, abortRequest);
+      } catch (err) {
+        if (signal.aborted) throw makeAbortError();
+        // Once a provider has finished, a disconnected usage trailer must
+        // never cause a replay of the completed answer or its tool batch.
+        if (terminal) return { sawDone: true, bytesReceived };
+        throw err;
+      }
+      signal.throwIfAborted();
+      const { done, value } = chunk;
       if (value) bytesReceived += value.byteLength;
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
@@ -613,18 +551,46 @@ async function readSseData(
         if (!line.startsWith("data:")) continue;
         const data = line.slice(5).trim();
         if (!data) continue;
-        if (data === "[DONE]") return { sawDone: true, dataEvents, bytesReceived };
-        dataEvents += 1;
-        if (onData(data) === "stop") return { sawDone: true, dataEvents, bytesReceived };
+        if (data === "[DONE]") return { sawDone: true, bytesReceived };
+        // Ignore non-JSON pings. A broken JSON frame can hide part of
+        // a tool invocation, so retry before exposing the response.
+        if (!data.startsWith("{")) continue;
+        let payload: T;
+        try {
+          payload = JSON.parse(data) as T;
+        } catch {
+          if (terminal) continue;
+          throw new LlmTransportError("Malformed LLM stream frame", "truncated SSE frame");
+        }
+        const event = onData(payload, terminal);
         signal.throwIfAborted();
+        if (event === "stop") return { sawDone: true, bytesReceived };
+        if (terminal) continue;
+        if (event === "terminal") {
+          // Collect trailing usage even when split across chunks, but don't
+          // hold up a queue for a full timeout waiting for a proxy's FIN.
+          terminal = true;
+          deadline = Date.now() + Math.min(1000, streamTimeoutMs);
+        } else if (event === "progress") {
+          deadline = Date.now() + streamTimeoutMs;
+        }
       }
-      if (done) return { sawDone: false, dataEvents, bytesReceived };
+      if (done) return { sawDone: terminal, bytesReceived };
     }
   } finally {
-    // Never wait for a remote socket's FIN on Stop.
     void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+
+// Retain provider status/type fields even if the natural-language message
+// omits the retryable error code (e.g. Anthropic overloaded_error).
+function throwProviderError(prefix: string, error: unknown): never {
+  const fields = error && typeof error === "object" ? error as Record<string, unknown> : {};
+  const detail = typeof error === "string"
+    ? error
+    : [fields.code, fields.status, fields.type, fields.message || JSON.stringify(error)].filter(Boolean).join(" ");
+  throw new LlmStreamError(`${prefix}: ${detail.slice(0, 400)}`);
 }
 
 function sanitizeGeminiSchema(schema: unknown, depth = 0): unknown {
@@ -1093,7 +1059,7 @@ async function callOpenAiCompatible(
     }
     lastStatus = attempt.status;
     lastRetryAfterMs = parseRetryAfterMs(attempt.headers, retryMaxDelayMs);
-    lastErrText = await readBodyWithTimeout(
+    lastErrText = await awaitWithSignal(
       attempt.text(),
       signal,
       Math.min(reqTimeoutMs, 15_000),
@@ -1175,7 +1141,7 @@ async function callOpenAiCompatible(
       }
       lastStatus = strippedAttempt.status;
       lastRetryAfterMs = parseRetryAfterMs(strippedAttempt.headers, retryMaxDelayMs);
-      lastErrText = await readBodyWithTimeout(
+      lastErrText = await awaitWithSignal(
         strippedAttempt.text(),
         signal,
         Math.min(reqTimeoutMs, 15_000),
@@ -1207,7 +1173,7 @@ async function callOpenAiCompatible(
   try {
   const contentType = res.headers.get("content-type") || "";
   if (!contentType.includes("text/event-stream") || !res.body) {
-    const rawJsonText = await readBodyWithTimeout(
+    const rawJsonText = await awaitWithSignal(
       res.text(),
       signal,
       streamTimeoutMs,
@@ -1235,13 +1201,7 @@ async function callOpenAiCompatible(
         prompt_tokens_details?: { cached_tokens?: number };
       };
     };
-    if (json.error) {
-      const errMsg =
-        typeof json.error === "string"
-          ? json.error
-          : [json.error.code, json.error.message || JSON.stringify(json.error)].filter(Boolean).join(" ");
-      throw new LlmStreamError(`LLM API error: ${errMsg.slice(0, 400)}`);
-    }
+    if (json.error) throwProviderError("LLM API error", json.error);
     const msg = json.choices?.[0]?.message;
     const rawThinking = msg?.reasoning_content || msg?.reasoning || "";
     if (rawThinking) {
@@ -1287,48 +1247,31 @@ async function callOpenAiCompatible(
   const toolIndexes = new Map<string, number>();
   let lastImplicitIdx = -1;
   let usage: LlmResponse["usage"];
-  let sawFinishReason = false;
-  const sseStats = await readSseData(
-    res.body,
-    signal,
-    (dataStr) => {
-      let chunk: {
-        error?: { message?: string; code?: string | number } | string;
-        choices?: Array<{
-          finish_reason?: string | null;
-          delta?: {
-            content?: string;
-            reasoning_content?: string;
-            reasoning?: string;
-            tool_calls?: Array<{
-              index?: number;
-              id?: string;
-              function?: { name?: string; arguments?: string };
-            }>;
-          };
+  type OpenAiChunk = {
+    error?: { message?: string; code?: string | number } | string;
+    choices?: Array<{
+      finish_reason?: string | null;
+      delta?: {
+        content?: string;
+        reasoning_content?: string;
+        reasoning?: string;
+        tool_calls?: Array<{
+          index?: number;
+          id?: string;
+          function?: { name?: string; arguments?: string };
         }>;
-        usage?: {
-          prompt_tokens?: number;
-          completion_tokens?: number;
-          total_tokens?: number;
-          prompt_cache_hit_tokens?: number;
-          prompt_tokens_details?: { cached_tokens?: number };
-        };
       };
-      try {
-        chunk = JSON.parse(dataStr);
-      } catch {
-        // Ignore partial non-JSON keepalive lines
-        return;
-      }
-
-      if (chunk.error) {
-        const message = typeof chunk.error === "string"
-          ? chunk.error
-          : [chunk.error.code, chunk.error.message || JSON.stringify(chunk.error)].filter(Boolean).join(" ");
-        throw new LlmStreamError(`LLM stream error: ${message.slice(0, 400)}`);
-      }
-
+    }>;
+    usage?: {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      total_tokens?: number;
+      prompt_cache_hit_tokens?: number;
+      prompt_tokens_details?: { cached_tokens?: number };
+    };
+  };
+  const onChunk = (chunk: OpenAiChunk, terminal: boolean): SseEvent => {
+    if (!terminal && chunk.error) throwProviderError("LLM stream error", chunk.error);
     if (chunk.usage) {
       // Providers may split prompt and completion metrics over several chunks.
       // Empty final counters must not discard a real prompt measurement.
@@ -1342,13 +1285,11 @@ async function callOpenAiCompatible(
       if (typeof total_tokens === "number") usage.totalTokens = total_tokens;
     }
 
+    if (terminal) return;
     const firstChoice = chunk.choices?.[0];
-    if (firstChoice?.finish_reason) {
-      sawFinishReason = true;
-    }
-    const delta = firstChoice?.delta;
-    if (!delta) return;
     const isTerminalChunk = Boolean(firstChoice?.finish_reason);
+    const delta = firstChoice?.delta;
+    if (!delta) return isTerminalChunk ? "terminal" : undefined;
 
     const rDelta = delta.reasoning_content || delta.reasoning;
     if (rDelta) {
@@ -1412,10 +1353,13 @@ async function callOpenAiCompatible(
         tcMap.set(idx, cur);
       }
     }
-    },
-    streamTimeoutMs,
-    activeHandle.abortRequest
-  );
+    if (isTerminalChunk) return "terminal";
+    if (rDelta || delta.content || (Array.isArray(delta.tool_calls) &&
+        delta.tool_calls.some(tc => tc.id || tc.function?.name || tc.function?.arguments))) {
+      return "progress";
+    }
+  };
+  const sseStats = await readSseData(res.body, signal, onChunk, streamTimeoutMs, activeHandle.abortRequest);
 
   splitter.flush();
 
@@ -1432,21 +1376,14 @@ async function callOpenAiCompatible(
       };
     });
 
-  // Detect premature TCP/SSE disconnect without [DONE] or finish_reason so callLlm can
-  // automatically reconnect & retry (preserving clean EOF streams that delivered valid text).
-  const sawTerminal = sseStats.sawDone || sawFinishReason;
-  if (!sawTerminal) {
-    if (!text && !thinking && toolCalls.length === 0) {
-      throw new LlmTransportError(
-        "LLM SSE stream closed prematurely without any output",
-        "premature SSE EOF"
-      );
+  // Plain text at clean EOF is accepted for compatible gateways. Tool
+  // execution requires a terminal frame even if a prefix happens to parse.
+  if (!sseStats.sawDone) {
+    if (tcMap.size) {
+      throw new LlmTransportError("LLM SSE stream ended before confirming tool calls", "truncated tool stream");
     }
-    if (toolCalls.some((tc) => Boolean(tc.parseError))) {
-      throw new LlmTransportError(
-        "LLM SSE stream disconnected mid-tool-call (truncated JSON arguments)",
-        "truncated tool stream"
-      );
+    if (!text.trim()) {
+      throw new LlmTransportError("LLM SSE stream ended without an answer", "premature SSE EOF");
     }
   }
 
@@ -1652,7 +1589,7 @@ async function callAnthropic(
     }
     anthLastStatus = attempt.status;
     anthRetryAfterMs = parseRetryAfterMs(attempt.headers, retryMaxDelayMs);
-    anthLastErr = await readBodyWithTimeout(
+    anthLastErr = await awaitWithSignal(
       attempt.text(),
       signal,
       Math.min(reqTimeoutMs, 15_000),
@@ -1708,24 +1645,11 @@ async function callAnthropic(
       }
     >();
 
-    let sawStopReason = false;
-    const anthSseStats = await readSseData(
-      res.body,
-      signal,
-      (dataStr) => {
-        let ev: Record<string, unknown>;
-        try {
-          ev = JSON.parse(dataStr) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-        const evType = ev.type;
-        if (evType === "message_stop") return "stop";
-        if (evType === "error") {
-          const eObj = ev.error as { message?: string } | undefined;
-          const message = eObj?.message || JSON.stringify(ev.error || ev);
-          throw new LlmStreamError(`Anthropic stream error: ${message.slice(0, 400)}`);
-        }
+    const onChunk = (ev: Record<string, unknown>, terminal: boolean): SseEvent => {
+      const evType = ev.type;
+      if (evType === "message_stop") return "stop";
+      if (terminal && evType !== "message_delta") return;
+      if (evType === "error" || ev.error) throwProviderError("Anthropic stream error", ev.error || ev);
       if (evType === "message_start") {
         const msgObj = ev.message as {
           usage?: {
@@ -1754,14 +1678,11 @@ async function callAnthropic(
       }
       if (evType === "message_delta") {
         const deltaObj = ev.delta as { stop_reason?: unknown } | undefined;
-        if (deltaObj?.stop_reason) {
-          sawStopReason = true;
-        }
         const usageObj = ev.usage as { output_tokens?: number } | undefined;
         if (typeof usageObj?.output_tokens === "number") {
           completionTokens = usageObj.output_tokens;
         }
-        return;
+        return deltaObj?.stop_reason ? "terminal" : undefined;
       }
       if (evType === "content_block_start") {
         const idx = typeof ev.index === "number" ? ev.index : blockState.size;
@@ -1788,7 +1709,7 @@ async function callAnthropic(
           text += initText;
           cb?.onTextDelta?.(initText);
         }
-        return;
+        return "progress";
       }
       if (evType === "content_block_delta") {
         const idx = typeof ev.index === "number" ? ev.index : 0;
@@ -1807,11 +1728,10 @@ async function callAnthropic(
         } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
           st.rawInput += delta.partial_json;
         }
+        if (delta.thinking || delta.signature || delta.text || delta.partial_json) return "progress";
       }
-      },
-      streamTimeoutMs,
-      activeHandle.abortRequest
-    );
+    };
+    const anthSseStats = await readSseData(res.body, signal, onChunk, streamTimeoutMs, activeHandle.abortRequest);
 
     for (const [, st] of Array.from(blockState.entries()).sort((a, b) => a[0] - b[0])) {
       if (st.type === "thinking" && st.signature) {
@@ -1836,19 +1756,12 @@ async function callAnthropic(
       }
     }
 
-    const sawAnthTerminal = anthSseStats.sawDone || sawStopReason;
-    if (!sawAnthTerminal) {
-      if (!text && !thinking && toolCalls.length === 0 && anthropicThinkingBlocks.length === 0) {
-        throw new LlmTransportError(
-          "Anthropic SSE stream closed prematurely without any output",
-          "premature SSE EOF"
-        );
+    if (!anthSseStats.sawDone) {
+      if (Array.from(blockState.values()).some(st => st.type === "tool_use")) {
+        throw new LlmTransportError("Anthropic SSE stream ended before confirming tool calls", "truncated tool stream");
       }
-      if (toolCalls.some((tc) => Boolean(tc.parseError))) {
-        throw new LlmTransportError(
-          "Anthropic SSE stream disconnected mid-tool-call (truncated JSON arguments)",
-          "truncated tool stream"
-        );
+      if (!text.trim()) {
+        throw new LlmTransportError("Anthropic SSE stream ended without an answer", "premature SSE EOF");
       }
     }
 
@@ -1872,7 +1785,7 @@ async function callAnthropic(
     };
   }
 
-  const rawAnthText = await readBodyWithTimeout(
+  const rawAnthText = await awaitWithSignal(
     res.text(),
     signal,
     streamTimeoutMs,
@@ -1880,6 +1793,7 @@ async function callAnthropic(
   );
   const anthResponseBytes = Buffer.byteLength(rawAnthText, "utf8");
   const json = JSON.parse(rawAnthText) as {
+    error?: unknown;
     content?: Array<
       Record<string, unknown> & {
         type: string;
@@ -1900,6 +1814,7 @@ async function callAnthropic(
     };
   };
 
+  if (json.error) throwProviderError("Anthropic API error", json.error);
   for (const block of json.content || []) {
     if (block.type === "thinking") {
       if (block.thinking) {
@@ -2137,7 +2052,7 @@ async function callGemini(
     }
     gemLastStatus = attempt.status;
     gemRetryAfterMs = parseRetryAfterMs(attempt.headers, retryMaxDelayMs);
-    gemLastErr = await readBodyWithTimeout(
+    gemLastErr = await awaitWithSignal(
       attempt.text(),
       signal,
       Math.min(reqTimeoutMs, 15_000),
@@ -2162,6 +2077,7 @@ async function callGemini(
 
   const res = activeHandle.response;
   let json: {
+    error?: unknown;
     candidates?: Array<{
       content?: {
         parts?: Array<{
@@ -2181,7 +2097,7 @@ async function callGemini(
   };
   let gemResponseBytes = 0;
   try {
-    const rawGemText = await readBodyWithTimeout(
+    const rawGemText = await awaitWithSignal(
       res.text(),
       signal,
       streamTimeoutMs,
@@ -2189,6 +2105,7 @@ async function callGemini(
     );
     gemResponseBytes = Buffer.byteLength(rawGemText, "utf8");
     json = JSON.parse(rawGemText) as typeof json;
+    if (json.error) throwProviderError("Gemini API error", json.error);
   } finally {
     activeHandle.cleanup();
   }
@@ -2263,12 +2180,11 @@ export async function callLlm(
       50,
       options?.streamInactivityTimeoutMs ?? STREAM_INACTIVITY_TIMEOUT_MS
     ),
-    maxRetries: Math.max(0, Math.floor(options?.maxRetries ?? DEFAULT_MAX_RETRIES)),
+    maxRetries: options?.maxRetries !== undefined && Number.isFinite(options.maxRetries)
+      ? Math.max(0, Math.floor(options.maxRetries))
+      : DEFAULT_MAX_RETRIES,
     retryBaseDelayMs: Math.max(0, options?.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS),
-    retryMaxDelayMs: Math.max(
-      options?.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
-      options?.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS
-    ),
+    retryMaxDelayMs: Math.max(0, options?.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS),
   };
 
   const request =
@@ -2327,10 +2243,16 @@ export async function callLlm(
         },
       };
     } catch (err) {
-      if (signal.aborted || isAbortError(err)) {
-        throw makeAbortError();
+      if (signal.aborted) throw makeAbortError();
+      // Some transports surface an upstream disconnect as AbortError.
+      // Only the caller signal denotes a user-initiated Stop or steering.
+      if (isAbortError(err)) {
+        err = new LlmTransportError("Provider aborted the connection", "upstream disconnect");
       }
-      const cls = classifyRetryableError(err, signal, emittedText, Boolean(cb?.onRetry));
+      // A visible partial attempt can be replayed only if the consumer
+      // can retract it. No tool calls are published until request() succeeds.
+      const visible = (emittedText && !!cb?.onTextDelta) || (emittedThinking && !!cb?.onThinkingDelta);
+      const cls = classifyRetryableError(err, signal, !visible || !!cb?.onRetry);
       if (!cls.retryable || attempt >= resolvedOpts.maxRetries) {
         throw err;
       }
@@ -2346,15 +2268,20 @@ export async function callLlm(
           ? Math.min(resolvedOpts.retryMaxDelayMs, Math.max(cls.retryAfterMs, resolvedOpts.retryBaseDelayMs))
           : Math.min(resolvedOpts.retryMaxDelayMs, Math.round(expDelay * jitter));
 
-      cb?.onRetry?.({
+      const info: LlmRetryInfo = {
         attempt: nextAttempt,
         maxRetries: resolvedOpts.maxRetries,
         delayMs,
         reason: cls.reason,
         hadPartialOutput: emittedThinking || emittedText,
-      });
-
+      };
+      cb?.onRetry?.(info);
       await sleepWithSignal(delayMs, signal);
+      signal.throwIfAborted();
+      if (cb?.beforeRetry) {
+        const refreshed = await awaitWithSignal(cb.beforeRetry(info), signal);
+        if (refreshed) ({ systemPrompt, messages, tools } = refreshed);
+      }
     }
   }
 }

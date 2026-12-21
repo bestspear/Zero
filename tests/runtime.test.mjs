@@ -1480,3 +1480,160 @@ test("blocking subagent failure and wait() both surface explicit failure warning
   assert.match(waitToolMsg, /"failedCount":\s*1/);
   assert.match(waitToolMsg, /WARNING: 1 waited task\(s\) FAILED mid-run/);
 });
+
+function backgroundReturn(taskId, result, status = "completed") {
+  return {
+    id: "cb-" + taskId + "-" + status,
+    taskId, kind: "subagent", status, label: taskId,
+    targetSessionId: "main", sourceSessionId: "session-" + taskId,
+    summary: "background " + status, createdAt: Date.now(),
+    payload: { result: { finalOutput: result } },
+  };
+}
+
+function startPrimary(bridge, dir, runId, prompt) {
+  bridge.startRun({ conversationId: "main", runId, prompt, mode: "auto", workspacePath: dir, locale: "en-US" });
+}
+
+test("the main inbox coalesces checkpoints, rejects cross-session returns and survives a restart before wakeup", async (t) => {
+  const { sessionStore, dir } = await setup(t);
+  sessionStore.getOrCreate({ id: "main", workspacePath: dir, firstUserPrompt: "start" });
+  const add = cb => sessionStore.enqueueCallback("main", cb);
+  const checkpoint = backgroundReturn("one", "", "checkpoint");
+  const finished = backgroundReturn("one", "result");
+  assert.equal(add({ ...finished, targetSessionId: "other" }), false);
+  assert.equal(add(checkpoint), true);
+  assert.equal(add({ ...checkpoint, id: "newer" }), true);
+  assert.equal(add(finished), true);
+  assert.equal(add({ ...finished, id: "replay" }), false);
+  assert.equal(add(checkpoint), false);
+  assert.equal(add(backgroundReturn("two", "second")), true);
+  sessionStore.flushSync();
+  const disk = new SessionStore(dir);
+  assert.deepEqual(disk.markRunningAsInterrupted(), ["main"]);
+  assert.deepEqual(disk.markRunningAsInterrupted(), []);
+  assert.deepEqual(disk.drainCallbacks("main").map(cb => cb.id), [finished.id, "cb-two-completed"]);
+});
+
+test("ordinary user input wins a simultaneous idle wakeup and preserves both results once", async (t) => {
+  const { openBridge, requests, events, dir } = await setup(t, [textReply("started"), textReply("combined")]);
+  const bridge = openBridge();
+  startPrimary(bridge, dir, "initial", "base");
+  await until(() => !bridge.listActiveRuns().length, "main did not settle");
+  bridge.handleAsyncCallback(backgroundReturn("one", "EARLY_ONE"));
+  bridge.handleAsyncCallback(backgroundReturn("two", "EARLY_TWO"));
+  startPrimary(bridge, dir, "user", "NEW_DIRECTIVE");
+  await until(() => !bridge.listActiveRuns().length, "user turn did not settle");
+  await delay(45);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(events.filter(e => e.type === "run_started").map(e => e.runId), ["initial", "user"]);
+  const body = JSON.stringify(requests[1].body.messages);
+  for (const token of ["EARLY_ONE", "EARLY_TWO"]) assert.equal(body.split(token).length - 1, 1);
+  assert.match(body, /NEW_DIRECTIVE/);
+  assert.equal(bridge.sessionStore.get("main").latestUserPrompt, "NEW_DIRECTIVE");
+  assert.deepEqual(bridge.sessionStore.get("main").pendingCallbacks, []);
+});
+
+test("a submitted turn racing a callback tool preserves the tool, adopts its UI ID and handles a second return", async (t) => {
+  const { openBridge, requests, events, dir } = await setup(t, [
+    textReply("started"), calls(["browser", { action: "snapshot" }]), textReply("combined"),
+  ]);
+  let release;
+  const bridge = openBridge({ executeTool: () => new Promise(resolve => { release = resolve; }) });
+  startPrimary(bridge, dir, "initial", "base");
+  await until(() => !bridge.listActiveRuns().length, "main did not settle");
+  bridge.handleAsyncCallback(backgroundReturn("one", "ALPHA_FINDING"));
+  await until(() => release, "callback did not start its tool");
+  const callbackRun = bridge.listActiveRuns()[0].runId;
+  startPrimary(bridge, dir, "submitted", "USER_PRIORITY");
+  startPrimary(bridge, dir, "submitted", "USER_PRIORITY");
+  bridge.handleAsyncCallback(backgroundReturn("two", "BETA_FINDING"));
+  await delay(30);
+  assert.equal(requests.length, 2, "a second primary request interrupted an active tool");
+  release({ ok: true, data: { answer: "TOOL_FINDING" } });
+  await until(() => events.some(e => e.type === "run_completed" && e.runId === "submitted"), "did not finish submitted turn");
+  assert.equal(requests.length, 3);
+  const body = JSON.stringify(requests[2].body.messages);
+  for (const token of ["ALPHA_FINDING", "BETA_FINDING", "TOOL_FINDING"]) assert.equal(body.split(token).length - 1, 1);
+  assert.match(body, /USER_PRIORITY/);
+  assert.match(body, /Concurrent Context Synthesis/);
+  assert.equal(events.filter(e => e.type === "interjection_absorbed").length, 0);
+  assert.deepEqual(events.filter(e => e.adoptedFromRunId === callbackRun).map(e => e.runId), ["submitted"]);
+  const history = bridge.sessionStore.get("main").middleMessages;
+  assert.equal(history.filter(m => m.content.includes("USER_PRIORITY")).length, 1);
+  assert.deepEqual(validateMessageProtocol(history), []);
+});
+
+test("a callback at the final microtask boundary gets a distinct stream block without restarting the run", async (t) => {
+  const { run, sessionStore, events, requests } = await setup(t, [textReply("initial reply"), textReply("final reply")]);
+  const update = sessionStore.update.bind(sessionStore);
+  let queued = false;
+  sessionStore.update = (session) => {
+    update(session);
+    if (!queued && session.middleMessages.at(-1)?.content === "initial reply") {
+      queued = true;
+      queueMicrotask(() => sessionStore.enqueueCallback("main", backgroundReturn("late", "AT_BOUNDARY")));
+    }
+  };
+  await run();
+  assert.equal(requests.length, 2);
+  assert.match(JSON.stringify(requests[1].body.messages), /AT_BOUNDARY/);
+  assert.equal(new Set(events.filter(e => e.type === "text_delta").map(e => e.blockId)).size, 2);
+  assert.equal(events.filter(e => e.type === "run_started").length, 1);
+  assert.equal(events.filter(e => e.type === "run_completed").length, 1);
+});
+
+test("a failed primary holds late returns for explicit resume without restarting its retry budget", async (t) => {
+  const { openBridge, requests, dir, events } = await setup(t, [{ error: { message: "bad input" } }, textReply("recovered")]);
+  const bridge = openBridge();
+  startPrimary(bridge, dir, "initial", "base");
+  await until(() => events.some(e => e.type === "run_error"), "main did not fail");
+  bridge.handleAsyncCallback(backgroundReturn("one", "SAVED_WHILE_FAILED"));
+  await delay(45);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(bridge.listActiveRuns(), []);
+  assert.equal(bridge.resumeSession("main").started, true);
+  await until(() => !bridge.listActiveRuns().length, "manual resume did not finish");
+  assert.equal(requests.length, 2);
+  assert.equal(JSON.stringify(requests[1].body.messages).split("SAVED_WHILE_FAILED").length - 1, 1);
+  assert.equal(bridge.sessionStore.get("main").pendingCallbacks.length, 0);
+});
+
+test("duplicate steering IPC cannot interrupt its own continuation or duplicate a user message", async (t) => {
+  const { openBridge, requests, events, dir } = await setup(t, [null, null]);
+  const bridge = openBridge();
+  startPrimary(bridge, dir, "initial", "base");
+  await until(() => events.some(e => e.type === "text_delta"), "main stream missing");
+  const item = { id: "same-id", prompt: "KEEP_THIS_DIRECTIVE" };
+  bridge.interjectSession("main", item);
+  bridge.interjectSession("main", item);
+  await until(() => requests.length === 2, "missing continuation");
+  bridge.interjectSession("main", item);
+  await delay(35);
+  assert.equal(requests.length, 2);
+  assert.equal(events.filter(e => e.type === "interjection_absorbed").length, 1);
+  assert.deepEqual(bridge.sessionStore.get("main").pendingInterjections, []);
+  requests[1].res.end("data: [DONE]\n\n");
+  await until(() => !bridge.listActiveRuns().length, "continuation did not finish");
+  assert.equal(events.filter(e => e.type === "run_completed").length, 1);
+});
+
+test("shutdown before an idle wakeup restores both completed results in one continuation", async (t) => {
+  const { openBridge, requests, events, dir } = await setup(t, [textReply("ready"), textReply("recovered")]);
+  const before = openBridge();
+  startPrimary(before, dir, "initial", "base");
+  await until(() => !before.listActiveRuns().length, "initial turn did not settle");
+  before.handleAsyncCallback(backgroundReturn("one", "ONE_AT_EXIT"));
+  before.handleAsyncCallback(backgroundReturn("two", "TWO_AT_EXIT"));
+  before.dispose();
+  const after = openBridge();
+  events.length = 0;
+  assert.deepEqual(after.triggerAutoResume().autoResumedIds, ["main"]);
+  await until(() => !after.listActiveRuns().length, "restart did not settle");
+  assert.equal(requests.length, 2);
+  assert.equal(events.filter(e => e.type === "callback_received").length, 2);
+  const content = JSON.stringify(requests[1].body.messages);
+  for (const marker of ["ONE_AT_EXIT", "TWO_AT_EXIT"]) assert.equal(content.split(marker).length - 1, 1);
+  assert.equal(after.sessionStore.get("main").latestUserPrompt, "base");
+  assert.deepEqual(after.triggerAutoResume().autoResumedIds, []);
+});

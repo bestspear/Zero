@@ -171,6 +171,8 @@ export interface SessionLastRunConfig {
 
 export interface PendingInterjection {
   id: string;
+  /** Already rendered user turn that raced an automatic callback wakeup. */
+  submittedRunId?: string;
   prompt: string;
   attachments?: Array<{ id?: string; name: string; path: string; kind: string; mimeType?: string }>;
   createdAt: number;

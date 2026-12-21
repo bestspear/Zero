@@ -2,7 +2,6 @@ import { app, type BrowserWindow } from "electron";
 import path from "node:path";
 import {
   AgentLoopEngine,
-  formatCallbacksForContext,
   type AgentLoopRunInput,
 } from "./agent/agentLoop";
 import { ConfigStore } from "./agent/configStore";
@@ -55,6 +54,7 @@ export class AgentBridge {
   private loopEngine: AgentLoopEngine;
   private activeUsageRange: UsageTimeRange = "30d";
   private autoResumeTriggered = false;
+  private callbackWakeups = new Map<string, ReturnType<typeof setTimeout>>();
   private disposed = false;
   private shuttingDown = false;
   private reconnect: {
@@ -122,6 +122,8 @@ export class AgentBridge {
 
   prepareShutdown() {
     this.shuttingDown = true;
+    for (const timer of this.callbackWakeups.values()) clearTimeout(timer);
+    this.callbackWakeups.clear();
     this.rejectAllPendingApprovals();
     this.loopEngine.prepareShutdown();
     this.usageStore.flushSync();
@@ -130,10 +132,7 @@ export class AgentBridge {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
-    this.rejectAllPendingApprovals();
-    this.loopEngine.prepareShutdown();
-    this.usageStore.flushSync();
-    this.taskManager.disposeAll();
+    this.prepareShutdown();
     this.mcpManager.disposeAll();
   }
 
@@ -415,6 +414,7 @@ export class AgentBridge {
   }
 
   cancelSession(conversationId: string, runId?: string) {
+    this.clearCallbackWakeup(conversationId);
     // Reject approvals belonging to this conversation OR any of its child subagents
     for (const [id, item] of this.pendingApprovals.entries()) {
       if (
@@ -446,6 +446,12 @@ export class AgentBridge {
     }
   ): { ok: boolean; mode: "interjected" | "run_now" } {
     if (this.loopEngine.isSessionRunning(conversationId)) {
+      // Retrying a renderer IPC acknowledgement must not abort a newer
+      // inference or append the same steering message a second time.
+      if (this.loopEngine.hasAbsorbedInput(conversationId, payload.id) ||
+          this.sessionStore.get(conversationId)?.pendingInterjections?.some(item => item.id === payload.id)) {
+        return { ok: true, mode: "interjected" };
+      }
       this.sessionStore.enqueueInterjection(conversationId, {
         id: payload.id,
         prompt: payload.prompt,
@@ -466,64 +472,60 @@ export class AgentBridge {
     return { ok: true, removed };
   }
 
-  /**
-   * Defense-in-depth drain invoked right after a session unregisters its active run:
-   * if any async subagent/task callback slipped into `pendingCallbacks` (e.g. during
-   * `/compact` or a run teardown tick), deliver it cleanly instead of stranding it.
-   */
-  private flushPendingCallbacksIfIdle(sessionId: string) {
-    if (this.disposed || this.shuttingDown) return;
-    if (this.loopEngine.isSessionRunning(sessionId)) return;
-    const target = this.sessionStore.get(sessionId);
-    if (
-      !target ||
-      target.role !== "primary" ||
-      target.status === "paused" ||
-      target.status === "cancelled" ||
-      target.status === "interrupted" ||
-      target.stopReason === "user_paused"
-    ) {
-      return;
-    }
-    const pending = this.sessionStore.drainCallbacks(sessionId);
-    if (pending.length === 0) return;
-
-    const first = pending[0];
-    const runId = `run-cb-${Date.now().toString(36)}-${first.id}`;
-    const hasFailed = pending.some((c) => c.status === "failed");
-    const wakeupPrompt = hasFailed
-      ? `${formatCallbacksForContext(
-          pending
-        )}\n\n⚠️ 注意：以上后台子 Agent / 任务中存在中途失败项。请务必明确感知失败原因、失败前的阶段性进度与计划状态，不要将其视为成功，并决定：重新调整参数/范围重试、由主 Agent 直接接管补齐，或更新当前计划并向用户如实汇报影响与下一步建议。`
-      : `${formatCallbacksForContext(
-          pending
-        )}\n\n以上后台任务/子 Agent 在上一阶段结束时返回，请整合这些结果与当前会话进展，更新当前计划并继续处理或给出清晰汇总。`;
-    this.startRun({
-      runId,
-      conversationId: sessionId,
-      workspacePath: target.workspacePath,
-      prompt: wakeupPrompt,
-      mode: target.lastRunConfig?.mode || "auto",
-      providerId: target.lastRunConfig?.providerId,
-      model: target.lastRunConfig?.model,
-      locale: target.lastRunConfig?.locale,
-      isCallbackWakeup: true,
-    });
+  private clearCallbackWakeup(sessionId: string) {
+    const timer = this.callbackWakeups.get(sessionId);
+    if (timer) clearTimeout(timer);
+    this.callbackWakeups.delete(sessionId);
   }
 
-  // A worker can finish while a nested background worker is still running.
-  // Report its failure to the nearest live owner, or to the primary session.
-  // Never revive a finished worker or cross a pause/deletion boundary.
+  // Coalesce simultaneous completions and yield the session to a user/FIFO
+  // turn already on its way over IPC. Only the loop consumes the inbox.
+  private flushPendingCallbacksIfIdle(sessionId: string) {
+    if (this.disposed || this.shuttingDown || this.callbackWakeups.has(sessionId) ||
+        this.loopEngine.isSessionRunning(sessionId)) return;
+    const current = this.sessionStore.get(sessionId);
+    if (!current?.pendingCallbacks.length || current.role !== "primary" ||
+        current.status !== "idle" && current.status !== "completed") return;
+
+    const timer = setTimeout(() => {
+      this.callbackWakeups.delete(sessionId);
+      const target = this.sessionStore.get(sessionId);
+      if (this.disposed || this.shuttingDown || target !== current ||
+          this.loopEngine.isSessionRunning(sessionId) || !target.pendingCallbacks.length ||
+          target.stopReason === "user_paused" ||
+          (target.status !== "idle" && target.status !== "completed")) return;
+      const cfg = target.lastRunConfig;
+      const provider = this.configStore.resolveLlmConfig({
+        providerId: cfg?.providerId, modelId: cfg?.model,
+      });
+      if (!provider || (provider.provider !== "ollama" && !provider.apiKey.trim())) return;
+      this.startRun({
+        runId: `run-cb-${Date.now().toString(36)}-${target.pendingCallbacks[0].id}`,
+        conversationId: sessionId,
+        workspacePath: target.workspacePath,
+        prompt: "",
+        mode: cfg?.mode || "auto",
+        providerId: cfg?.providerId,
+        model: cfg?.model,
+        locale: cfg?.locale,
+        isCallbackWakeup: true,
+      });
+    }, 20);
+    timer.unref?.();
+    this.callbackWakeups.set(sessionId, timer);
+  }
+
+  // The worker that launched a background child can finish first. Forward
+  // its final result to the nearest live ancestor, never to an unrelated chat.
   private handleAsyncCallback(envelope: CallbackEnvelope) {
     if (this.disposed || this.shuttingDown || envelope.status === "cancelled") return;
-    const isChildFailure = envelope.kind === "subagent" && envelope.status === "failed";
     let target = this.sessionStore.get(envelope.targetSessionId);
     const visited = new Set<string>();
     while (target) {
       if (visited.has(target.id) || target.status === "paused" || target.status === "cancelled" ||
           target.status === "interrupted" || target.stopReason === "user_paused") return;
       if (target.role === "primary" || this.loopEngine.isSessionRunning(target.id)) break;
-      if (!isChildFailure || !target.parentSessionId) return;
+      if (envelope.kind !== "subagent" || envelope.status === "checkpoint" || !target.parentSessionId) return;
       visited.add(target.id);
       target = this.sessionStore.get(target.parentSessionId);
     }
@@ -534,68 +536,23 @@ export class AgentBridge {
         targetSessionId: target.id,
         payload: { ...envelope.payload, originalParentSessionId: envelope.targetSessionId },
       };
-      this.taskManager.notifySubagentFailure(target.id, envelope.taskId);
+      if (envelope.status === "failed") this.taskManager.notifySubagentFailure(target.id, envelope.taskId);
     }
 
-    if (this.loopEngine.isSessionRunning(target.id)) {
-      this.emit({
-        runId: `cb-ev-${envelope.id}`,
-        conversationId: envelope.targetSessionId,
-        type: "callback_received",
-        callback: envelope,
-        ...(target.role === "subagent"
-          ? {
-              isSubagentEvent: true,
-              parentConversationId: target.parentSessionId,
-              subagentSessionId: target.id,
-              subagentTitle: target.title,
-            }
-          : {}),
-      });
-      this.sessionStore.enqueueCallback(envelope.targetSessionId, envelope);
-      return;
-    }
-
-    // Emit callback notification event onto the target primary conversation timeline
+    if (!this.sessionStore.enqueueCallback(target.id, envelope)) return;
     this.emit({
       runId: `cb-ev-${envelope.id}`,
-      conversationId: envelope.targetSessionId,
+      conversationId: target.id,
       type: "callback_received",
       callback: envelope,
+      ...(target.role === "subagent" ? {
+        isSubagentEvent: true,
+        parentConversationId: target.parentSessionId,
+        subagentSessionId: target.id,
+        subagentTitle: target.title,
+      } : {}),
     });
-
-    // Target session is idle -> wake it up cleanly with the callback payload
-    const runId = `run-cb-${Date.now().toString(36)}-${envelope.id}`;
-    const kindLabel =
-      envelope.kind === "subagent" ? "子Agent" : envelope.kind === "mcp" ? "MCP任务" : "后台命令";
-    const cancelHint =
-      envelope.kind === "subagent"
-        ? `subagent({ action: "cancel", taskId: "${envelope.taskId}" })`
-        : envelope.kind === "mcp"
-          ? `mcp({ action: "cancel", taskId: "${envelope.taskId}" })`
-          : `exec({ action: "kill", taskId: "${envelope.taskId}" })`;
-    const wakeupPrompt =
-      envelope.status === "checkpoint"
-        ? `[20分钟执行巡检回调 | taskId=${envelope.taskId} | 类型=${kindLabel} | 状态=仍在运行]\n摘要：${envelope.summary}\n实时快照（含已运行耗时、状态/输出尾部）：\n${JSON.stringify(
-            envelope.payload,
-            null,
-            2
-          ).slice(0, 4500)}\n\n请检查该任务是否在正常推进还是已经卡死：\n1. 若仍在正常推进：可调用 \`wait({ taskIds: ["${envelope.taskId}"] })\` 继续挂载等待下一个 20 分钟周期，或回复继续后台等待最终完成回调；\n2. 若确认已卡死/死锁：请调用 \`${cancelHint}\` 终止并调整方案。`
-        : envelope.status === "failed"
-          ? `${formatCallbacksForContext([envelope])}\n\n⚠️ 注意：后台${kindLabel}「${envelope.label}」中途执行失败！请立即感知失败原因、失败前的最后操作与阶段性产物（如有），切勿忽略或当作成功；请根据实际情况决定重新派发重试、由主 Agent 直接接管完成，或更新计划并向用户清晰说明失败原因与应对方案。`
-          : `${formatCallbacksForContext([envelope])}\n\n请基于以上异步返回结果整合当前会话上下文，更新当前计划并继续处理任务或给出清晰汇总。`;
-
-    this.startRun({
-      runId,
-      conversationId: envelope.targetSessionId,
-      workspacePath: target.workspacePath,
-      prompt: wakeupPrompt,
-      mode: target.lastRunConfig?.mode || "auto",
-      providerId: target.lastRunConfig?.providerId,
-      model: target.lastRunConfig?.model,
-      locale: target.lastRunConfig?.locale,
-      isCallbackWakeup: true,
-    });
+    this.flushPendingCallbacksIfIdle(target.id);
   }
 
   getRuntimeInfo() {
@@ -773,7 +730,9 @@ export class AgentBridge {
   }
 
   startRun(request: AgentRunRequest): void {
-    if (this.disposed) return;
+    if (this.disposed || this.shuttingDown) return;
+    this.clearCallbackWakeup(request.conversationId);
+    if (this.loopEngine.adoptUserTurnDuringWakeup(request)) return;
     void this.loopEngine.run(request, this.createHooks()).catch((err) => {
       console.error("[Zero AgentBridge] run failed:", err);
     });

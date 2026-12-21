@@ -269,7 +269,10 @@ function normalizePendingInterjections(raw: unknown): {
         : `intj-mig-${Date.now().toString(36)}-${items.length}`;
     const createdAt =
       typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : Date.now();
-    items.push({ id, prompt, ...(attachments && attachments.length > 0 ? { attachments } : {}), createdAt });
+    items.push({
+      id, prompt, ...(attachments && attachments.length > 0 ? { attachments } : {}), createdAt,
+      ...(typeof obj.submittedRunId === "string" ? { submittedRunId: obj.submittedRunId } : {}),
+    });
   }
   return { items, changed };
 }
@@ -613,7 +616,11 @@ export class SessionStore {
       changed = true;
     };
     for (const session of this.sessions.values()) {
-      if (session.status !== "running" || session.stopReason === "user_paused") continue;
+      // An idle session may have received a return immediately before exit,
+      // while the coalesced wakeup was still pending.
+      const awaitingWakeup = session.role === "primary" && session.status === "idle" &&
+        session.pendingCallbacks.length > 0;
+      if ((!awaitingWakeup && session.status !== "running") || session.stopReason === "user_paused") continue;
       markInterrupted(session);
       if (session.role !== "subagent") continue;
 
@@ -821,13 +828,18 @@ export class SessionStore {
     return true;
   }
 
-  enqueueCallback(sessionId: string, callback: CallbackEnvelope) {
+  enqueueCallback(sessionId: string, callback: CallbackEnvelope): boolean {
     const rec = this.sessions.get(sessionId);
-    if (!rec) return;
-    if (rec.pendingCallbacks.some((existing) => existing.id === callback.id)) return;
+    if (!rec || callback.targetSessionId !== sessionId) return false;
+    if (rec.pendingCallbacks.some(item => item.id === callback.id ||
+        (item.taskId === callback.taskId && item.status !== "checkpoint"))) return false;
+    // A final result supersedes its live snapshots. Never advise the model
+    // to reattach to a task that finished while the current tool was running.
+    rec.pendingCallbacks = rec.pendingCallbacks.filter(item => item.taskId !== callback.taskId);
     rec.pendingCallbacks.push(callback);
     rec.updatedAt = Date.now();
     this.persist();
+    return true;
   }
 
   drainCallbacks(sessionId: string): CallbackEnvelope[] {

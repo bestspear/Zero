@@ -17,7 +17,7 @@
     "dev": "vite",
     "test": "npm run test:unit && npm run test:desktop",
     "test:unit": "tsc -p tsconfig.electron.json && node --test tests/*.test.mjs",
-    "test:desktop": "npm run build && node tests/desktop/providers.mjs && node tests/desktop/flows.mjs && node tests/desktop/reload.mjs && node tests/desktop/activity.mjs && node tests/desktop/subagent-failure.mjs && node tests/desktop/tools.mjs && node tests/desktop/workspace.mjs && node tests/desktop/preview.mjs && node tests/desktop/preview-projects.mjs && node tests/desktop/images.mjs && node tests/desktop/artifacts.mjs && node tests/desktop/compaction.mjs",
+    "test:desktop": "npm run build && node tests/desktop/providers.mjs && node tests/desktop/flows.mjs && node tests/desktop/reload.mjs && node tests/desktop/activity.mjs && node tests/desktop/subagent-failure.mjs && node tests/desktop/concurrent.mjs && node tests/desktop/tools.mjs && node tests/desktop/workspace.mjs && node tests/desktop/preview.mjs && node tests/desktop/preview-projects.mjs && node tests/desktop/images.mjs && node tests/desktop/artifacts.mjs && node tests/desktop/compaction.mjs",
     "test:relay": "npm run build && node tests/desktop/live.mjs",
     "build:web": "tsc --noEmit && vite build",
     "build:electron": "node scripts/build-electron.mjs",

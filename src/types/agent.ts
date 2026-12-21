@@ -313,7 +313,7 @@ export interface Conversation {
 }
 
 export interface SessionSummaryRecord {
-  pendingInterjections?: QueuedPromptItem[];
+  pendingInterjections?: Array<QueuedPromptItem & { submittedRunId?: string }>;
   id: string;
   title: string;
   role: "primary" | "subagent";
@@ -420,6 +420,8 @@ export type AgentEvent = (
       conversationId: string;
       timestamp: number;
       isResume?: boolean;
+      /** The renderer had already submitted this turn as a background callback woke its owner. */
+      adoptedFromRunId?: string;
       resumeReason?: "user_resume" | "auto_restart";
     }
   | { type: "focus_updated"; runId: string; conversationId: string; timestamp: number; focus: string }

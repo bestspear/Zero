@@ -83,6 +83,7 @@ const cancellingConversationIds = new Set<string>();
 const resumingConversationIds = new Set<string>();
 const cancelledInterjectionIds = new Set<string>();
 let activeModelUpdateSeq = 0;
+let taskRefreshSeq = 0;
 let modelWindowWrite = Promise.resolve();
 function markInterjectionCancelled(interjectionId: string) {
   if (!interjectionId) return;
@@ -152,6 +153,25 @@ function sanitizeFinishedBlocks(
     return b;
   });
   return changed ? next : blocks;
+}
+
+// Several workers may finish in one turn of the event loop. The wakeup
+// names the first callback. Only coalesce the contiguous notes from that
+// callback onward, never an intervening user or assistant turn.
+function joinCallbackNotes(messages: Conversation["messages"], runId: string) {
+  if (!runId.startsWith("run-cb-")) return null;
+  const notes: AssistantMessage[] = [];
+  for (let i = messages.length - 1; i >= 0; --i) {
+    const note = messages[i];
+    if (note.role !== "assistant" || !note.runId.startsWith("cb-ev-") || note.status !== "done") break;
+    notes.push(note);
+    if (!runId.endsWith("-" + note.runId.slice("cb-ev-".length))) continue;
+    return [
+      ...messages.slice(0, i),
+      { ...note, runId, status: "streaming" as const, blocks: notes.reverse().flatMap(m => m.blocks) },
+    ];
+  }
+  return null;
 }
 
 function isBrokenFrontendWorkspacePath(p: string | undefined): boolean {
@@ -1640,6 +1660,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const unsubMcp = agentDesktopBridge.onMcpChanged((servers) => {
       set({ mcpServers: servers });
     });
+    const tasksBeforeAttach = get().runningTasks;
     const unsubTasks = agentDesktopBridge.onTasksChanged((tasks) => {
       set({ runningTasks: tasks });
     });
@@ -1694,12 +1715,25 @@ export const useAppStore = create<AppState>((set, get) => ({
     for (const r of subRecords) {
       hydratedSubs[r.id] = hydrateSubagentFromRecord(r);
     }
+    const replayedTerminals = new Set([...events, ...incoming]
+      .filter(e => e.isSubagentEvent &&
+        (e.type === "run_completed" || e.type === "run_error" || e.type === "run_cancelled"))
+      .map(e => e.subagentSessionId || e.conversationId));
+    const restoreLiveSub = (sub: SubagentViewState) => {
+      const record = hydratedSubs[sub.id];
+      // The renderer can detach just as a worker finishes. A cached stream
+      // may replace a terminal record only if replay will close it again.
+      if (sub.status === "running" && record && record.status !== "running" && !replayedTerminals.has(sub.id)) return;
+      hydratedSubs[sub.id] = sub;
+    };
     const backendModelByConv = new Map<string, { providerId?: string; model?: string }>();
     const pending: Record<string, QueuedPromptItem[]> = {};
     const backendPlanByConv = new Map<string, StepItem[]>();
     for (const bs of backendSessions) {
       if (bs.pendingInterjections?.length && bs.role === "primary") {
-        pending[bs.id] = bs.pendingInterjections.map(item => ({
+        // A user/FIFO turn adopted by a callback already owns a timeline
+        // entry. It must never appear in the steering tray or rejoin FIFO.
+        pending[bs.id] = bs.pendingInterjections.filter(item => !item.submittedRunId).map(item => ({
           ...item, attachments: sanitizePersistedAttachments(item.attachments),
         }));
       }
@@ -1726,13 +1760,14 @@ export const useAppStore = create<AppState>((set, get) => ({
           if (sub?.status === "running" && sub.messages?.[0]?.runId &&
               sub.messages[0].runId === activeRunByConv.get(sub.id) &&
               Array.isArray(sub.messages[0].blocks)) {
-            hydratedSubs[sub.id] = sub;
+            restoreLiveSub(sub);
           }
         }
       }
     } catch {
       // If the cache is unavailable the persisted session remains usable.
     }
+    for (const sub of Object.values(get().subagentsById)) restoreLiveSub(sub);
 
     const backendDefault =
       config.activeProviderId && config.activeModelId
@@ -1752,10 +1787,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       skillsSnapshot: skills,
       coreTools,
       mcpServers,
-      runningTasks,
+      // While the other IPC snapshots were pending, a newer task list
+      // could have arrived after a worker finished or another was launched.
+      runningTasks: prev.runningTasks === tasksBeforeAttach ? runningTasks : prev.runningTasks,
       ...(usageSnap ? { usageSnapshot: usageSnap } : {}),
       pendingInterjectionsByConversation: { ...pending, ...prev.pendingInterjectionsByConversation },
-      subagentsById: { ...hydratedSubs, ...prev.subagentsById },
+      subagentsById: hydratedSubs,
       conversations: prev.conversations.map((c) => {
         let next = c;
         const liveRunId = activeRunByConv.get(c.id);
@@ -2230,8 +2267,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeChangePath: filePath,
     })),
   refreshRunningTasks: async () => {
+    const seq = ++taskRefreshSeq;
+    const previous = get().runningTasks;
     const tasks = await agentDesktopBridge.listTasks();
-    set({ runningTasks: tasks });
+    if (seq === taskRefreshSeq && get().runningTasks === previous) set({ runningTasks: tasks });
   },
   setCommandPaletteOpen: (open) =>
     set(
@@ -3276,8 +3315,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       // Stop active LLM run, pending approvals, queued callbacks, and all running commands/MCP/subagents for this session
       await agentDesktopBridge.cancelSession(conv.id, runId);
-      const [remaining, resumable] = await Promise.all([
-        agentDesktopBridge.listTasks(),
+      const [, resumable] = await Promise.all([
+        get().refreshRunningTasks(),
         agentDesktopBridge.listResumableSessions(),
       ]);
       set((s) => {
@@ -3288,7 +3327,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         for (const item of resumable) {
           if (!activeIds.has(item.id)) resMap[item.id] = item;
         }
-        return { runningTasks: remaining, resumableSessions: resMap };
+        return { resumableSessions: resMap };
       });
     } finally {
       cancellingConversationIds.delete(conv.id);
@@ -3340,8 +3379,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   cancelTask: async (taskId) => {
     await agentDesktopBridge.cancelTask(taskId);
-    const remaining = await agentDesktopBridge.listTasks();
-    set({ runningTasks: remaining });
+    await get().refreshRunningTasks();
   },
 
   loadSubagentsForConversation: async (parentConversationId) => {
@@ -3352,19 +3390,36 @@ export const useAppStore = create<AppState>((set, get) => ({
       const next = { ...state.subagentsById };
       for (const r of records) {
         const existing = next[r.id];
-        // A newer failure snapshot repairs a missed terminal IPC event. Keep
+        // A newer terminal snapshot repairs a missed IPC event. Keep
         // live diffs and approvals, which the persisted transcript does not contain.
         if (existing) {
           const existingHasContent = (existing.messages[0]?.blocks.length ?? 0) > 0;
           if (existing.status !== "running" || r.updatedAt < existing.updatedAt) continue;
-          if (existingHasContent && r.status === "failed") {
+          if (existingHasContent && r.status && r.status !== "running" && r.status !== "idle") {
             const restored = hydrateSubagentFromRecord(r);
             const msg = restored.messages[0];
-            const blocks = sanitizeFinishedBlocks(existing.messages[0].blocks)
-              .map(b => b.kind === "steps" ? { ...b, steps: restored.plan } : b);
-            const partial = [...msg.blocks].reverse().find(b => b.kind === "text");
-            if (partial && !blocks.some(b => b.kind === "text" && b.content.trim() === partial.content.trim())) {
-              blocks.push(partial);
+            const cancelNote = restored.status === "cancelled" ? TRANSLATIONS[state.locale].store.cancelledByUser : undefined;
+            const results = new Map(r.middleMessages.filter(m => m.role === "tool").map(m => [m.toolCallId, m]));
+            const livePrefix = existing.messages[0].runId + "-tc-";
+            const blocks = sanitizeFinishedBlocks(existing.messages[0].blocks.map(b => {
+              if (b.kind === "steps") return { ...b, steps: restored.plan };
+              if (b.kind !== "tool_call" || b.status !== "running") return b;
+              const callId = b.id.startsWith(livePrefix)
+                ? b.id.slice(livePrefix.length).replace(/^\d+-/, "")
+                : b.id;
+              const result = results.get(callId);
+              return result ? { ...b, output: result.content, status: result.status ?? ("success" as const) } : b;
+            }), cancelNote);
+            const finalText = [...msg.blocks].reverse().find(b => b.kind === "text");
+            if (finalText && !blocks.some(b => b.kind === "text" && b.content.trim() === finalText.content.trim())) {
+              let index = blocks.length - 1;
+              while (index >= 0 && blocks[index].kind !== "text") index--;
+              const last = blocks[index];
+              if (last?.kind === "text" && finalText.content.startsWith(last.content)) {
+                blocks[index] = { ...last, content: finalText.content };
+              } else {
+                blocks.push(finalText);
+              }
             }
             next[r.id] = { ...restored, messages: [{ ...msg, blocks }] };
             continue;
@@ -3448,8 +3503,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       await agentDesktopBridge.cancelTask(sub.taskId);
     }
     await agentDesktopBridge.cancelSession(subagentId);
-    const remaining = await agentDesktopBridge.listTasks();
-    set({ runningTasks: remaining });
+    await get().refreshRunningTasks();
   },
 
   resolveApproval: async (conversationId, runId, approvalId, decision) => {
@@ -3615,6 +3669,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             break;
 
           case "run_started":
+            if (msg.status === "waiting_approval") return { eventTrace: nextTrace };
             nextSub = { ...nextSub, status: "running", messages: [{ ...msg, status: "streaming" }] };
             break;
 
@@ -3976,13 +4031,37 @@ export const useAppStore = create<AppState>((set, get) => ({
           !isManualStop && (!conv.activeRunId || conv.activeRunId !== event.runId);
 
         if (event.type === "run_started") {
-          // Drop any racing run_started while this conversation is actively being stopped
-          if (conv.messages.some(m => m.role === "assistant" && m.runId === event.runId &&
-              m.status !== "streaming" && m.status !== "waiting_approval")) return conv;
+          if (conv.activeRunId === event.runId && conv.status === "waiting_approval") return conv;
           if (cancellingConversationIds.has(conv.id)) {
             markRunCancelled(event.runId);
             return conv;
           }
+          // A reload can see the old callback controller while its submitted
+          // turn is already saved locally. Rebind it instead of starting a
+          // second assistant bubble or dropping the adopted turn as stale.
+          if (event.adoptedFromRunId && conv.activeRunId === event.adoptedFromRunId) {
+            const previous = conv.messages.find((m): m is AssistantMessage =>
+              m.role === "assistant" && m.runId === event.adoptedFromRunId);
+            const submitted = conv.messages.find((m): m is AssistantMessage =>
+              m.role === "assistant" && m.runId === event.runId);
+            const messages = conv.messages
+              .filter(m => !submitted || m !== previous)
+              .map(m => m === (submitted ?? previous) && m.role === "assistant"
+                ? {
+                    ...m,
+                    status: "streaming" as const,
+                    errorMessage: undefined,
+                    runId: event.runId,
+                    blocks: submitted && previous ? [...submitted.blocks, ...previous.blocks] : m.blocks,
+                  }
+                : m);
+            return {
+              ...conv, messages, status: "running" as const, activeRunId: event.runId,
+              updatedAt: event.timestamp, liveFocus: undefined,
+            };
+          }
+          if (conv.messages.some(m => m.role === "assistant" && m.runId === event.runId &&
+              m.status !== "streaming" && m.status !== "waiting_approval")) return conv;
           // Never let a stale run_started clobber a different active run on this conversation
           if (conv.activeRunId && conv.activeRunId !== event.runId) {
             return conv;
@@ -3998,11 +4077,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           // A maintenance result is a separate turn, never part of the resumed answer.
           const prior = conv.messages[conv.messages.length - 2];
           const afterCompact = prior?.role === "user" && /^\/compact\b/i.test(prior.content);
-          // An idle callback arrives just before its wakeup run. Only reuse the
-          // standalone note with the very same callback ID, never a user turn.
-          const callbackWakeup = event.runId.startsWith("run-cb-") && lastMsg?.role === "assistant" &&
-            lastMsg.runId.startsWith("cb-ev-") && event.runId.endsWith(`-${lastMsg.runId.slice("cb-ev-".length)}`);
-          if (callbackWakeup || (event.isResume && lastMsg?.role === "assistant" && !afterCompact)) {
+          const callbackTurn = joinCallbackNotes(conv.messages, event.runId);
+          if (callbackTurn) {
+            baseMessages = callbackTurn;
+          } else if (event.isResume && lastMsg?.role === "assistant" && !afterCompact) {
             baseMessages = conv.messages.map((m, idx) =>
               idx === conv.messages.length - 1 && m.role === "assistant"
                 ? {
@@ -4439,6 +4517,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               ...conv,
               status: "running" as const,
               activeRunId: event.continuationRunId,
+              liveFocus: undefined,
               updatedAt: event.timestamp,
               messages: [...frozenMessages, interjectedUserMsg, continuationAssistantMsg],
             };
@@ -4580,6 +4659,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (shouldAutoDequeueConvId) {
       const convIdToDequeue = shouldAutoDequeueConvId;
       queueMicrotask(() => {
+        // A callback run may have already failed or been stopped during
+        // replay, after the previous completion scheduled this microtask.
+        if (get().queuedMessagesByConversation[convIdToDequeue]?.some(item => item.held)) return;
         void get().dispatchNextQueuedPrompt(convIdToDequeue);
       });
     }
