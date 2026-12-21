@@ -16,6 +16,7 @@ import {
   type BrowserBounds,
   type BrowserTabMode,
 } from "./browserEngine";
+import { attachContextMenu, setContextMenuLocale } from "./contextMenu";
 import {
   getDefaultWorkspace,
   listWorkspaceDir,
@@ -227,8 +228,11 @@ function createMainWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      spellcheck: true,
     },
   });
+
+  attachContextMenu(mainWindow.webContents, () => mainWindow);
 
   browserEngine = new BrowserEngine(mainWindow);
   agentBridge = new AgentBridge(mainWindow, browserEngine);
@@ -295,6 +299,12 @@ function createMainWindow() {
 }
 
 function registerIpcHandlers() {
+  ipcMain.on("app:setLocale", (_e, locale: unknown) => {
+    if (locale === "zh-CN" || locale === "en-US") {
+      setContextMenuLocale(locale);
+    }
+  });
+
   // Workspace
   ipcMain.handle("workspace:getDefault", () => getDefaultWorkspace());
   ipcMain.handle("workspace:pickFolder", async (_e, defaultPath?: string, title?: string) => {

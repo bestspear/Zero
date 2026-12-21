@@ -30,6 +30,7 @@ import type {
 
 export interface ZeroDesktopAPI {
   platform: string;
+  setLocale?: (locale: "zh-CN" | "en-US") => void;
   workspace: {
     getDefault: () => Promise<WorkspaceInfo>;
     pickFolder: (defaultPath?: string, title?: string) => Promise<WorkspaceInfo | null>;

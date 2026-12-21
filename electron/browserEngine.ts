@@ -11,6 +11,7 @@ import {
 } from "electron";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { attachContextMenu } from "./contextMenu";
 
 /**
  * Single persistent Chromium partition shared by BOTH:
@@ -567,6 +568,15 @@ export class BrowserEngine {
         },
       });
       wc = view.webContents;
+      attachContextMenu(wc, () => (this.mainWindow && !this.mainWindow.isDestroyed() ? this.mainWindow : null), {
+        isBrowserView: true,
+        onOpenInNewTab: (linkUrl) => {
+          if (!this.disposed && this.tabs.size < 12) {
+            const opened = this.createTab("webview", linkUrl);
+            this.switchTab(opened.id);
+          }
+        },
+      });
     } else {
       headlessWindow = new BrowserWindow({
         show: false,

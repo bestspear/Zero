@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from "electron";
 
 const desktopApi = {
   platform: process.platform,
+  setLocale: (locale: "zh-CN" | "en-US") => ipcRenderer.send("app:setLocale", locale),
   workspace: {
     getDefault: () => ipcRenderer.invoke("workspace:getDefault"),
     pickFolder: (defaultPath?: string, title?: string) =>

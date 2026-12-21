@@ -437,6 +437,9 @@ function syncDocumentLocale(locale: Locale) {
     document.documentElement.lang = locale;
     document.title = TRANSLATIONS[locale].appTitle;
   }
+  if (typeof window !== "undefined") {
+    window.zeroDesktop?.setLocale?.(locale);
+  }
 }
 
 function makeId(prefix: string): string {
