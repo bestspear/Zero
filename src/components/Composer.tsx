@@ -5,6 +5,7 @@ import {
   Brain,
   ChevronDown,
   Compass,
+  Cpu,
   FileCode2,
   ImagePlus,
   ListOrdered,
@@ -511,6 +512,7 @@ export const Composer: React.FC = () => {
 
   const activeModeMeta = t.composer.modes[agentMode];
   const ModeIcon = MODE_ICONS[agentMode];
+  const modelLabel = activeModelDisplay?.modelId ?? (isZh ? "未加载模型" : "Select model");
 
   return (
     <div className="@container w-full min-w-0 shrink-0 px-[clamp(8px,4%,32px)] pb-4">
@@ -906,10 +908,14 @@ export const Composer: React.FC = () => {
           className="max-h-[min(200px,20vh)] w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
         />
 
-        <div className="relative flex flex-wrap items-center justify-between gap-2 px-2.5 pt-0.5 pb-2.5">
-          <div className="flex min-w-0 basis-full flex-wrap items-center gap-1 @xl:flex-1">
+        <div
+          data-testid="composer-toolbar"
+          className="@container/composer-tools relative flex items-center gap-2 px-2.5 pt-0.5 pb-2.5"
+        >
+          <div className="composer-options flex min-w-0 flex-1 items-center gap-1">
             <button
               type="button"
+              data-composer-control="attach"
               onClick={handleAttachClick}
               title={t.composer.attachTitle}
               className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -919,6 +925,7 @@ export const Composer: React.FC = () => {
 
             <button
               type="button"
+              data-composer-control="image"
               onClick={() => imageInputRef.current?.click()}
               title={
                 isZh
@@ -932,15 +939,19 @@ export const Composer: React.FC = () => {
             </button>
 
             {/* Mode Selector */}
-            <div className="@xl:relative" onClick={(e) => e.stopPropagation()}>
+            <div className="flex shrink-0 @xl:relative" onClick={(e) => e.stopPropagation()}>
               <button
                 type="button"
+                data-composer-control="mode"
+                aria-label={activeModeMeta.label}
+                title={activeModeMeta.label}
+                aria-expanded={openMenu === "mode"}
                 onClick={() => setOpenMenu(openMenu === "mode" ? null : "mode")}
                 className="inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <ModeIcon className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                 <span>{activeModeMeta.label}</span>
-                <ChevronDown className="h-3 w-3 opacity-50" />
+                <ChevronDown className="composer-caret h-3 w-3 shrink-0 opacity-50" />
               </button>
 
               {openMenu === "mode" && (
@@ -983,7 +994,7 @@ export const Composer: React.FC = () => {
             </div>
 
             {/* Permission Mode Selector (Full Access / Auto Approve / Manual) */}
-            <div className="@xl:relative" onClick={(e) => e.stopPropagation()}>
+            <div className="flex shrink-0 @xl:relative" onClick={(e) => e.stopPropagation()}>
               {(() => {
                 const autoApprove = agentConfig?.autoApprove ?? true;
                 const fullAccess = agentConfig?.fullAccess ?? true;
@@ -1008,6 +1019,9 @@ export const Composer: React.FC = () => {
                   <>
                     <button
                       type="button"
+                      data-composer-control="permission"
+                      aria-label={permLabel}
+                      aria-expanded={openMenu === "permission"}
                       onClick={() => setOpenMenu(openMenu === "permission" ? null : "permission")}
                       title={isZh ? "执行权限与审批策略" : "Execution permissions & approval policy"}
                       className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] transition ${
@@ -1088,7 +1102,7 @@ export const Composer: React.FC = () => {
             </div>
 
             {/* Thinking Mode Selector */}
-            <div className="@xl:relative" onClick={(e) => e.stopPropagation()}>
+            <div className="flex shrink-0 @xl:relative" onClick={(e) => e.stopPropagation()}>
               {(() => {
                 const thinkingOn = agentConfig?.thinkingEnabled ?? true;
                 const effort: ThinkingEffort = agentConfig?.thinkingEffort ?? "medium";
@@ -1107,10 +1121,16 @@ export const Composer: React.FC = () => {
                       : effort === "max"
                         ? "Max"
                         : "Med";
+                const thinkingLabel = thinkingOn
+                  ? `${isZh ? "思考" : "Think"} · ${effortLabel}`
+                  : isZh ? "思考关" : "Think off";
                 return (
                   <>
                     <button
                       type="button"
+                      data-composer-control="thinking"
+                      aria-label={thinkingLabel}
+                      aria-expanded={openMenu === "thinking"}
                       onClick={() => setOpenMenu(openMenu === "thinking" ? null : "thinking")}
                       title={isZh ? "思考模式（深度推理）" : "Thinking mode"}
                       className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] transition ${
@@ -1120,15 +1140,7 @@ export const Composer: React.FC = () => {
                       }`}
                     >
                       <Brain className="h-3.5 w-3.5 opacity-80" />
-                      <span>
-                        {thinkingOn
-                          ? isZh
-                            ? `思考 · ${effortLabel}`
-                            : `Think · ${effortLabel}`
-                          : isZh
-                            ? "思考关"
-                            : "Think off"}
-                      </span>
+                      <span>{thinkingLabel}</span>
                     </button>
 
                     {openMenu === "thinking" && (
@@ -1214,20 +1226,19 @@ export const Composer: React.FC = () => {
             </div>
 
             {/* Real User-Loaded Model Selector */}
-            <div onClick={(e) => e.stopPropagation()}>
+            <div className="flex min-w-0" onClick={(e) => e.stopPropagation()}>
               <button
                 type="button"
+                data-composer-control="model"
+                aria-label={modelLabel}
+                title={modelLabel}
+                aria-expanded={openMenu === "model"}
                 onClick={() => setOpenMenu(openMenu === "model" ? null : "model")}
-                className="inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="inline-flex h-7 min-w-0 items-center gap-1.5 rounded-lg px-2 text-[12px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span className="max-w-[min(200px,65cqw)] truncate font-mono text-[11.5px]">
-                  {activeModelDisplay
-                    ? activeModelDisplay.modelId
-                    : isZh
-                      ? "未加载模型"
-                      : "Select model"}
-                </span>
-                <ChevronDown className="h-3 w-3 opacity-50" />
+                <Cpu className="composer-model-icon hidden h-3.5 w-3.5" />
+                <span className="max-w-[200px] truncate font-mono text-[11.5px]">{modelLabel}</span>
+                <ChevronDown className="composer-caret h-3 w-3 shrink-0 opacity-50" />
               </button>
 
               {openMenu === "model" && (
@@ -1409,7 +1420,7 @@ export const Composer: React.FC = () => {
           </div>
 
           <div
-            className="ml-auto flex shrink-0 items-center gap-1.5"
+            className="composer-actions flex shrink-0 items-center gap-1.5"
             onClickCapture={(event) => {
               // These controls replace each other under the pointer. A double
               // click on Stop must never send a draft or start Resume.
@@ -1423,6 +1434,8 @@ export const Composer: React.FC = () => {
                     <button
                       type="button"
                       disabled={!!images.error || images.waiting}
+                      data-composer-control="steer"
+                      aria-label={isZh ? "插队" : "Steer"}
                       onClick={() => void images.submit(true)}
                       title={
                         isZh
@@ -1438,6 +1451,8 @@ export const Composer: React.FC = () => {
                       type="button"
                       disabled={!!images.error || images.waiting}
                       onClick={() => void images.submit(false)}
+                      data-composer-control="queue"
+                      aria-label={isZh ? "排队" : "Queue"}
                       title={isZh ? "加入排队发送 (Enter)" : "Add to queue (Enter)"}
                       className="inline-flex h-7 items-center gap-1 rounded-full bg-[var(--bg-subtle)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
@@ -1448,6 +1463,7 @@ export const Composer: React.FC = () => {
                 )}
                 <button
                   type="button"
+                  data-composer-control="stop"
                   onClick={() => void cancelActiveRun()}
                   title={t.composer.stopRun}
                   aria-label={t.composer.stopRun}
@@ -1460,6 +1476,7 @@ export const Composer: React.FC = () => {
               <>
                 <button
                   type="button"
+                  data-composer-control="resume"
                   onClick={() => void resumeActiveSession()}
                   title={
                     resumableInfo.stopReason === "error"
@@ -1488,6 +1505,7 @@ export const Composer: React.FC = () => {
                     type="button"
                     disabled={!!images.error || images.waiting}
                     onClick={() => void images.submit(false)}
+                    data-composer-control="send"
                     title={t.composer.sendMessage}
                     aria-label={t.composer.sendMessage}
                     className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-fg)] transition hover:opacity-90"
@@ -1501,6 +1519,7 @@ export const Composer: React.FC = () => {
                 type="button"
                 disabled={!canSubmit || !!images.error || images.waiting}
                 onClick={() => void images.submit(false)}
+                data-composer-control="send"
                 title={t.composer.sendMessage}
                 aria-label={t.composer.sendMessage}
                 className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-fg)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-25"

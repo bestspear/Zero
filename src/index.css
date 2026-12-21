@@ -2,6 +2,7 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  --chat-min-width: 380px;
   --bg-app: #f7f7f8;
   --bg-sidebar: #f2f2f3;
   --bg-surface: #ffffff;
@@ -324,4 +325,43 @@ pre,
   border: none;
   border-top: 1px solid var(--border-subtle);
   margin: 1.2em 0;
+}
+
+/* Keep the primary action anchored when the inspector or activity lane resizes.
+   Only the model name flexes. Menus keep their labels at every width. */
+[data-composer-control] {
+  white-space: nowrap;
+}
+
+.composer-options > button {
+  flex-shrink: 0;
+}
+
+@container composer-tools (width < 660px) {
+  .composer-actions > button {
+    width: 28px;
+    justify-content: center;
+    padding-inline: 0;
+  }
+
+  .composer-actions > button > span {
+    display: none;
+  }
+}
+
+@container composer-tools (width < 536px) {
+  .composer-options [data-composer-control] {
+    width: 28px;
+    justify-content: center;
+    padding-inline: 0;
+  }
+
+  .composer-options [data-composer-control] > span,
+  .composer-options .composer-caret {
+    display: none;
+  }
+
+  .composer-options .composer-model-icon {
+    display: block;
+  }
 }

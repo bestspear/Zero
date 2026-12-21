@@ -1831,7 +1831,7 @@ export const SidePane: React.FC = () => {
       style={{
         width: sidePaneWidth,
         // Keep the chat and its Stop button accessible even after resizing the window.
-        maxWidth: `max(300px, calc(100% - ${leftWidth + 3 + 380}px))`,
+        maxWidth: `max(300px, calc(100% - ${leftWidth + 3}px - var(--chat-min-width)))`,
       }}
       className="flex h-full min-w-0 shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-app)]"
     >

@@ -176,7 +176,7 @@ export const App: React.FC = () => {
 
       <SessionFilesProvider>
         {/* Center Main Stage: Full-View Browser OR Conversation Stage */}
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <main className="flex min-w-[var(--chat-min-width)] flex-1 flex-col overflow-hidden">
           {browserFullView ? (
             <PanelBoundary close={() => useAppStore.getState().setBrowserFullView(false)}>
               <BrowserPane fullView />
