@@ -79,6 +79,90 @@ test("pricing engine computes cached/uncached/output costs, supports local Ollam
   assert.equal(custom.outputPerMillionUsd, 3.2);
 });
 
+test("exact custom pricing for a provider-qualified model wins over a longer substring", () => {
+  const pricing = resolveModelPricing("openai", "gateway/deepseek-flash", [
+    { modelPattern: "gateway/deepseek-fl", inputPerMillionUsd: 5, outputPerMillionUsd: 10 },
+    { modelPattern: "deepseek-flash", inputPerMillionUsd: 2, outputPerMillionUsd: 4 },
+  ]);
+
+  assert.equal(pricing.source, "custom");
+  assert.equal(pricing.inputPerMillionUsd, 2);
+  assert.equal(pricing.outputPerMillionUsd, 4);
+});
+
+test("unpriced calls are counted separately until custom rates reprice the ledger", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-unpriced-usage-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new UsageStore(dir);
+  const now = new Date(2025, 5, 10, 12).getTime();
+  const call = {
+    conversationId: "session",
+    sessionId: "session",
+    role: "primary",
+    provider: "openai",
+    promptTokens: 100_000,
+    cachedPromptTokens: 20_000,
+    completionTokens: 10_000,
+    status: "ok",
+    timestamp: now,
+  };
+
+  store.upsertModelPricing({
+    modelPattern: "rated-model",
+    inputPerMillionUsd: 1,
+    cachedInputPerMillionUsd: 0.5,
+    outputPerMillionUsd: 2,
+  });
+  store.record({ ...call, model: "rated-model" });
+  store.record({ ...call, provider: "ollama", model: "local-model" });
+  const unpriced = store.record({ ...call, model: "deepseek-flash" });
+
+  const buckets = (snapshot) => [
+    snapshot.summary,
+    snapshot.todaySummary,
+    snapshot.monthSummary,
+    snapshot.byRole.primary,
+    snapshot.byConversation[0],
+    snapshot.sessionTotals.session,
+    snapshot.dailySeries.at(-1),
+  ];
+  const before = store.getSnapshot("all", now);
+  for (const bucket of buckets(before)) {
+    assert.equal(bucket.requests, 3);
+    assert.equal(bucket.unpricedRequests, 1);
+    assert.equal(bucket.costUsd, 0.11);
+  }
+  const model = before.byModel.find((row) => row.model === "deepseek-flash");
+  assert.equal(model.pricing.source, "unknown");
+  assert.equal(model.unpricedRequests, 1);
+  const local = before.byModel.find((row) => row.model === "local-model");
+  assert.equal(local.pricing.source, "local_free");
+  assert.equal(local.unpricedRequests, 0);
+  assert.equal(local.costUsd, 0);
+
+  const [header, ...rows] = store.exportReport("csv", "all").split("\n").map((line) => line.split(","));
+  const row = rows.find((cells) => cells[header.indexOf("id")] === unpriced.id);
+  assert.equal(row[header.indexOf("costUsd")], "");
+  assert.equal(row[header.indexOf("costCny")], "");
+  assert.equal(row[header.indexOf("pricingSource")], "unknown");
+
+  store.upsertModelPricing({
+    modelPattern: "deepseek-flash",
+    inputPerMillionUsd: 2,
+    cachedInputPerMillionUsd: 1,
+    outputPerMillionUsd: 5,
+  });
+  const repriced = new UsageStore(dir).getSnapshot("all", now);
+  for (const bucket of buckets(repriced)) {
+    assert.equal(bucket.requests, 3);
+    assert.equal(bucket.unpricedRequests, 0);
+    assert.equal(bucket.costUsd, 0.34);
+  }
+  const record = repriced.recentRecords.find((call) => call.id === unpriced.id);
+  assert.equal(record.pricingSource, "custom");
+  assert.equal(record.costUsd, 0.23);
+});
+
 test("UsageStore persists across reload, filters ranges, recalculates custom pricing, and exports CSV/JSON", () => {
   const dir = mkdtempSync(join(tmpdir(), "zero-usage-store-"));
   try {

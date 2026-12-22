@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { answerRemoval, desktop, configure, button, draft, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { answerRemoval, desktop, configure, button, draft, send, shortcut, composerStop, untilIdle } from "./helpers.mjs";
 import { withRelay, tools, eventually } from "./relay.mjs";
 
 const calls = [];
@@ -224,7 +224,7 @@ try {
       script.push(tools(["browser", { action: "new_tab", mode: "headless", url: url + "/hold" }]));
       await send(p, "long navigation");
       await eventually(() => stalledPages.length === 1, "page request did not arrive", 11000);
-      await topStop(p).click();
+      await composerStop(p).click();
       await eventually(() => stalledPages[0].closed, "Stop left the navigation open", 1800);
       await untilIdle(p);
       const previous = await p.evaluate(
@@ -235,7 +235,7 @@ try {
       script.push(tools(["browser", { action: "wait", tabId: otherTab, ms: 20000 }]));
       await send(p, "delayed wait");
       await p.getByRole("region", { name: "对话记录" }).locator("button .animate-spin").first().waitFor();
-      await topStop(p).click();
+      await composerStop(p).click();
       await untilIdle(p, 2000);
       await finish("send after browser cancellation", "browser-cancelled");
       assert.equal(received.length, count + 3);

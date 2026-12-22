@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { button, configure, desktop, draft, send, topStop, untilIdle } from "./helpers.mjs";
+import { button, configure, desktop, draft, send, composerStop, untilIdle } from "./helpers.mjs";
 import { tools, withRelay } from "./relay.mjs";
 
 const plan = (action, args) => ["plan", { action, ...args }];
@@ -100,7 +100,7 @@ await withRelay(async ({ url, script, received, request }) => {
     await queue.waitFor({ state: "detached" });
     assert.equal(received.length, 3);
     console.log("PASS a queued prompt stays above the collapsible goal panel at minimum window size");
-    await topStop(p).click();
+    await composerStop(p).click();
     await button(p, "继续执行").waitFor();
     await untilIdle(p);
     ({ page: p } = await restart());

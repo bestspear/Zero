@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { desktop, configure, topStop, button, send, draft, shortcut, untilIdle } from "./helpers.mjs";
+import { desktop, configure, composerStop, button, send, draft, shortcut, untilIdle } from "./helpers.mjs";
 import { withRelay, eventually, tools } from "./relay.mjs";
 
 await withRelay(async ({ url, received, request, script }) => {
@@ -14,7 +14,7 @@ await withRelay(async ({ url, received, request, script }) => {
     const newStream = async (prompt) => {
       const n = received.length + 1;
       await send(p, prompt);
-      await topStop(p).waitFor();
+      await composerStop(p).waitFor();
       const stream = await request(n);
       await visible("stream" + n);
       return stream;
@@ -87,7 +87,7 @@ await withRelay(async ({ url, received, request, script }) => {
     const here = await newStream("second active run");
     assert.equal(here.body.model, "fixture");
     assert.equal((await active()).length, 2);
-    await topStop(p).click();
+    await composerStop(p).click();
     await eventually(() => here.closed, "Stream did not close");
     assert.equal(other.closed, false);
     assert.equal((await active()).length, 1);
@@ -131,7 +131,7 @@ await withRelay(async ({ url, received, request, script }) => {
     await draft(p).fill("saved!");
     await p.reload();
     await visible("排队待发 (1)");
-    await topStop(p).waitFor();
+    await composerStop(p).waitFor();
     assert.equal(await draft(p).inputValue(), "saved!");
     script.push({ error: "deliberate failure" });
     await send(p, "after-error");
@@ -189,8 +189,9 @@ await withRelay(async ({ url, received, request, script }) => {
     script.push(write("stop.txt"));
     await send(p, "stop-before-approval");
     await button(p, "拒绝").waitFor();
+    await button(p.locator("header"), "查看待审批操作").waitFor();
     await send(p, "approve-queue");
-    await topStop(p).click();
+    await composerStop(p).click();
     await untilIdle(p);
     assert.equal(await button(p, "继续").count(), 0);
     assert.equal(existsSync(path.join(workspace, "stop.txt")), false);
@@ -204,22 +205,22 @@ await withRelay(async ({ url, received, request, script }) => {
     for (let i = 0; i < 15; i++) await send(p, "queued item " + i);
     await draft(p).fill("long line\n".repeat(30));
     await visible("排队待发 (15)");
-    await clickable(topStop(p));
-    await clickable(p.locator("main button[aria-label='停止']").last());
+    await clickable(composerStop(p));
+    assert.equal(await button(p, "停止").count(), 1);
     await clickable(button(p, "排队"));
-    await topStop(p).click();
+    await composerStop(p).click();
     await eventually(() => narrow.closed, "narrow Stop didn't release request");
     await button(p, "发送下一条").waitFor();
     await p.keyboard.press(shortcut + "+\\");
     await width(1260, 800);
     await fresh();
     const stopped = await newStream("composer-stop");
-    await p.locator("main button[aria-label='停止']").last().click();
-    await eventually(() => stopped.closed, "bottom stop didn't release request");
+    await composerStop(p).click();
+    await eventually(() => stopped.closed, "composer Stop didn't release request");
     script.push("after-rapid-stop");
     await send(p, "send immediately");
     await finished("after-rapid-stop");
-    console.log("PASS both Stop buttons, min-size viewport, 15 queued items, long draft and rapid resend");
+    console.log("PASS composer Stop, min-size viewport, 15 queued items, long draft and rapid resend");
 
     await fresh();
     const beforeDoubleClick = received.length;
@@ -227,14 +228,14 @@ await withRelay(async ({ url, received, request, script }) => {
     await button(p, "发送").dblclick({ delay: 60 });
     await visible("stream" + (beforeDoubleClick + 1));
     await draft(p).fill("unsent draft");
-    await button(p.locator("main"), "停止").last().dblclick({ delay: 60 });
+    await composerStop(p).dblclick({ delay: 60 });
     await button(p, "继续执行").waitFor();
     await untilIdle(p);
     assert.equal(await draft(p).inputValue(), "unsent draft");
     assert.equal(received.length, beforeDoubleClick + 1);
     await fresh();
     await newStream("no automatic resume");
-    await button(p.locator("main"), "停止").last().dblclick({ delay: 60 });
+    await composerStop(p).dblclick({ delay: 60 });
     await button(p, "继续执行").waitFor();
     await untilIdle(p);
     assert.equal(received.length, beforeDoubleClick + 2);
@@ -243,7 +244,7 @@ await withRelay(async ({ url, received, request, script }) => {
     await fresh();
     await newStream("pause then compact");
     await send(p, "deliberately held");
-    await topStop(p).click();
+    await composerStop(p).click();
     await button(p, "发送下一条").waitFor();
     await p.reload();
     await button(p, "继续执行").waitFor();

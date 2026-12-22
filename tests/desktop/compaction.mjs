@@ -92,10 +92,16 @@ await withRelay(async ({ url, received, request, script }) => {
 
     await p.evaluate(() => {
       window.compactions = [];
+      window.compactionEvents = [];
       window.usage = [];
       window.zeroDesktop.agent.onEvent((event) => {
         if (event.type === "tool_started" && event.name === "context_compact") {
           window.compactions.push(event.input);
+          window.compactionEvents.push({ id: event.toolCallId, summary: event.summary });
+        }
+        if (event.type === "tool_completed") {
+          const entry = window.compactionEvents.find((e) => e.id === event.toolCallId);
+          if (entry) entry.output = event.output;
         }
         if (event.type === "context_updated") window.usage.push(event.breakdown);
       });
@@ -114,8 +120,8 @@ await withRelay(async ({ url, received, request, script }) => {
     assert.equal(measured?.contextWindowTokens, 512_000);
     assert.equal(measured?.compactionTriggerTokens, 309_876);
     await openContextTrace(p, 309_876);
-    await p.getByText(/自动压缩触发.*309,?876/).waitFor();
-    await p.getByText(/210,?\d{3}\s*\/\s*512,?000/).waitFor();
+    await p.getByText(/自动压缩触发.*309\.876K/).waitFor();
+    await p.getByText(/210(?:\.\d{1,3})?K\s*\/\s*512K/).waitFor();
     await capture("below-trigger");
     finishStream(second, 309_876, readFile("step2"));
     expectSummary(await request(3));
@@ -126,6 +132,9 @@ await withRelay(async ({ url, received, request, script }) => {
     assert.equal(compact.contextWindowTokens, 512_000);
     assert.equal(compact.tokenSource, "api");
     assert.ok(compact.beforeTokens >= 309_876);
+    const labels = await p.evaluate(() => window.compactionEvents[0]);
+    assert.match(labels.summary, /309\.876K \/ 512K/);
+    assert.match(labels.output, /^\d+(?:\.\d{1,3})?K -> \d+(?:\.\d{1,3})?K tokens/);
     await p.getByText("已压缩 1 次", { exact: true }).waitFor();
     await p.locator('main [data-tool="context_compact"] svg.lucide-layers').first().waitFor();
     await capture("compacted");

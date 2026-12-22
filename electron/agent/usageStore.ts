@@ -133,29 +133,28 @@ export function resolveModelPricing(
   const rawLower = (model || "").trim().toLowerCase();
   const shortLower = rawLower.includes("/") ? rawLower.split("/").pop() || rawLower : rawLower;
 
-  // 1. Check user custom pricing (exact match first, then longest pattern substring match)
-  const validCustom = customPricing.filter(
-    (r) => r && typeof r.modelPattern === "string" && r.modelPattern.trim().length > 0
-  );
-  const sortedCustom = [...validCustom].sort(
-    (a, b) => b.modelPattern.trim().length - a.modelPattern.trim().length
-  );
-  for (const rule of sortedCustom) {
-    const pat = rule.modelPattern.trim().toLowerCase();
-    if (rawLower === pat || shortLower === pat || rawLower.includes(pat) || shortLower.includes(pat)) {
-      const inp = Math.max(0, Number(rule.inputPerMillionUsd) || 0);
-      const cached =
-        rule.cachedInputPerMillionUsd !== undefined && Number.isFinite(Number(rule.cachedInputPerMillionUsd))
-          ? Math.max(0, Number(rule.cachedInputPerMillionUsd))
-          : Number((inp * 0.25).toFixed(6));
-      const out = Math.max(0, Number(rule.outputPerMillionUsd) || 0);
-      return {
-        inputPerMillionUsd: inp,
-        cachedInputPerMillionUsd: cached,
-        outputPerMillionUsd: out,
-        source: "custom",
-      };
-    }
+  // Prefer the exact configured ID, then the unqualified ID, then the longest substring match.
+  const customRules = customPricing
+    .filter((rule) => rule && typeof rule.modelPattern === "string")
+    .map((rule) => ({ rule, pattern: rule.modelPattern.trim().toLowerCase() }))
+    .filter(({ pattern }) => pattern.length > 0);
+  const customMatch = customRules.find(({ pattern }) => pattern === rawLower)
+    ?? customRules.find(({ pattern }) => pattern === shortLower)
+    ?? customRules.sort((a, b) => b.pattern.length - a.pattern.length)
+      .find(({ pattern }) => rawLower.includes(pattern));
+  if (customMatch) {
+    const rule = customMatch.rule;
+    const input = Math.max(0, Number(rule.inputPerMillionUsd) || 0);
+    const cached =
+      rule.cachedInputPerMillionUsd !== undefined && Number.isFinite(Number(rule.cachedInputPerMillionUsd))
+        ? Math.max(0, Number(rule.cachedInputPerMillionUsd))
+        : Number((input * 0.25).toFixed(6));
+    return {
+      inputPerMillionUsd: input,
+      cachedInputPerMillionUsd: cached,
+      outputPerMillionUsd: Math.max(0, Number(rule.outputPerMillionUsd) || 0),
+      source: "custom",
+    };
   }
 
   // 2. Check built-in pricing table
@@ -211,6 +210,7 @@ export function computeRecordCostUsd(
 function emptyBucket(): UsageAggregateBucket {
   return {
     requests: 0,
+    unpricedRequests: 0,
     successRequests: 0,
     errorRequests: 0,
     abortedRequests: 0,
@@ -230,8 +230,9 @@ function emptyBucket(): UsageAggregateBucket {
   };
 }
 
-function addToBucket(bucket: UsageAggregateBucket, rec: UsageRecord, costUsd: number) {
+function addToBucket(bucket: UsageAggregateBucket, rec: UsageRecord) {
   bucket.requests += 1;
+  if (rec.pricingSource === "unknown") bucket.unpricedRequests += 1;
   if (rec.status === "ok") bucket.successRequests += 1;
   else if (rec.status === "error") bucket.errorRequests += 1;
   else bucket.abortedRequests += 1;
@@ -245,7 +246,7 @@ function addToBucket(bucket: UsageAggregateBucket, rec: UsageRecord, costUsd: nu
   bucket.responseBytes += Math.max(0, rec.responseBytes || 0);
   bucket.totalBytes += Math.max(0, rec.totalBytes || 0);
   bucket.totalLatencyMs += Math.max(0, rec.latencyMs || 0);
-  bucket.costUsd += costUsd;
+  bucket.costUsd += rec.costUsd;
 }
 
 function finalizeBucket(bucket: UsageAggregateBucket): UsageAggregateBucket {
@@ -671,6 +672,7 @@ export class UsageStore {
       dayMap.set(key, {
         date: key,
         requests: 0,
+        unpricedRequests: 0,
         promptTokens: 0,
         completionTokens: 0,
         totalTokens: 0,
@@ -693,27 +695,30 @@ export class UsageStore {
       // Always roll up per-session lifetime totals (for TopBar session cost/token pill)
       const st = sessionTotals[rec.conversationId] ?? {
         requests: 0,
+        unpricedRequests: 0,
         totalTokens: 0,
         totalBytes: 0,
         costUsd: 0,
       };
       st.requests += 1;
+      if (rec.pricingSource === "unknown") st.unpricedRequests += 1;
       st.totalTokens += rec.totalTokens;
       st.totalBytes += rec.totalBytes;
       st.costUsd += liveCostUsd;
       sessionTotals[rec.conversationId] = st;
 
       if (rec.timestamp >= todayCutoff) {
-        addToBucket(todaySummary, rec, liveCostUsd);
+        addToBucket(todaySummary, rec);
       }
       if (rec.timestamp >= monthCutoff) {
-        addToBucket(monthSummary, rec, liveCostUsd);
+        addToBucket(monthSummary, rec);
       }
 
       const dayKey = formatLocalDateKey(rec.timestamp);
       const dayPt = dayMap.get(dayKey);
       if (dayPt) {
         dayPt.requests += 1;
+        if (rec.pricingSource === "unknown") dayPt.unpricedRequests += 1;
         dayPt.promptTokens += rec.promptTokens;
         dayPt.completionTokens += rec.completionTokens;
         dayPt.totalTokens += rec.totalTokens;
@@ -724,8 +729,8 @@ export class UsageStore {
       if (rec.timestamp < cutoff) continue;
       inRangeRecords.push(rec);
 
-      addToBucket(summary, rec, liveCostUsd);
-      addToBucket(byRole[rec.role] ?? byRole.primary, rec, liveCostUsd);
+      addToBucket(summary, rec);
+      addToBucket(byRole[rec.role] ?? byRole.primary, rec);
 
       const mKey = `${rec.providerId}::${rec.model}`;
       let mRow = modelMap.get(mKey);
@@ -741,7 +746,7 @@ export class UsageStore {
         };
         modelMap.set(mKey, mRow);
       }
-      addToBucket(mRow, rec, liveCostUsd);
+      addToBucket(mRow, rec);
 
       let cRow = convMap.get(rec.conversationId);
       if (!cRow) {
@@ -763,7 +768,7 @@ export class UsageStore {
       else if (rec.role === "subagent") cRow.subagentRequests += 1;
       else cRow.compactionRequests += 1;
       if (rec.timestamp > cRow.lastUsedAt) cRow.lastUsedAt = rec.timestamp;
-      addToBucket(cRow, rec, liveCostUsd);
+      addToBucket(cRow, rec);
     }
 
     for (const k of Object.keys(sessionTotals)) {
@@ -809,6 +814,7 @@ export class UsageStore {
     const snap = this.getSnapshot(range, Date.now(), MAX_RETAINED_RECORDS);
     if (format === "json") return JSON.stringify(snap, null, 2);
     const rows = snap.recentRecords.reverse().map((rawRec) => {
+      const unpriced = rawRec.pricingSource === "unknown";
       const costUsd = rawRec.costUsd;
       const costCny = Number((costUsd * this.billing.usdToCnyRate).toFixed(6));
       return [
@@ -830,8 +836,8 @@ export class UsageStore {
         rawRec.totalBytes,
         rawRec.latencyMs,
         rawRec.retryCount,
-        costUsd.toFixed(6),
-        costCny.toFixed(6),
+        unpriced ? "" : costUsd.toFixed(6),
+        unpriced ? "" : costCny.toFixed(6),
         rawRec.pricingSource,
         rawRec.errorMessage || "",
         rawRec.cacheWriteTokens || 0,

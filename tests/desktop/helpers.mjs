@@ -66,9 +66,23 @@ export async function desktop(test) {
   }
 }
 export const button = (p, name) => p.getByRole("button", { name, exact: true });
-export const topStop = (p) => button(p.locator("header"), "停止");
+export const composerStop = (p) => button(p.getByTestId("composer-toolbar"), /^(停止|Stop)$/);
 export const draft = (p) => p.locator("main textarea").first();
 export const shortcut = process.platform === "darwin" ? "Meta" : "Control";
+
+export const sessionTitle = (p) => p.locator("header [data-session-title]");
+export const activeSessionRow = (p) => p.locator('aside [data-conversation-id][aria-current="true"]');
+
+export async function renameActiveSession(p, name) {
+  const row = activeSessionRow(p);
+  await row.click({ button: "right" });
+  await p.getByRole("menuitem", { name: /^(重命名|Rename)$/ }).click();
+  const input = row.getByRole("textbox");
+  await input.fill(name);
+  await input.press("Enter");
+  await row.getByText(name, { exact: true }).waitFor();
+  assert.equal(await sessionTitle(p).innerText(), name);
+}
 
 export const dashboardButton = (p) => button(p.locator("header"), "会话仪表盘");
 
@@ -77,8 +91,9 @@ export async function hoverDashboard(p, threshold) {
   await dashboardButton(p).hover();
   await panel.waitFor();
   if (threshold !== undefined) {
-    const tokens = threshold.toLocaleString("en-US").replaceAll(",", ",?");
-    await panel.filter({ hasText: new RegExp("自动压缩触发\\s*" + tokens + "(?![0-9,])") }).waitFor();
+    const tokens = (threshold / 1_000).toLocaleString("en-US", { maximumFractionDigits: 3 });
+    const trigger = panel.getByText("自动压缩触发", { exact: true }).locator("..");
+    await trigger.getByText(new RegExp("^" + tokens.replace(".", "\\.") + "K(?:\\s|$)")).waitFor();
   }
   return panel;
 }
@@ -124,8 +139,12 @@ export async function send(p, prompt, key = "Enter") {
   await draft(p).press(key);
 }
 export async function untilIdle(p, timeout = 30000) {
-  await topStop(p).waitFor({ state: "hidden", timeout });
-  assert.deepEqual(await p.evaluate(() => window.zeroDesktop.agent.listActiveRuns()), []);
+  await p.waitForFunction(async () => {
+    // Stop can remain available for background commands after the composer returns to Send or Resume.
+    const toolbar = document.querySelector('[data-testid="composer-toolbar"]');
+    const idleControl = toolbar?.querySelector('[data-composer-control="send"], [data-composer-control="resume"]');
+    return Boolean(idleControl) && (await window.zeroDesktop.agent.listActiveRuns()).length === 0;
+  }, undefined, { polling: 50, timeout });
 }
 export async function configure(p, url, model) {
   await p.keyboard.press(shortcut + "+,");

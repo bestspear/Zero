@@ -1,9 +1,9 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { ChevronRight, Gauge } from "lucide-react";
-import { compactionPercent, computeCompactionTriggerTokens } from "../../shared/compaction";
+import { compactionPercent, computeCompactionTriggerTokens, formatContextTokens } from "../../shared/compaction";
 import { resolveConversationModel, useAppStore } from "../store/useAppStore";
 import type { Conversation } from "../types/agent";
-import { formatBytesCompact, formatCost } from "../utils/usageFormatting";
+import { formatBytesCompact, formatUsageCost } from "../utils/usageFormatting";
 
 type OpenMode = "hover" | "keyboard" | "pinned" | null;
 interface Props {
@@ -167,15 +167,21 @@ function SessionMetrics({ conversation }: Pick<Props, "conversation">) {
   const roundText = round
     ? (zh ? `第 ${round} 轮` : `Round ${round}`)
     : active ? (zh ? "准备中" : "Starting") : "—";
-  const number = (n: number) => n.toLocaleString(zh ? "zh-CN" : "en-US");
+  const locale = zh ? "zh-CN" : "en-US";
+  const number = (n: number) => n.toLocaleString(locale);
+  const tokenFormatter = new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+  const tokenMillions = (n: number) => `${tokenFormatter.format(n / 1_000_000)}M`;
 
   return (
     <>
       <div>
         <div className="flex items-center justify-between">
           <span>{zh ? "上下文占用" : "Context"}</span>
-          <span className="text-[var(--text-secondary)]">
-            {used === undefined ? "—" : number(used)} / {capacity ? number(capacity) : "—"}
+          <span
+            className="text-[var(--text-secondary)]"
+            title={used !== undefined && capacity ? `${number(used)} / ${number(capacity)} tokens` : undefined}
+          >
+            {used === undefined ? "—" : formatContextTokens(used)} / {capacity ? formatContextTokens(capacity) : "—"}
             <strong className="ml-2 font-medium text-[var(--text-primary)]">
               {percent === undefined ? "—" : `${Number(percent.toFixed(1))}%`}
             </strong>
@@ -192,18 +198,23 @@ function SessionMetrics({ conversation }: Pick<Props, "conversation">) {
         </div>
         <div className="flex items-center justify-between text-[11.5px] text-[var(--text-secondary)]">
           <span>{zh ? "自动压缩触发" : "Auto-compact at"}</span>
-          <span>{limit ? number(limit) : "—"}{threshold !== undefined && ` · ${compactionPercent(threshold)}%`}</span>
+          <span title={limit ? `${number(limit)} tokens` : undefined}>
+            {limit ? formatContextTokens(limit) : "—"}
+            {threshold !== undefined && ` · ${compactionPercent(threshold)}%`}
+          </span>
         </div>
       </div>
       <dl className="grid grid-cols-[1fr_auto] gap-x-2 gap-y-2 border-t border-[var(--border-subtle)] pt-3 [&>dt]:text-[var(--text-secondary)] [&>dd]:text-right">
         <dt>Agent Loop</dt>
         <dd>{!active && round && <span className="text-[var(--text-secondary)]">{zh ? "上次 · " : "Last run · "}</span>}{roundText}</dd>
         <dt>{zh ? "累计用量" : "Total usage"}</dt>
-        <dd>{snapshot ? `${number(usage?.totalTokens ?? 0)} tokens` : "—"}</dd>
+        <dd title={snapshot ? `${number(usage?.totalTokens ?? 0)} tokens` : undefined}>
+          {snapshot ? tokenMillions(usage?.totalTokens ?? 0) : "—"}
+        </dd>
         <dt>{zh ? "调用与流量" : "Calls & traffic"}</dt>
         <dd>{snapshot ? `${number(usage?.requests ?? 0)}${zh ? " 次" : ""} · ${formatBytesCompact(usage?.totalBytes ?? 0)}` : "—"}</dd>
         <dt>{zh ? "预估费用" : "Estimated cost"}</dt>
-        <dd>{snapshot ? formatCost(usage?.costUsd ?? 0, snapshot.billing) : "—"}</dd>
+        <dd>{snapshot ? formatUsageCost(usage, snapshot.billing, zh) : "—"}</dd>
       </dl>
     </>
   );

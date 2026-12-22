@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { button, configure, desktop, draft, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { button, configure, desktop, draft, send, shortcut, composerStop, untilIdle } from "./helpers.mjs";
 import { eventually, withRelay } from "./relay.mjs";
 
 // Keep the OS clipboard untouched. Generate two distinguishable, decodable PNGs.
@@ -409,7 +409,7 @@ await withRelay(async ({ url, script, received, request }) => {
     await holdDecode();
     await paste(draft(p), [orange], "", { enter: true });
     await strip().getByText("图片处理完成后发送").waitFor();
-    await topStop(p).click();
+    await composerStop(p).click();
     await button(p, "继续执行").waitFor();
     await eventually(() => foreground.closed, "Stop did not release the foreground request");
     await p.evaluate(() => window.finishImage());

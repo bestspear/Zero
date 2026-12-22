@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { button, configure, desktop, draft, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { button, configure, desktop, draft, send, sessionTitle, shortcut, composerStop, untilIdle } from "./helpers.mjs";
 import { eventually, tools, withRelay } from "./relay.mjs";
 
 const silent = { silent: true };
@@ -152,7 +152,7 @@ await withRelay(async ({ url, received, request, script }) => {
       await callbacks(["Early"]);
       await source.click({ button: "right" });
       await p.getByRole("menuitem", { name: "创建分支" }).click();
-      await p.getByTitle("点击重命名").filter({ hasText: "分支" }).waitFor();
+      await sessionTitle(p).filter({ hasText: "分支" }).waitFor();
       await visible("PARENT_PREFIX");
       assert.equal(await chat.getByRole("button", { name: "查看对话" }).count(), 0);
       assert.equal(parent.closed || b.closed, false);
@@ -409,7 +409,7 @@ await withRelay(async ({ url, received, request, script }) => {
       a.res.end('data: {"error":{"message":"timeout while streaming"}}\n\n');
       parent.res.destroy();
       await eventually(async () => (await events("block_reset")).length >= 2, "Retry timers were not armed");
-      await topStop(p).click();
+      await composerStop(p).click();
       await untilIdle(p);
       await eventually(() => b.closed, "Stop left a sibling connected");
       // Wait beyond both initial backoff windows (1500 ms plus up to 15% jitter).

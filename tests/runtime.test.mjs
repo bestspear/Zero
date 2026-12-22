@@ -51,6 +51,7 @@ const {
   SkillStore,
   TaskManager,
   executeCoreTool,
+  partitionToolCallsForParallel,
   validateMessageProtocol,
 } = createRequire(import.meta.url)(outfile);
 
@@ -1832,4 +1833,266 @@ test("shutdown before an idle wakeup restores both completed results in one cont
   for (const marker of ["ONE_AT_EXIT", "TWO_AT_EXIT"]) assert.equal(content.split(marker).length - 1, 1);
   assert.equal(after.sessionStore.get("main").latestUserPrompt, "base");
   assert.deepEqual(after.triggerAutoResume().autoResumedIds, []);
+});
+
+test("primary receives coordinator delegation guidance and one-shot Delegation Check after 4 single-threaded rounds with >=2 unresolved steps", async (t) => {
+  const { run, requests } = await setup(t, [
+    calls(["plan", { action: "set", steps: [
+      { id: "s1", title: "Audit module A", status: "in_progress" },
+      { id: "s2", title: "Audit module B", status: "pending" },
+      { id: "s3", title: "Audit module C", status: "pending" },
+    ] }]),
+    calls(["computer", { action: "info" }]),
+    calls(["computer", { action: "info" }]),
+    calls(["computer", { action: "info" }]),
+    calls(["computer", { action: "info" }]),
+    calls(["plan", { action: "update", stepId: "s1", status: "done" }], ["plan", { action: "update", stepId: "s2", status: "done" }], ["plan", { action: "update", stepId: "s3", status: "done" }]),
+    textReply("all done"),
+  ]);
+  await run();
+  const body0 = JSON.stringify(requests[0].body.messages);
+  assert.match(body0, /Multi-Agent Delegation/);
+  assert.match(body0, /Act as coordinator/);
+  // Fires once on the 5th LLM call (after 4 completed tool rounds with >=2 unresolved steps and 0 subagents)
+  const checkMatches = requests.filter((r) => JSON.stringify(r.body.messages).includes("[Delegation Check]"));
+  assert.equal(checkMatches.length, 1);
+  assert.equal(JSON.stringify(requests[4].body.messages).includes("[Delegation Check]"), true);
+  assert.equal(JSON.stringify(requests[5].body.messages).includes("[Delegation Check]"), false);
+});
+
+test("subagent allowedTools + mcpServers auto-retains mcp tool, maps legacy mcp__server__tool entries, and enforces parent privilege monotonicity", async (t) => {
+  const isChild = (body) => body.messages[0].content.includes("scoped Zero subagent");
+  const childToolLists = [];
+  const childPrompts = [];
+  let mainTurn = 0;
+  const router = (body) => {
+    if (isChild(body)) {
+      childToolLists.push((body.tools || []).map((x) => x.function?.name));
+      childPrompts.push(JSON.stringify(body.messages));
+      return textReply("child-ok");
+    }
+    mainTurn += 1;
+    if (mainTurn === 1) {
+      return calls([
+        "subagent",
+        {
+          action: "spawn",
+          title: "Explicit MCP Server Scope",
+          task: "inspect oploom",
+          blocking: true,
+          allowedTools: ["exec"],
+          mcpServers: ["oploom"],
+        },
+      ]);
+    }
+    if (mainTurn === 2) {
+      return calls([
+        "subagent",
+        {
+          action: "spawn",
+          title: "Legacy Native Tool Scope",
+          task: "legacy oploom",
+          blocking: true,
+          allowedTools: ["exec", "mcp__oploom__oploom_get_xrefs"],
+        },
+      ]);
+    }
+    return textReply("parent-done");
+  };
+  const { run, sessionStore } = await setup(t, [router, router, router, router, router]);
+  await run();
+  assert.equal(childToolLists.length, 2);
+  // Child 1: allowedTools=["exec"] + mcpServers=["oploom"] auto-includes "mcp"
+  assert.deepEqual(childToolLists[0].sort(), ["exec", "mcp"]);
+  // Child 2: legacy mcp__oploom__* maps cleanly to core "mcp" + inferred mcpServers=["oploom"]
+  assert.deepEqual(childToolLists[1].sort(), ["exec", "mcp"]);
+  // Subagent prompt stays leaf-focused (no primary coordinator wording)
+  assert.doesNotMatch(childPrompts[0], /Act as coordinator/);
+  const subs = sessionStore.listSubagentSessions("main");
+  assert.equal(subs.length, 2);
+  const legacySub = subs.find((s) => s.title === "Legacy Native Tool Scope");
+  assert.deepEqual(legacySub.pinnedOverrides?.mcpServers, ["oploom"]);
+  assert.deepEqual(legacySub.pinnedOverrides?.allowedTools, ["exec", "mcp"]);
+});
+
+test("subagent without mcp permission in parent cannot escalate via mcpServers", async (t) => {
+  const isChild = (body) => body.messages[0].content.includes("scoped Zero subagent");
+  const childBodies = [];
+  let grandSpawned = false;
+  let mainTurn = 0;
+  const router = (body) => {
+    if (isChild(body)) {
+      childBodies.push(body);
+      if (!grandSpawned) {
+        grandSpawned = true;
+        return calls([
+          "subagent",
+          {
+            action: "spawn",
+            title: "Grandchild Escalation Attempt",
+            task: "try mcp",
+            blocking: true,
+            allowedTools: ["exec"],
+            mcpServers: ["oploom"],
+          },
+        ]);
+      }
+      return textReply("worker-done");
+    }
+    mainTurn += 1;
+    if (mainTurn === 1) {
+      return calls([
+        "subagent",
+        {
+          action: "spawn",
+          title: "No-MCP Child",
+          task: "spawn grandchild",
+          blocking: true,
+          allowedTools: ["exec", "subagent"],
+        },
+      ]);
+    }
+    return textReply("root-done");
+  };
+  const { run, sessionStore } = await setup(t, [router, router, router, router, router, router]);
+  await run();
+  // Grandchild is the 2nd child request
+  assert.ok(childBodies.length >= 2);
+  const grandTools = (childBodies[1].tools || []).map((x) => x.function?.name);
+  assert.deepEqual(grandTools, ["exec"]);
+  const noMcpChild = sessionStore.listSubagentSessions("main")[0];
+  assert.ok(noMcpChild);
+  const grand = sessionStore.listSubagentSessions(noMcpChild.id)[0];
+  assert.ok(grand);
+  assert.equal(grand.title, "Grandchild Escalation Attempt");
+  assert.equal(grand.pinnedOverrides?.mcpServers, undefined);
+});
+
+test("partitionToolCallsForParallel runs independent tools concurrently while guarding path, exec, and stateful conflicts", () => {
+  // 1. Mixed independent reads, MCP L3 describe_tool/call, exec, subagent, computer.info -> single parallel batch
+  const mixed = partitionToolCallsForParallel(
+    [
+      { name: "fs", args: { action: "read", path: "a.ts" } },
+      { name: "mcp", args: { action: "describe_tool", server: "s", tool: "t1" } },
+      { name: "mcp", args: { action: "call", server: "s", tool: "t2" } },
+      { name: "exec", args: { command: "echo hi" } },
+      { name: "subagent", args: { action: "spawn", task: "w1", blocking: false } },
+      { name: "computer", args: { action: "info" } },
+    ],
+    { autoApprove: true }
+  );
+  assert.equal(mixed.length, 1);
+  assert.equal(mixed[0].parallel, true);
+  assert.equal(mixed[0].items.length, 6);
+
+  // 2. Distinct-file writes run in parallel when autoApprove=true, but same-path write+edit or write+exec split into sequential barriers
+  const writes = partitionToolCallsForParallel(
+    [
+      { name: "fs", args: { action: "write", path: "src/a.ts", content: "1" } },
+      { name: "fs", args: { action: "write", path: "src/b.ts", content: "2" } },
+      { name: "fs", args: { action: "edit", path: "src/a.ts", target: "1", replacement: "3" } },
+      { name: "exec", args: { command: "tsc" } },
+    ],
+    { autoApprove: true }
+  );
+  assert.deepEqual(
+    writes.map((b) => [b.parallel, b.items.length]),
+    [
+      [true, 2],
+      [true, 1],
+      [true, 1],
+    ]
+  );
+
+  // 3. Parent mkdir + child write split sequentially; distinct artifact writes run in parallel with each other (separate from file writes), same artifact id splits
+  const nestedAndArtifacts = partitionToolCallsForParallel(
+    [
+      { name: "fs", args: { action: "mkdir", path: "out" } },
+      { name: "fs", args: { action: "write", path: "out/file.txt", content: "x" } },
+      { name: "artifact", args: { action: "write", id: "doc-1", title: "A", content: "a" } },
+      { name: "artifact", args: { action: "write", id: "doc-2", title: "B", content: "b" } },
+      { name: "artifact", args: { action: "write", id: "doc-1", title: "A2", content: "a2" } },
+    ],
+    { autoApprove: true }
+  );
+  assert.deepEqual(
+    nestedAndArtifacts.map((b) => b.items.length),
+    [1, 1, 2, 1]
+  );
+});
+
+test("exec supports parallel multi-subcommand batches in foreground, background+wait, and batch kill", posixOnly, async (t) => {
+  const { run, requests, taskManager } = await setup(t, [
+    // Foreground parallel batch: 3 sub-commands sleep concurrently + mixed success/failure
+    calls([
+      "exec",
+      {
+        commands: [
+          { label: "cmd-a", command: "sleep 0.12 && echo SUB_A" },
+          { label: "cmd-b", command: "sleep 0.12 && echo SUB_B" },
+          "echo SUB_C_FAIL && exit 2",
+        ],
+      },
+    ]),
+    // Background parallel batch + batch kill
+    calls([
+      "exec",
+      {
+        background: true,
+        commands: [
+          { label: "bg-1", command: "sleep 30" },
+          { label: "bg-2", command: "sleep 30" },
+        ],
+      },
+    ]),
+    (body) => {
+      const lastTool = body.messages.filter((m) => m.role === "tool").at(-1);
+      const parsed = JSON.parse(lastTool.content.split("\n\n<pinned_core_context>")[0]);
+      assert.equal(parsed.count, 2);
+      assert.equal(parsed.taskIds.length, 2);
+      return calls(["exec", { action: "kill", taskIds: parsed.taskIds }]);
+    },
+    textReply("batch-done"),
+  ]);
+
+  const t0 = Date.now();
+  await run();
+  const elapsed = Date.now() - t0;
+  // Verify foreground batch results
+  const fgToolMsg = requests[1].body.messages.filter((m) => m.role === "tool").at(-1);
+  const fgParsed = JSON.parse(fgToolMsg.content.split("\n\n<pinned_core_context>")[0]);
+  assert.equal(fgParsed.count, 3);
+  assert.equal(fgParsed.succeeded, 2);
+  assert.equal(fgParsed.failed, 1);
+  assert.match(fgParsed.results[0].stdout, /SUB_A/);
+  assert.match(fgParsed.results[1].stdout, /SUB_B/);
+  assert.equal(fgParsed.results[2].exitCode, 2);
+  // Each sub-command registered as its own tracked command task
+  assert.ok(taskManager.listTasks("main", "command").length >= 5);
+  // Background tasks were batch-killed cleanly
+  assert.equal(taskManager.listRunningTasks("main").length, 0);
+  assert.ok(elapsed < 4000, `parallel subcommands took too long: ${elapsed}ms`);
+});
+
+test("AgentLoop executes parallel multi-tool turns concurrently and preserves call order", posixOnly, async (t) => {
+  const { run, requests, dir } = await setup(t, [
+    calls(
+      ["exec", { command: "echo PAR_EXEC_1" }],
+      ["exec", { command: "echo PAR_EXEC_2" }],
+      ["computer", { action: "info" }],
+      ["fs", { action: "write", path: "p1.txt", content: "FILE_ONE" }],
+      ["fs", { action: "write", path: "p2.txt", content: "FILE_TWO" }]
+    ),
+    textReply("multi-tool-done"),
+  ]);
+  await run();
+  assert.equal(readFileSync(join(dir, "p1.txt"), "utf8"), "FILE_ONE");
+  assert.equal(readFileSync(join(dir, "p2.txt"), "utf8"), "FILE_TWO");
+  const toolMsgs = requests[1].body.messages.filter((m) => m.role === "tool");
+  assert.equal(toolMsgs.length, 5);
+  assert.match(toolMsgs[0].content, /PAR_EXEC_1/);
+  assert.match(toolMsgs[1].content, /PAR_EXEC_2/);
+  assert.match(toolMsgs[2].content, /platform/);
+  assert.match(toolMsgs[3].content, /p1\.txt/);
+  assert.match(toolMsgs[4].content, /p2\.txt/);
 });

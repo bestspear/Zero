@@ -1,4 +1,4 @@
-import { compactionPercent, computeCompactionTriggerTokens } from "../../shared/compaction";
+import { compactionPercent, computeCompactionTriggerTokens, formatContextTokens } from "../../shared/compaction";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
@@ -25,6 +25,7 @@ import {
 } from "../services/desktopBridge";
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
 import type { AgentMode, FileEntry, ThinkingEffort } from "../types/agent";
+import { backgroundActivity } from "../store/conversationActivity";
 import { composerFor } from "../store/conversationInput";
 import {
   AttachmentImageThumb,
@@ -42,14 +43,6 @@ const MODE_ICONS: Record<AgentMode, React.FC<{ className?: string }>> = {
 };
 
 const MODEL_CTX_PRESETS = [100_000, 200_000, 400_000, 512_000, 1_000_000] as const;
-
-function formatCtxSize(tokens: number): string {
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000;
-    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
-  }
-  return `${Math.round(tokens / 1000)}K`;
-}
 
 export const Composer: React.FC = () => {
   const t = useI18n();
@@ -85,11 +78,17 @@ export const Composer: React.FC = () => {
   );
   const conversations = useAppStore((s) => s.conversations);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
+  const runningTasks = useAppStore((s) => s.runningTasks);
+  const subagents = useAppStore((s) => s.subagentsById);
 
   const activeConv = conversations.find((c) => c.id === activeConversationId);
   const isActivelyRunning = activeConv?.status === "running";
   const isBusy =
     isActivelyRunning || activeConv?.status === "waiting_approval";
+  const hasBackgroundWork = useMemo(
+    () => backgroundActivity(runningTasks, subagents).running.has(activeConversationId),
+    [runningTasks, subagents, activeConversationId]
+  );
   const queuedItems = activeConversationId
     ? queuedMessagesByConversation[activeConversationId] ?? []
     : [];
@@ -1187,7 +1186,7 @@ export const Composer: React.FC = () => {
                     ) : (
                       (() => {
                         const defaultCtx = agentConfig?.contextWindowTokens || 200_000;
-                        const defaultCtxLabel = formatCtxSize(defaultCtx);
+                        const defaultCtxLabel = formatContextTokens(defaultCtx);
                         return enabledProviderGroups.map(({ provider, models }) => (
                           <div key={provider.id} className="mb-1 last:mb-0">
                             <div className="px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
@@ -1227,12 +1226,12 @@ export const Composer: React.FC = () => {
                                         isZh
                                           ? `设置 ${m.id} 的上下文大小（当前：${
                                               isCustomCtx
-                                                ? formatCtxSize(m.contextWindowTokens!)
+                                                ? formatContextTokens(m.contextWindowTokens!)
                                                 : `默认 ${defaultCtxLabel}`
                                             }）`
                                           : `Set context window for ${m.id} (current: ${
                                               isCustomCtx
-                                                ? formatCtxSize(m.contextWindowTokens!)
+                                                ? formatContextTokens(m.contextWindowTokens!)
                                                 : `Default ${defaultCtxLabel}`
                                             })`
                                       }
@@ -1250,7 +1249,7 @@ export const Composer: React.FC = () => {
                                       }`}
                                     >
                                       {isCustomCtx
-                                        ? formatCtxSize(m.contextWindowTokens!)
+                                        ? formatContextTokens(m.contextWindowTokens!)
                                         : isZh
                                           ? `默认 ${defaultCtxLabel}`
                                           : `Default ${defaultCtxLabel}`}
@@ -1274,7 +1273,7 @@ export const Composer: React.FC = () => {
                                         </span>
                                         <span className="shrink-0 font-mono text-[10px] text-[var(--text-secondary)]">
                                           {isZh ? "压缩触发 " : "Compact "}
-                                          {triggerTok.toLocaleString()} ({compactionPercent(ratio)}%)
+                                          {formatContextTokens(triggerTok)} ({compactionPercent(ratio)}%)
                                         </span>
                                       </div>
                                       {windowSaveError && (
@@ -1311,7 +1310,7 @@ export const Composer: React.FC = () => {
                                                 : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                                             }`}
                                           >
-                                            {formatCtxSize(preset)}
+                                            {formatContextTokens(preset)}
                                           </button>
                                         ))}
                                       </div>
@@ -1387,16 +1386,6 @@ export const Composer: React.FC = () => {
                     </button>
                   </>
                 )}
-                <button
-                  type="button"
-                  data-composer-control="stop"
-                  onClick={() => void cancelActiveRun()}
-                  title={t.composer.stopRun}
-                  aria-label={t.composer.stopRun}
-                  className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--text-primary)] text-[var(--accent-fg)] transition hover:opacity-85"
-                >
-                  <Square className="h-2.5 w-2.5 fill-current" />
-                </button>
               </>
             ) : resumableInfo ? (
               <>
@@ -1451,6 +1440,18 @@ export const Composer: React.FC = () => {
                 className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-fg)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-25"
               >
                 <ArrowUp className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {(isBusy || hasBackgroundWork) && (
+              <button
+                type="button"
+                data-composer-control="stop"
+                onClick={() => void cancelActiveRun()}
+                title={t.composer.stopRun}
+                aria-label={t.composer.stopRun}
+                className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--text-primary)] text-[var(--accent-fg)] transition hover:opacity-85"
+              >
+                <Square className="h-2.5 w-2.5 fill-current" />
               </button>
             )}
           </div>

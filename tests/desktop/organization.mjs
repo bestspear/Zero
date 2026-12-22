@@ -1,23 +1,70 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { answerRemoval, button, configure, desktop, draft, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import {
+  activeSessionRow, answerRemoval, button, composerStop, configure, desktop, draft,
+  renameActiveSession, send, sessionTitle, shortcut, untilIdle,
+} from "./helpers.mjs";
 import { withRelay, eventually } from "./relay.mjs";
+
+await desktop(async ({ page: p, workspace }, restart) => {
+  const folder = (name) => p.locator("aside [data-project-id]").filter({
+    has: p.getByText(name, { exact: true }),
+  });
+  const edit = async (name, value, key = "Enter") => {
+    await folder(name).click({ button: "right" });
+    await p.getByRole("menuitem", { name: "重命名", exact: true }).click();
+    const input = p.locator("aside [data-project-id] input");
+    assert.equal(await input.inputValue(), name);
+    await input.fill(value);
+    await input.press(key);
+    await input.waitFor({ state: "detached" });
+  };
+  await p.getByTitle("添加项目").click();
+  await p.getByPlaceholder("留空则使用文件夹名称").fill("工作项目");
+  await button(p, "添加到侧边栏").click();
+  await folder("工作项目").waitFor();
+  await draft(p).fill("草稿仍属于当前会话");
+  const active = await activeSessionRow(p).getAttribute("data-conversation-id");
+  await edit("工作项目", "取消修改", "Escape");
+  await edit("工作项目", "  ");
+  await edit("工作项目", "  个人项目  ");
+  await edit("默认空间", "常用空间");
+  await p.locator("header").getByText("个人项目", { exact: true }).waitFor({ state: "attached" });
+  assert.equal(await activeSessionRow(p).getAttribute("data-conversation-id"), active);
+  assert.equal(await draft(p).inputValue(), "草稿仍属于当前会话");
+  await p.getByTitle("Switch to English").click();
+  await folder("常用空间").waitFor();
+  ({ page: p } = await restart());
+  await p.getByTitle("切换为简体中文").click();
+  await folder("常用空间").waitFor();
+  assert.equal(await folder("个人项目").getAttribute("title"), workspace);
+  await folder("常用空间").click();
+  await p.locator("header").getByText("常用空间", { exact: true }).waitFor({ state: "attached" });
+  assert.equal(readFileSync(join(workspace, "sample.txt"), "utf8"), "Local test token 7419");
+  console.log("PASS project and default workspace aliases survive locale changes and restart without moving files or selecting another chat");
+});
 
 await withRelay(async ({ url, script, request }) => {
   await desktop(async ({ app, page: p, workspace }, restart) => {
     const sidebar = () => p.locator("aside").first();
-    const title = () => p.getByTitle("点击重命名");
-    const rename = async (name) => {
-      await title().click();
-      const input = p.locator("header input");
-      await input.fill(name);
-      await input.press("Enter");
-      await sidebar().getByText(name, { exact: true }).waitFor();
-    };
+    const title = () => sessionTitle(p);
+    const rename = name => renameActiveSession(p, name);
     const sessions = () => p.evaluate(() => window.zeroDesktop.agent.listSessions());
     await configure(p, url + "/v1", "fixture");
     await rename("会话名称 A");
+    assert.equal(await title().evaluate(el => !!el.closest("button, [role=button], [contenteditable=true]")), false);
+    await title().click();
+    assert.equal(await p.locator("header input").count(), 0);
+    await title().dblclick();
+    assert.equal(await p.locator("header input").count(), 0);
+    const currentRow = activeSessionRow(p);
+    await currentRow.hover();
+    assert.equal(await currentRow.getByRole("button", { name: "重命名", exact: true }).count(), 0);
+    await currentRow.dblclick();
+    assert.equal(await currentRow.getByRole("textbox").count(), 0);
+    assert.equal(await title().innerText(), "会话名称 A");
+    console.log("PASS title clicks keep static text and conversation renaming is confined to the sidebar menu");
     await draft(p).fill("草稿重启后继续");
     ({ app, page: p } = await restart());
     assert.equal(await draft(p).inputValue(), "草稿重启后继续");
@@ -186,11 +233,11 @@ await withRelay(async ({ url, script, request }) => {
     assert.equal(await draft(p).inputValue(), "草稿 B");
     await send(p, "先运行");
     const stream = await request(2);
-    await topStop(p).waitFor();
+    await composerStop(p).waitFor();
     await send(p, "留在队列中");
     await p.getByText("排队待发 (1)").waitFor();
     await choose("会话 B", "紫色");
-    await topStop(p).waitFor();
+    await composerStop(p).waitFor();
     assert.equal(stream.closed, false);
     await p.getByText("排队待发 (1)").waitFor();
     const projects = () => sidebar().locator("[data-project-id]");
@@ -366,7 +413,7 @@ await withRelay(async ({ url, script, received }) => {
     });
     await p.reload();
     await p.getByText("resume-folder").waitFor();
-    assert.equal(await p.getByTitle("点击重命名").innerText(), "从旧目录运行");
+    assert.equal(await sessionTitle(p).innerText(), "从旧目录运行");
     await p.locator("aside").first().getByText("从旧目录运行", { exact: true }).click({ button: "right" });
     assert.equal(await p.getByRole("menuitemradio", { name: "默认" }).getAttribute("aria-checked"), "true");
     await p.keyboard.press("Escape");

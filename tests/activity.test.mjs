@@ -101,7 +101,7 @@ const state = {
   ],
 };
 
-test("TopBar keeps Stop available for background descendants, scoped to the active conversation", () => {
+test("TopBar reports background activity for the active conversation without a Stop control", () => {
   const subagentsById = {
     ...state.subagentsById,
     first: sub("first", "one", 1, "completed"),
@@ -109,7 +109,7 @@ test("TopBar keeps Stop available for background descendants, scoped to the acti
   };
   const background = render("TopBar", { ...state, subagentsById });
   assert.match(background, /后台任务运行中/);
-  assert.match(background, /title="停止"/);
+  assert.doesNotMatch(background, /title="停止"/);
   assert.match(background, /aria-label="会话仪表盘" aria-expanded="false"/);
   assert.doesNotMatch(background, /上下文占用|累计用量|预估费用|Agent Loop/);
   const idle = render("TopBar", { ...state, subagentsById, runningTasks: state.runningTasks.slice(1) });
@@ -200,7 +200,7 @@ test("nested approvals and paused plans have distinct indicators", () => {
     },
   });
   assert.match(html, /子 Agent 待审批/);
-  assert.match(html, /title="停止"/);
+  assert.doesNotMatch(html, /title="停止"/);
   const props = { isZh: true, isRunning: false, steps: [{ id: "p", title: "plan", status: "pending" }] };
   assert.match(render("PinnedGoalDock", state, props), /已暂停/);
   assert.match(render("PinnedGoalDock", state, { ...props, waitingApproval: true }), /等待审批/);

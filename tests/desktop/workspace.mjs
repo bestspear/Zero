@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { answerRemoval, desktop, button, draft, shortcut } from "./helpers.mjs";
+import { answerRemoval, desktop, button, draft, renameActiveSession, shortcut } from "./helpers.mjs";
 import { withRelay, eventually } from "./relay.mjs";
 
 await withRelay(async ({ url }) => {
@@ -27,9 +27,7 @@ await withRelay(async ({ url }) => {
     await p.getByPlaceholder("留空则使用文件夹名称").fill("Second project");
     await button(p, "添加到侧边栏").click();
     await sidebar.getByText("Second project").waitFor();
-    await clickTitle("点击重命名");
-    await p.locator("header input").fill("Pinned test");
-    await p.keyboard.press("Enter");
+    await renameActiveSession(p, "Pinned test");
     const row = sidebar.getByText("Pinned test", { exact: true }).locator("..");
     await row.getByTitle("置顶", { exact: true }).dispatchEvent("click");
     await sidebar.getByText("1 条置顶对话", { exact: true }).waitFor();

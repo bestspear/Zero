@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { button, configure, desktop, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { button, composerStop, configure, desktop, draft, send, shortcut, untilIdle } from "./helpers.mjs";
 import { eventually, tools, withRelay } from "./relay.mjs";
 
 const spawn = (title) => tools(["subagent", { action: "spawn", title, task: "work-" + title }]);
@@ -32,6 +32,7 @@ await withRelay(async ({ url, received, request, script }) => {
     const fresh = () => p.keyboard.press(shortcut + "+n");
     const togglePane = () => p.keyboard.press(shortcut + "+\\");
     const text = (name) => p.getByText(name, { exact: true });
+    const backgroundStatus = p.locator("header").getByText("后台任务运行中", { exact: true });
     const commandStop = (task) =>
       button(p, "停止 " + task.label).and(p.getByTitle("停止该命令", { exact: true }));
     const finished = async (name) => {
@@ -75,7 +76,7 @@ await withRelay(async ({ url, received, request, script }) => {
     );
     await text("run-ChildB").first().click();
     await text("work-ChildB").waitFor();
-    await topStop(p).click();
+    await composerStop(p).click();
     await eventually(() => second.closed, "session Stop did not stop child");
     await untilIdle(p);
     assert.deepEqual(await tasks(), []);
@@ -109,16 +110,27 @@ await withRelay(async ({ url, received, request, script }) => {
     script.push(tools(background("jobThird")), "foreground-complete");
     await send(p, "background-only");
     await text("foreground-complete").waitFor();
-    await eventually(
-      async () => !(await p.evaluate(() => window.zeroDesktop.agent.listActiveRuns())).length,
-      "foreground still active"
-    );
-    await text("后台任务运行中").waitFor();
-    const [remaining] = await tasks();
-    await topStop(p).click();
-    await eventually(() => stopped(remaining.liveState.pid), "background command outlived session Stop");
     await untilIdle(p);
-    console.log("PASS top Stop remains available after the foreground turn ends");
+    await backgroundStatus.waitFor();
+    const [remaining] = await tasks();
+    await composerStop(p).waitFor();
+    await fresh();
+    await composerStop(p).waitFor({ state: "hidden" });
+    assert.equal(await backgroundStatus.isVisible(), false);
+    assert.equal(stopped(remaining.liveState.pid), false);
+    await text("background-only").first().click();
+    await composerStop(p).waitFor();
+    script.push("follow-up-complete");
+    await draft(p).fill("send while a background command runs");
+    await button(p.getByTestId("composer-toolbar"), "发送").click();
+    await text("follow-up-complete").waitFor();
+    await untilIdle(p);
+    assert.equal(stopped(remaining.liveState.pid), false);
+    await composerStop(p).click();
+    await eventually(() => stopped(remaining.liveState.pid), "background command outlived session Stop");
+    await composerStop(p).waitFor({ state: "hidden" });
+    await untilIdle(p);
+    console.log("PASS composer Send and Stop remain available in the session that owns the background command");
 
     await fresh();
     script.push(tools(background("trayFirst"), background("traySecond")), "tray-dispatched");
@@ -152,7 +164,7 @@ await withRelay(async ({ url, received, request, script }) => {
     const child = pair.find((r) => r !== parent);
     assert.ok(parent && child);
     parent.finish(" parent-done");
-    await text("后台任务运行中").waitFor();
+    await backgroundStatus.waitFor();
     await fresh();
     script.push("callback-consumed");
     child.finish(" async-child-result");
@@ -175,7 +187,7 @@ await withRelay(async ({ url, received, request, script }) => {
     const nested = await request(nestedIndex);
     const childCommand = (await tasks()).find((t) => t.kind === "command");
     await commandStop(childCommand).waitFor();
-    await topStop(p).click();
+    await composerStop(p).click();
     await eventually(
       () => nested.closed && stopped(childCommand.liveState.pid),
       "nested work survived Stop"
@@ -234,7 +246,7 @@ await withRelay(async ({ url, received, request, script }) => {
     long.delta(" more".repeat(200));
     await history.getByText(/more/).waitFor();
     await eventually(atBottom, "scroll tracking lost after the queue shrank");
-    await topStop(p).click();
+    await composerStop(p).click();
     await eventually(() => long.closed, "scroll test stream still open after Stop");
     await togglePane();
     console.log("PASS streaming follows resize and queue changes and respects manual scrolling");
@@ -254,7 +266,7 @@ await withRelay(async ({ url, received, request, script }) => {
     await togglePane();
     await button(p, "子 Agent 待审批").click();
     await button(p, "拒绝").waitFor();
-    await topStop(p).click();
+    await composerStop(p).click();
     await untilIdle(p);
     assert.equal(await button(p, "继续").count(), 0);
     assert.equal(existsSync(join(workspace, "blocked.txt")), false);

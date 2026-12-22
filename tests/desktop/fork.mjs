@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { answerRemoval, button, configure, desktop, draft, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import {
+  answerRemoval, button, composerStop, configure, desktop, draft,
+  renameActiveSession, send, sessionTitle, shortcut, untilIdle,
+} from "./helpers.mjs";
 import { eventually, tools, withRelay } from "./relay.mjs";
 
 const context = (r) => JSON.stringify(r.body.messages);
@@ -26,7 +29,7 @@ await withRelay(async ({ url, received, request, script }) => {
     const active = () => p.evaluate(() => window.zeroDesktop.agent.listActiveRuns());
     const chat = () => p.getByRole("region", { name: "对话记录" });
     const visible = (label) => chat().getByText(label, { exact: true }).waitFor();
-    const title = () => p.getByTitle("点击重命名");
+    const title = () => sessionTitle(p);
     const row = (id) => p.locator(`[data-conversation-id="${id}"]`);
     const item = (name) => p.getByRole("menuitem", { name, exact: true });
     const fork = async (source) => {
@@ -54,7 +57,7 @@ await withRelay(async ({ url, received, request, script }) => {
       assert.equal(branch.originalUserRequest, source.originalUserRequest);
       assert.equal(branch.compactionCount, source.compactionCount);
       assert.equal(await draft(p).inputValue(), "");
-      assert.equal(await topStop(p).isVisible(), false);
+      assert.equal(await composerStop(p).isVisible(), false);
       assert.equal(received.length, count, "Fork submitted a model request");
       return branch;
     };
@@ -216,7 +219,7 @@ await withRelay(async ({ url, received, request, script }) => {
     assert.deepEqual(running.map((r) => r.conversationId), [source.id]);
     await row(source.id).click({ button: "right" });
     await item("创建分支").click();
-    await p.getByTitle("点击重命名").filter({ hasText: "分支" }).waitFor();
+    await sessionTitle(p).filter({ hasText: "分支" }).waitFor();
     const branch = (await sessions()).find((s) => s.id !== source.id);
     assert.equal(branch.status, "idle");
     await history().getByText("分支时未完成", { exact: true }).waitFor();
@@ -245,7 +248,7 @@ await withRelay(async ({ url, received, request, script }) => {
     assert.match(results[2].content, /original session/);
     assert.doesNotMatch(results[2].content, /Rejected by user/);
     await check(history(), "BRANCH_DURING_APPROVAL");
-    await topStop(p).waitFor({ state: "hidden" });
+    await composerStop(p).waitFor({ state: "hidden" });
     assert.deepEqual(await active(), running);
     await row(source.id).click();
     script.push("SOURCE_REJECTED");
@@ -301,7 +304,7 @@ await withRelay(async ({ url, received, script }) => {
   await desktop(async ({ page: p }) => {
     const rows = p.locator("[data-conversation-id]");
     const source = rows.filter({ has: p.getByText("异常测试原会话", { exact: true }) });
-    const title = p.getByTitle("点击重命名");
+    const title = sessionTitle(p);
     const history = p.getByRole("region", { name: "对话记录" });
     const sessionIds = () => p.evaluate(async () => (await window.zeroDesktop.agent.listSessions()).map(s => s.id).sort());
     const rowIds = () => rows.evaluateAll((all) => all.map(el => el.dataset.conversationId).sort());
@@ -324,9 +327,7 @@ await withRelay(async ({ url, received, script }) => {
     };
 
     await configure(p, url + "/v1", "fixture");
-    await title.click();
-    await p.locator("header input").fill("异常测试原会话");
-    await p.locator("header input").press("Enter");
+    await renameActiveSession(p, "异常测试原会话");
     const sourceId = await source.getAttribute("data-conversation-id");
     const before = await rows.count();
     await draft(p).fill("UNSENT_FIRST");

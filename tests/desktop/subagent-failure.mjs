@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { button, configure, desktop, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { button, configure, desktop, send, shortcut, composerStop, untilIdle } from "./helpers.mjs";
 import { eventually, tools, withRelay } from "./relay.mjs";
 
 const worker = (title, options = {}) => [
@@ -108,7 +108,7 @@ await withRelay(async ({ url, received, request, script }) => {
     const pending = await background("Pending");
     failStream(pending.child, "Pending");
     await failure("Pending").waitFor();
-    await topStop(p).click();
+    await composerStop(p).click();
     await eventually(() => pending.parent.closed, "Stop left the parent request open");
     await untilIdle(p);
     assert.equal(received.length, pending.next - 1);

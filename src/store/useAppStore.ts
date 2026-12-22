@@ -1019,6 +1019,7 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
                 ? TRANSLATIONS[locale].store.defaultProjectName
                 : pathStr.split("/").filter(Boolean).pop() || id,
           path: pathStr,
+          nameIsCustom: p.nameIsCustom === true,
           isDefault,
           collapsed: Boolean(p.collapsed),
           createdAt:
@@ -1453,6 +1454,7 @@ interface AppState {
   addProject: (options: { name?: string; path?: string; useDefault?: boolean }) => Promise<string>;
   pickFolderForNewProject: () => Promise<WorkspaceInfo | null>;
   selectProject: (projectId: string) => Promise<void>;
+  renameProject: (projectId: string, name: string) => void;
   toggleProjectCollapse: (projectId: string) => void;
   removeProject: (projectId: string) => void;
   loadDir: (relPath?: string) => Promise<void>;
@@ -2119,20 +2121,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     syncDocumentLocale(locale);
     set((state) => {
-      const nextDefaultName = TRANSLATIONS[locale].store.defaultProjectName;
+      const projects = state.projects.map((p) =>
+        p.id === DEFAULT_PROJ_ID && !p.nameIsCustom
+          ? { ...p, name: TRANSLATIONS[locale].store.defaultProjectName }
+          : p
+      );
+      const activeProject = projects.find((p) => p.id === state.activeProjectId);
       return {
         locale,
         conversations: state.conversations.map((c) =>
           !c.titleIsCustom && !c.messages.length && c.title === TRANSLATIONS[state.locale].store.newConversationTitle
             ? { ...c, title: TRANSLATIONS[locale].store.newConversationTitle } : c
         ),
-        projects: state.projects.map((p) =>
-          p.id === DEFAULT_PROJ_ID ? { ...p, name: nextDefaultName } : p
-        ),
-        workspace:
-          state.activeProjectId === DEFAULT_PROJ_ID
-            ? { ...state.workspace, name: nextDefaultName }
-            : state.workspace,
+        projects,
+        workspace: activeProject ? { ...state.workspace, name: activeProject.name } : state.workspace,
       };
     });
   },
@@ -2457,6 +2459,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (projectConv && projectConv.id !== state.activeConversationId) {
       void get().loadSubagentsForConversation(projectConv.id);
     }
+  },
+
+  renameProject: (projectId, name) => {
+    const clean = name.trim();
+    if (!clean) return;
+    set((s) => ({
+      projects: s.projects.map((p) =>
+        p.id === projectId ? { ...p, name: clean, nameIsCustom: true } : p
+      ),
+      // Rename the sidebar entry only. A session can still be using an older workspace path.
+      workspace: s.activeProjectId === projectId ? { ...s.workspace, name: clean } : s.workspace,
+    }));
   },
 
   toggleProjectCollapse: (projectId) => {

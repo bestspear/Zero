@@ -18,9 +18,9 @@ test("the serialized built-in tools retain their order and reviewed schema and d
     "browser", "fs", "computer", "skill", "exec", "session",
     "artifact", "plan", "subagent", "wait", "mcp",
   ]);
-  // Includes adaptive plan edits, anchors on initial worker plans, and 3-layer progressive MCP actions (describe_tool, begin_add, update_meta).
+  // Includes adaptive plan edits, anchors on initial worker plans, 3-layer progressive MCP actions, streamlined subagent delegation, and parallel multi-subcommand exec.
   const digest = createHash("sha256").update(JSON.stringify(CORE_TOOL_SCHEMAS)).digest("hex");
-  assert.equal(digest, "02e60fb2d9a43895f63746b74cad96fd6ed3d34467b7b57be26d791f8712775d");
+  assert.equal(digest, "1f222a98810990f74aafe59d6445f25b4f0d17871ca302528bae9de82ec5e5b2");
 });
 
 function context() {

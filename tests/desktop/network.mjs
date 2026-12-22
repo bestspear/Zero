@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import { button, configure, desktop, draft, hoverDashboard, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { button, configure, desktop, draft, hoverDashboard, send, shortcut, composerStop, untilIdle } from "./helpers.mjs";
 import { withRelay } from "./relay.mjs";
 
 await withRelay(async ({ url, received, request, script, disconnect, reconnect }) => {
@@ -62,7 +62,7 @@ await withRelay(async ({ url, received, request, script, disconnect, reconnect }
       assert.equal(await now.count(), 0);
       await p.reload();
       await retry.waitFor();
-      await topStop(p).waitFor();
+      await composerStop(p).waitFor();
       const dashboard = await hoverDashboard(p);
       await dashboard.getByText("等待重连", { exact: true }).waitFor();
       await dashboard.getByText("第 1 轮", { exact: true }).waitFor();
@@ -91,7 +91,7 @@ await withRelay(async ({ url, received, request, script, disconnect, reconnect }
       await draft(p).fill("unsent draft");
       stream.res.destroy();
       await retry.waitFor();
-      await topStop(p).click();
+      await composerStop(p).click();
       await resume.waitFor();
       await network("online");
       await sleep(1900); // Past the first 1500 ms timer plus its maximum jitter.
@@ -101,7 +101,7 @@ await withRelay(async ({ url, received, request, script, disconnect, reconnect }
       await chat.getByText("查看断线前的未完成回复").click();
       await visible("PRE_STOP_FRAGMENT");
       await capture("cancelled");
-      console.log("PASS header Stop cancels retry and online wakeups while retaining the held queue and draft");
+      console.log("PASS composer Stop cancels retry and online wakeups while retaining the held queue and draft");
     }
 
     {

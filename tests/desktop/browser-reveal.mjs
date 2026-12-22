@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { configure, desktop, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { configure, desktop, send, shortcut, composerStop, untilIdle } from "./helpers.mjs";
 import { eventually, tools, withRelay } from "./relay.mjs";
 
 function replyWithTool(held, action, args) {
@@ -120,7 +120,7 @@ await withRelay(async ({ url, script, received, stalledPages, request }) => {
     assert.equal(await browser.getAttribute("aria-selected"), "true");
     assert.equal(stalledPages[0].closed, false);
     await closePane.click();
-    await topStop(p).click();
+    await composerStop(p).click();
     await untilIdle(p);
     await eventually(() => stalledPages[0].closed, "Stop did not cancel the page request");
     assert.equal(await closePane.count(), 0);

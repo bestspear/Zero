@@ -8,39 +8,42 @@ export const subagentTool: CoreTool = {
   schema: {
     name: "subagent",
     description:
-      "Spawn/manage scoped child agents by configuring their pinned core modules (task, hardConstraints, initialPlan, allowedTools, skillDomains, mcpServers). Supports blocking=true or async background execution with automatic non-disruptive callback to this session. Actions: spawn, status(taskId|subagentSessionId), list, cancel(taskId|subagentSessionId).",
+      'Delegate independent targets/modules or heavy exploratory analysis to child agents with isolated context windows. Minimal spawn only needs action="spawn", title, and task (pass blocking=false to fan out multiple workers in parallel in ONE turn); all scope overrides (hardConstraints, initialPlan, allowedTools, skillDomains, mcpServers) are optional and inherit parent access when omitted. Actions: spawn, status(taskId|subagentSessionId), list, cancel(taskId|subagentSessionId).',
     parameters: {
       type: "object",
       properties: {
         action: { type: "string", enum: ["spawn", "status", "list", "cancel"] },
-        title: { type: "string" },
-        task: { type: "string", description: "Subagent Module 1: original task/request." },
+        title: { type: "string", description: "Short descriptive label for this worker (recommended)." },
+        task: { type: "string", description: "Self-contained goal, scope, and expected deliverable for the worker." },
         hardConstraints: {
           type: "array",
           items: { type: "string" },
-          description: "Subagent Module 2: explicit hard constraints.",
+          description: "Optional extra/override hard constraints (inherits parent if omitted).",
         },
         initialPlan: {
           type: "array",
           items: planStepSchema,
-          description: "Subagent Module 3: initial plan steps.",
+          description: "Optional starter plan steps for the worker.",
         },
         allowedTools: {
           type: "array",
           items: { type: "string" },
-          description: "Subagent Module 4: subset of core tool names.",
+          description: "Optional subset of core tool names (inherits parent if omitted; mcp is auto-included if mcpServers is set).",
         },
         skillDomains: {
           type: "array",
           items: { type: "string" },
-          description: "Subagent Module 5: optional Layer-1 skill domain filter.",
+          description: "Optional Layer-1 skill domain filter (inherits parent if omitted).",
         },
         mcpServers: {
           type: "array",
           items: { type: "string" },
-          description: "Subagent Module 6: optional MCP server ID/name scope filter.",
+          description: "Optional MCP server ID/name filter (inherits parent if omitted).",
         },
-        blocking: { type: "boolean", description: "true = wait until done; false = background with callback." },
+        blocking: {
+          type: "boolean",
+          description: "false = async background with automatic callback (recommended when spawning >=2 parallel workers in one turn); true (default) = wait until done.",
+        },
         autoCallback: { type: "boolean", description: "Send success and checkpoint callbacks when not waited on. Worker failures always reach the parent." },
         taskId: { type: "string" },
         subagentSessionId: { type: "string" },

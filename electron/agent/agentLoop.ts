@@ -1,8 +1,9 @@
+import { formatContextTokens } from "../../shared/compaction";
 import { hasUnresolvedPlan } from "../../shared/planning";
 import type { BrowserEngine } from "../browserEngine";
 import { detectImageMimeType, hydrateMultimodalMessages } from "../filePreviewService";
 import { compactionPercent, computeCompactionTriggerTokens, type ConfigStore } from "./configStore";
-import { ContextManager, estimateTokens } from "./contextManager";
+import { ContextManager, estimateTokens, normalizeSubagentScope } from "./contextManager";
 import {
   CORE_TOOL_SCHEMAS,
   executeCoreTool,
@@ -39,6 +40,187 @@ import type {
 } from "./types";
 
 const MAX_SUBAGENT_DEPTH = 3;
+
+function normalizeToolPathKey(raw: unknown): string {
+  const s = String(raw || "").trim().replace(/\\/g, "/");
+  if (!s) return "";
+  const parts: string[] = [];
+  const isAbs = s.startsWith("/");
+  for (const seg of s.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === ".." && parts.length > 0 && parts[parts.length - 1] !== "..") {
+      parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return (isAbs ? "/" : "") + parts.join("/");
+}
+
+export interface ParallelToolBatch<T extends { name: string; args?: Record<string, unknown> }> {
+  parallel: boolean;
+  items: T[];
+}
+
+/**
+ * Conflict-aware parallel batch partitioner for tool calls emitted in ONE model turn:
+ * - Concurrently runs read/query/call tools (`fs` list/read/search, `mcp` servers/list_tools/describe_tool/call,
+ *   `skill` list/read, `session`, `wait`, `computer` read-only ops, `subagent` spawn/status/list,
+ *   `exec` run/status including multi-subcommand batches, distinct-id `artifact.write`, and
+ *   distinct-path `fs` write/edit/mkdir when `autoApprove` is true).
+ * - Automatically inserts sequential barriers whenever two calls could race:
+ *   * `fs` write/edit/mkdir vs another `fs` call on the same normalized path (or empty path)
+ *   * `fs` write/edit/mkdir vs `exec` in the same batch (e.g. writing `poc.c` then compiling it)
+ *   * `artifact.write` targeting the same explicit `id`
+ *   * Stateful/lifecycle barriers (`plan`, `browser`, `fs.delete`, `exec.kill`, `subagent.cancel`,
+ *     mutating `mcp`/`skill`/`computer` ops).
+ */
+export function partitionToolCallsForParallel<
+  T extends { name: string; args?: Record<string, unknown> },
+>(
+  calls: T[],
+  opts: { isNativeMcpTool?: (name: string) => boolean; autoApprove?: boolean } = {}
+): ParallelToolBatch<T>[] {
+  type BatchMeta = {
+    parallel: boolean;
+    items: T[];
+    hasExec: boolean;
+    hasFsWrite: boolean;
+    hasArtifact: boolean;
+    hasNonArtifact: boolean;
+    fsWritePaths: Set<string>;
+    fsReadPaths: Set<string>;
+    artifactIds: Set<string>;
+  };
+
+  const classify = (tc: T) => {
+    const act = String(tc.args?.action || "").toLowerCase();
+    if (opts.isNativeMcpTool?.(tc.name)) return { parallel: true, kind: "generic" as const };
+    if (tc.name === "exec") {
+      return act !== "kill"
+        ? { parallel: true, kind: "exec" as const }
+        : { parallel: false, kind: "barrier" as const };
+    }
+    if (tc.name === "subagent") {
+      return act !== "cancel"
+        ? { parallel: true, kind: "generic" as const }
+        : { parallel: false, kind: "barrier" as const };
+    }
+    if (tc.name === "wait" || tc.name === "session") {
+      return { parallel: true, kind: "generic" as const };
+    }
+    if (tc.name === "mcp") {
+      return act === "servers" || act === "list_tools" || act === "describe_tool" || act === "call"
+        ? { parallel: true, kind: "generic" as const }
+        : { parallel: false, kind: "barrier" as const };
+    }
+    if (tc.name === "skill") {
+      return act === "list" || act === "read"
+        ? { parallel: true, kind: "generic" as const }
+        : { parallel: false, kind: "barrier" as const };
+    }
+    if (tc.name === "computer") {
+      return act === "info" || act === "active_app" || act === "clipboard_read"
+        ? { parallel: true, kind: "generic" as const }
+        : { parallel: false, kind: "barrier" as const };
+    }
+    if (tc.name === "artifact") {
+      if (act === "write") {
+        const id = typeof tc.args?.id === "string" ? tc.args.id.trim() : "";
+        return { parallel: true, kind: "artifact" as const, id };
+      }
+      return { parallel: false, kind: "barrier" as const };
+    }
+    if (tc.name === "fs") {
+      const pathKey = normalizeToolPathKey(tc.args?.path);
+      if (act === "read") {
+        return { parallel: true, kind: "fs_read" as const, pathKey };
+      }
+      if (act === "list" || act === "search") {
+        return { parallel: true, kind: "fs_read" as const, pathKey: "*" };
+      }
+      if ((act === "write" || act === "edit" || act === "mkdir") && opts.autoApprove && pathKey) {
+        return { parallel: true, kind: "fs_write" as const, pathKey };
+      }
+      return { parallel: false, kind: "barrier" as const };
+    }
+    return { parallel: false, kind: "barrier" as const };
+  };
+
+  const pathsOverlap = (a: string, b: string): boolean => {
+    if (!a || !b) return true;
+    if (a === "*" || b === "*") return true;
+    return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+  };
+  const anyPathOverlaps = (set: Set<string>, target: string): boolean => {
+    for (const existing of set) {
+      if (pathsOverlap(existing, target)) return true;
+    }
+    return false;
+  };
+
+  const makeBatch = (parallel: boolean): BatchMeta => ({
+    parallel,
+    items: [],
+    hasExec: false,
+    hasFsWrite: false,
+    hasArtifact: false,
+    hasNonArtifact: false,
+    fsWritePaths: new Set(),
+    fsReadPaths: new Set(),
+    artifactIds: new Set(),
+  });
+
+  const conflictsWithBatch = (batch: BatchMeta, c: ReturnType<typeof classify>): boolean => {
+    if (!batch.parallel || !c.parallel) return true;
+    // Artifact publication runs in parallel only with other distinct-ID artifact writes
+    // (never prematurely alongside subagents, commands, or file operations that might fail).
+    if (c.kind === "artifact" && batch.hasNonArtifact) return true;
+    if (c.kind !== "artifact" && batch.hasArtifact) return true;
+    if (c.kind === "exec" && batch.hasFsWrite) return true;
+    if (c.kind === "fs_write") {
+      if (batch.hasExec) return true;
+      if (anyPathOverlaps(batch.fsWritePaths, c.pathKey)) return true;
+      if (anyPathOverlaps(batch.fsReadPaths, c.pathKey)) return true;
+    }
+    if (c.kind === "fs_read") {
+      if (batch.hasFsWrite && anyPathOverlaps(batch.fsWritePaths, c.pathKey)) return true;
+    }
+    if (c.kind === "artifact" && c.id && batch.artifactIds.has(c.id)) return true;
+    return false;
+  };
+
+  const addToBatch = (batch: BatchMeta, tc: T, c: ReturnType<typeof classify>) => {
+    batch.items.push(tc);
+    if (c.kind === "artifact") batch.hasArtifact = true;
+    else batch.hasNonArtifact = true;
+    if (c.kind === "exec") batch.hasExec = true;
+    if (c.kind === "fs_write") {
+      batch.hasFsWrite = true;
+      batch.fsWritePaths.add(c.pathKey);
+    }
+    if (c.kind === "fs_read") {
+      batch.fsReadPaths.add(c.pathKey || "*");
+    }
+    if (c.kind === "artifact" && c.id) {
+      batch.artifactIds.add(c.id);
+    }
+  };
+
+  const batches: BatchMeta[] = [];
+  for (const tc of calls) {
+    const c = classify(tc);
+    const last = batches[batches.length - 1];
+    if (last && !conflictsWithBatch(last, c)) {
+      addToBatch(last, tc, c);
+    } else {
+      const next = makeBatch(c.parallel);
+      addToBatch(next, tc, c);
+      batches.push(next);
+    }
+  }
+  return batches.map(({ parallel, items }) => ({ parallel, items }));
+}
 
 export interface AgentLoopRunInput {
   sessionTitle?: string;
@@ -882,14 +1064,16 @@ export class AgentLoopEngine {
         this.sessionStore.update(session);
         const compiled = this.contextManager.compile(session, effectiveConfig, CORE_TOOL_SCHEMAS);
         hooks.emit({ ...base, type: "context_updated", breakdown: compiled.breakdown });
+        const beforeLabel = formatContextTokens(compactRes.beforeTokens);
+        const afterLabel = formatContextTokens(compactRes.afterTokens);
         hooks.emit({
           ...base,
           type: "text_delta",
           blockId: `${input.runId}-compact-msg`,
           delta: compactRes.compacted
             ? isZh
-              ? `已完成中间上下文压缩（摘要 **${compactRes.summarizedCount}** 条历史消息）：\`${compactRes.beforeTokens}\` → \`${compactRes.afterTokens}\` tokens。\n\n以下 5 大核心模块已完整保留，未参与压缩：\n- 用户原始问题\n- 明确硬性约束\n- 当前执行 Plan\n- 核心 Tools\n- Skill 渐进式披露模块`
-              : `Compacted **${compactRes.summarizedCount}** middle messages: \`${compactRes.beforeTokens}\` → \`${compactRes.afterTokens}\` tokens. All 5 core modules remain untouched.`
+              ? `已完成中间上下文压缩（摘要 **${compactRes.summarizedCount}** 条历史消息）：\`${beforeLabel}\` → \`${afterLabel}\` tokens。\n\n以下 5 大核心模块已完整保留，未参与压缩：\n- 用户原始问题\n- 明确硬性约束\n- 当前执行 Plan\n- 核心 Tools\n- Skill 渐进式披露模块`
+              : `Compacted **${compactRes.summarizedCount}** middle messages: \`${beforeLabel}\` → \`${afterLabel}\` tokens. All 5 core modules remain untouched.`
             : isZh
               ? "当前中间历史为空或无需压缩。"
               : "No middle history to compact.",
@@ -1401,19 +1585,36 @@ export class AgentLoopEngine {
     const subId = `sub-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const taskId = `subtask-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
 
-    // Enforce privilege monotonicity (child tools cannot exceed parent's allowedTools)
-    // and unconditionally strip `subagent` at MAX_SUBAGENT_DEPTH even if parent specified allowedTools.
-    const effectiveOverrides: typeof params.pinnedOverrides = { ...params.pinnedOverrides };
-    const parentAllowed = parentSession.pinnedOverrides?.allowedTools;
+    // Normalize child & parent scopes (mapping legacy `mcp__<server>__*` entries and ensuring
+    // `mcpServers` retains the core `mcp` tool), enforce privilege monotonicity (child tools and
+    // MCP servers cannot exceed parent's scope), and strip `subagent` at MAX_SUBAGENT_DEPTH.
+    const childScope = normalizeSubagentScope(params.pinnedOverrides);
+    const parentScope = normalizeSubagentScope(parentSession.pinnedOverrides);
+    const effectiveOverrides: typeof params.pinnedOverrides = {
+      ...params.pinnedOverrides,
+      allowedTools: childScope.allowedTools,
+      mcpServers: childScope.mcpServers,
+    };
+    const parentAllowed = parentScope.allowedTools;
     if (parentAllowed) {
       const parentSet = new Set(parentAllowed);
       effectiveOverrides.allowedTools = effectiveOverrides.allowedTools
         ? effectiveOverrides.allowedTools.filter((t) => parentSet.has(t))
         : [...parentAllowed];
     }
+    const parentMcpServers = parentScope.mcpServers;
+    if (parentMcpServers && parentMcpServers.length > 0) {
+      const parentMcpSet = new Set(parentMcpServers.map((s) => s.toLowerCase()));
+      effectiveOverrides.mcpServers = effectiveOverrides.mcpServers
+        ? effectiveOverrides.mcpServers.filter((s) => parentMcpSet.has(s.toLowerCase()))
+        : [...parentMcpServers];
+    }
     if (parentSession.depth + 1 >= MAX_SUBAGENT_DEPTH) {
       const baseAllowed = effectiveOverrides.allowedTools ?? CORE_TOOL_SCHEMAS.map((t) => t.name);
       effectiveOverrides.allowedTools = baseAllowed.filter((n) => n !== "subagent");
+    }
+    if (effectiveOverrides.allowedTools && !effectiveOverrides.allowedTools.includes("mcp")) {
+      effectiveOverrides.mcpServers = undefined;
     }
 
     const subSession = this.sessionStore.createSubagentSession({
@@ -1738,6 +1939,7 @@ export class AgentLoopEngine {
     let lastCompactionIter = -10;
     let toolRoundsThisTurn = 0;
     let planReminderSent = false;
+    let delegationReminderSent = false;
     let activePlanContinuityMode: "new_turn" | "interjection" | undefined =
       initialPlanContinuityMode;
     let activeInterjectionCue: string | null = null;
@@ -1870,6 +2072,7 @@ export class AgentLoopEngine {
       planReviewFocus = undefined;
       toolRoundsThisTurn = 0;
       planReminderSent = false;
+      delegationReminderSent = false;
       emptyReplyRetries = 0;
       lastAssistantText = "";
       activePlanContinuityMode = "interjection";
@@ -1953,6 +2156,13 @@ export class AgentLoopEngine {
       }
       const stepMode = session.lastRunConfig?.mode ?? mode;
       const planTriggerRounds = stepMode === "planning" ? 2 : stepMode === "auto" ? 4 : Infinity;
+      const unresolvedPlanCount = session.currentPlan.filter(
+        (s) => s.status === "pending" || s.status === "in_progress"
+      ).length;
+      const canSpawnSubagent =
+        session.role === "primary" &&
+        (!session.pinnedOverrides?.allowedTools ||
+          session.pinnedOverrides.allowedTools.includes("subagent"));
       if (
         session.role === "primary" &&
         !planReminderSent &&
@@ -1965,9 +2175,24 @@ export class AgentLoopEngine {
             'If more work remains, call `plan({ action: "set", steps: [...] })` (3-6 concise steps, marking the active step `in_progress`) alongside your next tool call so goals stay pinned across compaction and restarts. ' +
             "Skip `plan` only if you are ready to give the final answer right now."
         );
+      } else if (
+        canSpawnSubagent &&
+        !delegationReminderSent &&
+        loopPromptParts.length === 0 &&
+        toolRoundsThisTurn >= 4 &&
+        unresolvedPlanCount >= 2 &&
+        this.taskManager.listTasks(session.id, "subagent").length === 0
+      ) {
+        delegationReminderSent = true;
+        loopPromptParts.push(
+          '[Delegation Check] Multiple plan steps remain unresolved while running single-threaded in the main context. ' +
+            'If >=2 remaining targets/modules are independent (or involve heavy logs/decompilation/reads), fan them out in parallel via `subagent(action="spawn", title, task, blocking=false)` to isolate context and finish faster; otherwise continue directly.'
+        );
       } else if (iter > 0 && loopPromptParts.length === 0) {
         loopPromptParts.push(
-          `[Loop Step #${iter + 1}] Check the latest evidence against the current goal. Revise the route if a better one emerged, then take the next useful action.`
+          canSpawnSubagent
+            ? `[Loop Step #${iter + 1}] Check the latest evidence against the current goal. Revise the route if a better one emerged, then take the next useful action(s) — emit independent tool calls or parallel \`subagent(action="spawn", blocking=false)\` workers together when tackling separate targets.`
+            : `[Loop Step #${iter + 1}] Check the latest evidence against your assigned task. Revise the route if needed, then take the next useful action(s) and report verified facts concisely.`
         );
       }
       // Recompile the same logical step after compaction or a reconnect.
@@ -2015,14 +2240,16 @@ export class AgentLoopEngine {
           iterConfig.contextWindowTokens,
           iterConfig.compactionThreshold
         );
-        const pctLabel = compactionPercent(iterConfig.compactionThreshold);
         if (emitToUi) {
+          const pctLabel = compactionPercent(iterConfig.compactionThreshold);
+          const triggerLabel = formatContextTokens(triggerTokens);
+          const windowLabel = formatContextTokens(iterConfig.contextWindowTokens);
           hooks.emit({
             ...currentBase(),
             type: "focus_updated",
             focus: isZh
-              ? `上下文达到设定阈值 ${pctLabel}%（${triggerTokens.toLocaleString()} tokens），正在压缩中间历史...`
-              : `Context reached configured ${pctLabel}% (${triggerTokens.toLocaleString()} tokens) — compacting middle history...`,
+              ? `上下文达到设定阈值 ${pctLabel}%（${triggerLabel} tokens），正在压缩中间历史...`
+              : `Context reached configured ${pctLabel}% (${triggerLabel} tokens) — compacting middle history...`,
           });
           hooks.emit({
             ...currentBase(),
@@ -2031,8 +2258,8 @@ export class AgentLoopEngine {
             name: "context_compact",
             category: "mcp",
             summary: isZh
-              ? `压缩中间上下文（已达设定阈值 ${pctLabel}% · ${triggerTokens.toLocaleString()} / ${iterConfig.contextWindowTokens.toLocaleString()} tokens）`
-              : `Compact middle history (${pctLabel}% · ${triggerTokens.toLocaleString()} / ${iterConfig.contextWindowTokens.toLocaleString()} tokens)`,
+              ? `压缩中间上下文（已达设定阈值 ${pctLabel}% · ${triggerLabel} / ${windowLabel} tokens）`
+              : `Compact middle history (${pctLabel}% · ${triggerLabel} / ${windowLabel} tokens)`,
             input: {
               beforeTokens: compiled.breakdown.totalTokens,
               tokenSource: compiled.breakdown.tokenSource ?? "estimated",
@@ -2077,7 +2304,7 @@ export class AgentLoopEngine {
               toolCallId: compactToolId,
               status: "success",
               output: cRes.compacted
-                ? `${cRes.beforeTokens} -> ${cRes.afterTokens} tokens (summarized ${cRes.summarizedCount} middle messages; 5 pinned core modules preserved)`
+                ? `${formatContextTokens(cRes.beforeTokens)} -> ${formatContextTokens(cRes.afterTokens)} tokens (summarized ${cRes.summarizedCount} middle messages; 5 pinned core modules preserved)`
                 : superseded
                   ? (isZh ? "压缩设置或模型已变更，保留原始历史。" : "Settings or model changed. Kept the original history.")
                   : "Compaction skipped (no compressible middle turns or empty summary)",
@@ -2400,12 +2627,14 @@ export class AgentLoopEngine {
           );
 
           if (emitToUi) {
+            const currentLabel = formatContextTokens(compiled.breakdown.totalTokens);
+            const triggerLabel = formatContextTokens(configuredTriggerTokens);
             hooks.emit({
               ...currentBase(),
               type: "focus_updated",
               focus: isZh
-                ? `上游模型接口拒绝了当前长度（约 ${compiled.breakdown.totalTokens.toLocaleString()} tokens，设定触发值 ${configuredTriggerTokens.toLocaleString()}），正在应急压缩并重试...`
-                : `Upstream model API rejected context length (~${compiled.breakdown.totalTokens.toLocaleString()} tokens vs configured trigger ${configuredTriggerTokens.toLocaleString()}) — emergency compacting...`,
+                ? `上游模型接口拒绝了当前长度（约 ${currentLabel} tokens，设定触发值 ${triggerLabel}），正在应急压缩并重试...`
+                : `Upstream model API rejected context length (~${currentLabel} tokens vs configured trigger ${triggerLabel}) — emergency compacting...`,
             });
             hooks.emit({
               ...currentBase(),
@@ -2414,8 +2643,8 @@ export class AgentLoopEngine {
               name: "context_compact",
               category: "mcp",
               summary: isZh
-                ? `上游明确报告上下文超限，正在应急压缩（当前约 ${compiled.breakdown.totalTokens.toLocaleString()}，设定触发值 ${configuredTriggerTokens.toLocaleString()} tokens）`
-                : `Upstream API overflow recovery (~${compiled.breakdown.totalTokens.toLocaleString()} tokens)`,
+                ? `上游明确报告上下文超限，正在应急压缩（当前约 ${currentLabel}，设定触发值 ${triggerLabel} tokens）`
+                : `Upstream API overflow recovery (~${currentLabel} tokens)`,
               input: {
                 beforeTokens: compiled.breakdown.totalTokens,
                 tokenSource: compiled.breakdown.tokenSource ?? "estimated",
@@ -2504,7 +2733,7 @@ export class AgentLoopEngine {
               type: "tool_completed",
               toolCallId: recoverToolId,
               status: "success",
-              output: `${cRes.beforeTokens} -> ${cRes.afterTokens} tokens (compacted ${cRes.summarizedCount} middle messages; 5 pinned core modules preserved)`,
+              output: `${formatContextTokens(cRes.beforeTokens)} -> ${formatContextTokens(cRes.afterTokens)} tokens (compacted ${cRes.summarizedCount} middle messages; 5 pinned core modules preserved)`,
               durationMs: Date.now() - rStart,
             });
           }
@@ -2637,19 +2866,7 @@ export class AgentLoopEngine {
       emptyReplyRetries = 0;
       toolRoundsThisTurn += 1;
 
-      // 5. Execute requested core tools (running parallel-safe exec / subagent / MCP / read batches concurrently!)
-      const isParallelSafeTool = (tc: (typeof response.toolCalls)[number]): boolean => {
-        if (this.mcpManager?.resolveNativeTool(tc.name)) return true;
-        const act = String(tc.args?.action || "").toLowerCase();
-        if (tc.name === "exec") return act !== "kill";
-        if (tc.name === "subagent") return act !== "cancel";
-        if (tc.name === "wait" || tc.name === "session") return true;
-        if (tc.name === "mcp") return act === "servers" || act === "list_tools" || act === "call";
-        if (tc.name === "skill") return act === "list" || act === "read";
-        if (tc.name === "fs") return act === "list" || act === "read" || act === "search";
-        return false;
-      };
-
+      // 5. Execute requested core tools with conflict-aware parallel batching!
       const runOneTool = async (tc: (typeof response.toolCalls)[number]) => {
         const nativeMcpRef = this.mcpManager?.resolveNativeTool(tc.name) ?? null;
         const uiToolId = `${activeRunId}-tc-${stepId}-${tc.id}`;
@@ -2864,18 +3081,11 @@ export class AgentLoopEngine {
         return { tc, execResult };
       };
 
-      // Partition tool calls into sequential steps and concurrent parallel batches
-      type ToolBatch = { parallel: boolean; items: typeof response.toolCalls };
-      const batches: ToolBatch[] = [];
-      for (const tc of response.toolCalls) {
-        const canParallel = isParallelSafeTool(tc);
-        const lastBatch = batches[batches.length - 1];
-        if (canParallel && lastBatch && lastBatch.parallel) {
-          lastBatch.items.push(tc);
-        } else {
-          batches.push({ parallel: canParallel, items: [tc] });
-        }
-      }
+      // Partition tool calls into conflict-free parallel batches and sequential barriers
+      const batches = partitionToolCallsForParallel(response.toolCalls, {
+        isNativeMcpTool: (name) => Boolean(this.mcpManager?.resolveNativeTool(name)),
+        autoApprove: iterConfig.autoApprove,
+      });
 
       // Don't begin a fresh batch (which could block for 20 minutes) using
       // instructions generated before a worker failed. Already-started tools

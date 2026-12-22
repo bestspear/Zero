@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
-  button, configure, dashboardButton, desktop, draft, finishStream, hoverDashboard, send, shortcut, topStop, untilIdle,
+  button, composerStop, configure, dashboardButton, desktop, draft, finishStream, hoverDashboard, send, shortcut, untilIdle,
 } from "./helpers.mjs";
 import { eventually, tools, withRelay } from "./relay.mjs";
 
@@ -44,7 +44,7 @@ await withRelay(async ({ url, script, request, received }) => {
     script.push({ silent: true }, { silent: true });
     await send(p, "仪表盘联调");
     const first = await request(1);
-    await topStop(p).waitFor();
+    await composerStop(p).waitFor();
     await hoverDashboard(p);
     await loop(/第\s*1\s*轮/);
     await toggle.click();
@@ -58,27 +58,30 @@ await withRelay(async ({ url, script, request, received }) => {
     assert.doesNotMatch(await panel.innerText(), /上次\s*·\s*第/);
     const context = await p.evaluate(() => window.lastContext);
     assert.ok(context.compactionTriggerTokens > context.totalTokens);
-    const usage = [context.totalTokens, context.contextWindowTokens].map((n) => n.toLocaleString("en-US"));
-    const exactUsage = new RegExp(usage.join("\\s*/\\s*"));
-    await panel.filter({ hasText: exactUsage }).waitFor();
-    await panel.getByText("21,024 tokens", { exact: true }).waitFor();
+    const exactUsage = `${context.totalTokens.toLocaleString("en-US")} / ${context.contextWindowTokens.toLocaleString("en-US")} tokens`;
+    const contextValue = panel.getByTitle(exactUsage, { exact: true });
+    const display = [context.totalTokens, context.contextWindowTokens]
+      .map((n) => n / 1_000 + "K").join(" / ");
+    assert.ok((await contextValue.innerText()).startsWith(display));
+    await panel.getByText("0.021024M", { exact: true }).waitFor();
+    await panel.getByText("未设置单价", { exact: true }).waitFor();
     await draft(p).click();
     await hidden();
     assert.equal(second.closed, false);
     console.log("PASS pinned dashboard updates during a real tool iteration and an outside click keeps the run active");
 
     await p.reload();
-    await topStop(p).waitFor();
+    await composerStop(p).waitFor();
     await hoverDashboard(p, context.compactionTriggerTokens);
     await loop(/第\s*2\s*轮/);
-    await panel.filter({ hasText: exactUsage }).waitFor();
+    await contextValue.waitFor();
     assert.equal(received.length, 2);
     finishStream(second, 21_250, { content: "仪表盘联调完成" });
     await p.getByRole("region", { name: "对话记录" }).getByText("仪表盘联调完成", { exact: true }).waitFor();
     await untilIdle(p);
     await hoverDashboard(p);
     await loop(/上次\s*·\s*第\s*2\s*轮/);
-    await panel.getByText("42,298 tokens", { exact: true }).waitFor();
+    await panel.getByText("0.042298M", { exact: true }).waitFor();
     await panel.getByText(/^2 次 · /).waitFor();
     await button(panel, "计费与流量").click();
     await panel.waitFor({ state: "hidden" });
@@ -89,12 +92,12 @@ await withRelay(async ({ url, script, request, received }) => {
 
     await p.keyboard.press(shortcut + "+n");
     await hoverDashboard(p);
-    await panel.getByText("0 tokens", { exact: true }).waitFor();
+    assert.equal(await panel.getByTitle("0 tokens", { exact: true }).innerText(), "0.00M");
     assert.doesNotMatch(await panel.innerText(), /第\s*\d+\s*轮/);
     await p.locator("aside").first().getByText("仪表盘联调", { exact: true }).click();
     await hoverDashboard(p);
     await loop(/上次\s*·\s*第\s*2\s*轮/);
-    await panel.getByText("42,298 tokens", { exact: true }).waitFor();
+    await panel.getByText("0.042298M", { exact: true }).waitFor();
     await p.getByTitle("Switch to English").click();
     await button(p.locator("header"), "Session dashboard").hover();
     const english = p.getByRole("region", { name: "Session dashboard" });
@@ -105,17 +108,18 @@ await withRelay(async ({ url, script, request, received }) => {
     await button(p.locator("header"), "Session dashboard").hover();
     const restored = p.getByRole("region", { name: "Session dashboard" });
     await restored.getByText(/Last run · Round 2/).waitFor();
-    await restored.getByText("42,298 tokens", { exact: true }).waitFor();
+    await restored.getByText("0.042298M", { exact: true }).waitFor();
     assert.equal(received.length, 2);
     console.log("PASS last loop iteration stays with its original conversation and never leaks into a new chat");
   });
 });
 
-await withRelay(async ({ url, script }) => {
+await withRelay(async ({ url, script, request }) => {
   await desktop(async ({ app, page: p, workspace }, restart) => {
     await configure(p, url + "/v1", "fixture");
-    script.push("ready");
+    script.push({ silent: true });
     await send(p, "测试用量");
+    finishStream(await request(1), 10_000, { content: "ready" });
     await p.getByText("ready", { exact: true }).last().waitFor();
     await untilIdle(p);
     const open = async () => {
@@ -125,6 +129,15 @@ await withRelay(async ({ url, script }) => {
     };
     const snapshot = () => p.evaluate(() => window.zeroDesktop.agent.getUsageSnapshot());
     await open();
+    const unpriced = await snapshot();
+    assert.equal(unpriced.summary.unpricedRequests, 1);
+    assert.equal(unpriced.summary.costUsd, 0);
+    await p.getByRole("cell", { name: "未设置单价", exact: true }).waitFor();
+    await button(p, "设置单价").click();
+    const pattern = p.getByPlaceholder(/模型 ID \/ 前缀/);
+    assert.equal(await pattern.inputValue(), "fixture");
+    assert.equal(await p.getByPlaceholder("输入 $/1M").inputValue(), "");
+    assert.equal(await p.getByPlaceholder("输出 $/1M").inputValue(), "");
     for (const [name, range] of [["今日", "today"], ["近 7 天", "7d"], ["近 30 天", "30d"], ["全部", "all"]]) {
       await button(p, name).click();
       await eventually(async () => (await snapshot()).range === range, name);
@@ -155,8 +168,6 @@ await withRelay(async ({ url, script }) => {
     await eventually(async () => await daily().inputValue() === "18.75", "converted budget");
     console.log("PASS usage ranges, ledger and currency conversion, invalid budgets and rates preserve previous values");
 
-    const pattern = p.getByPlaceholder(/模型 ID \/ 前缀/);
-    await pattern.fill("fixture");
     await p.getByPlaceholder("输入 $/1M").fill("-1");
     await button(p, "保存").click();
     await p.getByRole("alert").filter({ hasText: /不能为负/ }).waitFor();
@@ -167,8 +178,16 @@ await withRelay(async ({ url, script }) => {
     await p.getByTitle("删除自定义单价").waitFor();
     const snap = await snapshot();
     assert.ok(snap.summary.costUsd > 0);
+    assert.equal(snap.summary.costUsd, 10.00048);
+    assert.equal(snap.summary.unpricedRequests, 0);
     assert.equal(snap.byModel[0].pricing.source, "custom");
     assert.equal(snap.range, "all");
+    await p.keyboard.press("Escape");
+    const dashboard = await hoverDashboard(p);
+    await dashboard.getByText("¥75.00", { exact: true }).waitFor();
+    assert.equal(await dashboard.getByText("未设置单价", { exact: true }).count(), 0);
+    await open();
+    await button(p, "计费单价与预算").click();
     console.log("PASS model pricing rejects bad input and reprices previous requests");
 
     // Intercept the native save location for each actual Electron download.

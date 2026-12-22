@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { button, configure, desktop, draft, send, topStop, untilIdle } from "./helpers.mjs";
+import { button, configure, desktop, draft, send, composerStop, untilIdle } from "./helpers.mjs";
 import { eventually, tools, withRelay } from "./relay.mjs";
 
 await withRelay(async ({ url, received, script }) => {
@@ -62,7 +62,7 @@ await withRelay(async ({ url, received, script }) => {
     script.push(computer("screenshot"));
     await send(p, "stop this");
     await button(p, "拒绝").waitFor();
-    await topStop(p).click();
+    await composerStop(p).click();
     await untilIdle(p);
     assert.ok(!existsSync(calls));
     console.log("PASS manual rejection and Stop prevent clipboard and screenshot operations");

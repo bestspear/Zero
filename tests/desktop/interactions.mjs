@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { button, configure, desktop, draft, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { button, configure, desktop, draft, send, shortcut, composerStop, untilIdle } from "./helpers.mjs";
 import { eventually, withRelay } from "./relay.mjs";
 
 await withRelay(async ({ url, received, request, script }) => {
@@ -96,7 +96,7 @@ await withRelay(async ({ url, received, request, script }) => {
     await send(p, "old chat still running");
     const old = await request(total + 1);
     await send(p, "/clear");
-    await topStop(p).waitFor({ state: "hidden" });
+    await composerStop(p).waitFor({ state: "hidden" });
     await history.waitFor({ state: "detached" });
     await button(toolbar, "自动").waitFor();
     assert.equal(await draft(p).inputValue(), "");

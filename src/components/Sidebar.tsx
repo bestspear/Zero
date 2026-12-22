@@ -57,6 +57,7 @@ export const Sidebar: React.FC = () => {
   const projects = useAppStore((s) => s.projects);
   const activeProjectId = useAppStore((s) => s.activeProjectId);
   const selectProject = useAppStore((s) => s.selectProject);
+  const renameProject = useAppStore((s) => s.renameProject);
   const toggleProjectCollapse = useAppStore((s) => s.toggleProjectCollapse);
   const removeProject = useAppStore((s) => s.removeProject);
   const setAddProjectModalOpen = useAppStore((s) => s.setAddProjectModalOpen);
@@ -75,8 +76,7 @@ export const Sidebar: React.FC = () => {
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
 
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editDraft, setEditDraft] = useState("");
+  const [editing, setEditing] = useState<{ kind: RowKind; id: string } | null>(null);
   const [menu, setMenu] = useState<(SidebarMenuAnchor & { kind: RowKind }) | null>(null);
   const dismissMenu = useCallback(() => setMenu(null), []);
   const menuTarget = menu?.kind === "conversation" && conversations.find(c => c.id === menu.id);
@@ -122,17 +122,28 @@ export const Sidebar: React.FC = () => {
 
   if (!sidebarOpen) return null;
 
-  const startRename = (c: Conversation) => {
-    setEditingId(c.id);
-    setEditDraft(c.title);
-  };
-
-  const commitRename = () => {
-    if (editingId && editDraft.trim()) {
-      renameConversation(editingId, editDraft);
-    }
-    setEditingId(null);
-  };
+  const renameInput = (name: string, save: (value: string) => void) => (
+    <input
+      autoFocus
+      aria-label={t.sidebar.rename}
+      defaultValue={name}
+      onFocus={(e) => e.currentTarget.select()}
+      onBlur={(e) => {
+        const value = e.currentTarget.value.trim();
+        if (value && value !== name) save(value);
+        setEditing(null);
+      }}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (e.key !== "Enter" && e.key !== "Escape") return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === "Escape") e.currentTarget.value = name;
+        e.currentTarget.blur();
+      }}
+      className="min-w-0 flex-1 rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[12.5px] text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-focus)]"
+    />
+  );
 
   const createBranch = async (id: string) => {
     if (forking) return;
@@ -197,7 +208,7 @@ export const Sidebar: React.FC = () => {
 
   const renderConversationRow = (conv: Conversation, indented: boolean) => {
     const isActive = conv.id === activeConversationId;
-    const isEditing = editingId === conv.id;
+    const isEditing = editing?.kind === "conversation" && editing.id === conv.id;
     const menuOpen = menu?.kind === "conversation" && menu.id === conv.id;
     const waitingApproval = conv.status === "waiting_approval" || activity.waitingApproval.has(conv.id);
     const isSessionRunning = conv.status === "running" || activity.running.has(conv.id);
@@ -206,11 +217,9 @@ export const Sidebar: React.FC = () => {
       <div
         key={conv.id}
         data-conversation-id={conv.id}
+        aria-current={isActive ? "true" : undefined}
         aria-label={conv.title}
         {...rowActions("conversation", conv.id, () => selectConversation(conv.id), isEditing)}
-        onDoubleClick={event => {
-          if (!isEditing && !(event.target as Element).closest("button")) startRename(conv);
-        }}
         className={`group relative flex cursor-pointer items-center gap-2 rounded-lg py-1.5 pr-2 text-[13px] transition-colors focus-visible:outline-1 focus-visible:outline-[var(--border-focus)] ${
           indented ? "pl-7" : "pl-2.5"
         } ${menuOpen ? "ring-1 ring-inset ring-[var(--border-focus)]" : ""} ${
@@ -230,19 +239,7 @@ export const Sidebar: React.FC = () => {
         )}
 
         {isEditing ? (
-          <input
-            autoFocus
-            value={editDraft}
-            onChange={(e) => setEditDraft(e.target.value)}
-            onBlur={commitRename}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === "Enter") commitRename();
-              if (e.key === "Escape") setEditingId(null);
-            }}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[12.5px] text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-focus)]"
-          />
+          renameInput(conv.title, (name) => renameConversation(conv.id, name))
         ) : (
           <>
             <span className={`min-w-0 flex-1 truncate ${conv.titleColor ? titleColorClasses[conv.titleColor] : ""}`}>
@@ -263,17 +260,6 @@ export const Sidebar: React.FC = () => {
               >
                 {conv.pinned ? <PinOff className="h-3 w-3" /> : <Pin className="h-3 w-3" />}
               </button>
-              <button
-                type="button"
-                title={t.sidebar.rename}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  startRename(conv);
-                }}
-                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
-              >
-                <Pencil className="h-3 w-3" />
-              </button>
             </div>
           </>
         )}
@@ -284,6 +270,7 @@ export const Sidebar: React.FC = () => {
   const renderProjectGroup = (project: Project) => {
     const bucket = convsByProject.get(project.id) ?? { unpinned: [], pinnedCount: 0 };
     const isActiveProj = project.id === activeProjectId;
+    const isEditing = editing?.kind === "project" && editing.id === project.id;
     const isOpen = !project.collapsed;
     const menuOpen = menu?.kind === "project" && menu.id === project.id;
     const activate = () => {
@@ -297,7 +284,7 @@ export const Sidebar: React.FC = () => {
         <div
           data-project-id={project.id}
           aria-label={project.name}
-          {...rowActions("project", project.id, activate)}
+          {...rowActions("project", project.id, activate, isEditing)}
           title={project.path}
           className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded-lg px-1.5 py-1.5 text-[13px] transition-colors focus-visible:outline-1 focus-visible:outline-[var(--border-focus)] ${
             menuOpen ? "ring-1 ring-inset ring-[var(--border-focus)]" : ""
@@ -307,7 +294,7 @@ export const Sidebar: React.FC = () => {
               : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           }`}
         >
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <button
               type="button"
               onClick={(e) => {
@@ -328,7 +315,9 @@ export const Sidebar: React.FC = () => {
             ) : (
               <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             )}
-            <span className="truncate font-medium">{project.name}</span>
+            {isEditing
+              ? renameInput(project.name, (name) => renameProject(project.id, name))
+              : <span className="truncate font-medium">{project.name}</span>}
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
@@ -474,7 +463,10 @@ export const Sidebar: React.FC = () => {
         <SidebarMenu
           anchor={menu}
           label={locale === "zh-CN" ? "项目操作" : "Project actions"}
-          actions={[{ label: t.sidebar.newConversationInProject, icon: Plus, run: () => createConversation(projectTarget.id) }]}
+          actions={[
+            { label: t.sidebar.newConversationInProject, icon: Plus, run: () => createConversation(projectTarget.id) },
+            { label: t.sidebar.rename, icon: Pencil, run: () => setEditing({ kind: "project", id: projectTarget.id }) },
+          ]}
           deleteLabel={projectTarget.isDefault ? t.sidebar.removeDefault : t.sidebar.removeProject}
           onDelete={() => void confirmRemoval(projectTarget)}
           dismiss={dismissMenu}
@@ -490,7 +482,7 @@ export const Sidebar: React.FC = () => {
           dismiss={dismissMenu}
           onFork={() => void createBranch(menuTarget.id)}
           onPin={() => togglePinConversation(menuTarget.id)}
-          onRename={() => startRename(menuTarget)}
+          onRename={() => setEditing({ kind: "conversation", id: menuTarget.id })}
           onDelete={() => void confirmRemoval(menuTarget)}
         />
       )}

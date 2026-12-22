@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { button, desktop, shortcut } from "./helpers.mjs";
+import { button, desktop, renameActiveSession, shortcut } from "./helpers.mjs";
 import { eventually } from "./relay.mjs";
 
 function populate(root, project) {
@@ -28,19 +28,12 @@ await desktop(async ({ page, workspace }) => {
   const preview = page.getByRole("region", { name: "文件预览内容" });
   const search = page.getByPlaceholder("搜索项目文件或粘贴路径");
   const expectContent = (text) => preview.getByText(text, { exact: true }).waitFor();
-  const rename = async (name) => {
-    await titled("点击重命名").click();
-    const input = page.locator("header input");
-    await input.fill(name);
-    await input.press("Enter");
-    await sidebar.getByText(name, { exact: true }).waitFor();
-  };
   const select = async (name) => {
     await sidebar.getByText(name, { exact: true }).click();
     await page.locator("header").getByText(name, { exact: true }).waitFor();
   };
 
-  await rename("Conversation A");
+  await renameActiveSession(page, "Conversation A");
   await page.keyboard.press(shortcut + "+k");
   await page.getByPlaceholder("搜索对话、项目或命令...").fill("打开文件浏览器");
   await page.keyboard.press("Enter");
@@ -81,7 +74,7 @@ await desktop(async ({ page, workspace }) => {
   await form.getByPlaceholder("输入或选择本地文件夹路径").fill(secondRoot);
   await button(form, "添加到侧边栏").click();
   await sidebar.getByText("Project B", { exact: true }).waitFor();
-  await rename("Conversation B");
+  await renameActiveSession(page, "Conversation B");
   await tab("文件").click();
   await tree.getByTitle("sample.txt", { exact: true }).click();
   await expectContent("B sample");

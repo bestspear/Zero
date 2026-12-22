@@ -1,4 +1,4 @@
-import type { BillingSettings } from "../types/agent";
+import type { BillingSettings, SessionUsageTotal } from "../types/agent";
 
 export function formatTokensCompact(n: number): string {
   const v = Math.max(0, Math.round(n || 0));
@@ -25,4 +25,15 @@ export function formatCost(costUsd: number, billing?: BillingSettings | null): s
   if (val < 0.01) return `${sym}${val.toFixed(4)}`;
   if (val < 10) return `${sym}${val.toFixed(3)}`;
   return `${sym}${val.toFixed(2)}`;
+}
+
+export function formatUsageCost(
+  usage: Pick<SessionUsageTotal, "costUsd" | "requests" | "unpricedRequests"> | undefined,
+  billing: BillingSettings | undefined,
+  isZh: boolean,
+): string {
+  const amount = formatCost(usage?.costUsd ?? 0, billing);
+  if (!usage?.unpricedRequests) return amount;
+  if (usage.unpricedRequests === usage.requests) return isZh ? "未设置单价" : "Pricing needed";
+  return isZh ? `${amount} + 未定价` : `${amount} + unpriced`;
 }

@@ -2,6 +2,11 @@ export const MAX_CONTEXT_WINDOW_TOKENS = 1_000_000;
 export const MIN_COMPACTION_THRESHOLD = 0.1;
 export const MAX_COMPACTION_THRESHOLD = 0.98;
 
+// Display integer token counts in thousands, retaining single-token precision.
+export function formatContextTokens(tokens: number): string {
+  return `${Math.round(tokens) / 1_000}K`;
+}
+
 /**
  * Single authoritative calculation for the auto-compaction token trigger across
  * ConfigStore, ContextManager, AgentLoop, and UI displays.

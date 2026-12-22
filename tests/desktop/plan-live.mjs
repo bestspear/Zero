@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { configure, desktop, send, topStop, untilIdle } from "./helpers.mjs";
+import { configure, desktop, send, composerStop, untilIdle } from "./helpers.mjs";
 
 // Optional live run. The initial prompt reveals neither the shortcut nor the answer.
 await desktop(async ({ page: p, workspace }) => {
@@ -29,7 +29,7 @@ await desktop(async ({ page: p, workspace }) => {
     "最初思路是查索引、逐笔加总明细、核对结果。先用 plan 列出这三步，再从 index.txt 开始。" +
     "执行中自行选择最可靠高效的路线，实时维护计划。只用 plan 和 fs.read，不写文件，只读与目标相关的本项目资料。";
   await send(p, goal);
-  await topStop(p).waitFor();
+  await composerStop(p).waitFor();
   await untilIdle(p, 135000);
   const events = await p.evaluate(() => window.planEvents);
   const [session] = await p.evaluate(() => window.zeroDesktop.agent.listSessions());

@@ -37,6 +37,7 @@ export interface WorkspaceInfo {
 export interface Project {
   id: string;
   name: string;
+  nameIsCustom?: boolean;
   path: string;
   isDefault?: boolean;
   collapsed?: boolean;
@@ -775,6 +776,7 @@ export interface UsageRecord {
 
 export interface UsageAggregateBucket {
   requests: number;
+  unpricedRequests: number;
   successRequests: number;
   errorRequests: number;
   abortedRequests: number;
@@ -819,6 +821,7 @@ export interface ConversationUsageRow extends UsageAggregateBucket {
 export interface DailyUsagePoint {
   date: string;
   requests: number;
+  unpricedRequests: number;
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
@@ -828,6 +831,7 @@ export interface DailyUsagePoint {
 
 export interface SessionUsageTotal {
   requests: number;
+  unpricedRequests: number;
   totalTokens: number;
   totalBytes: number;
   costUsd: number;

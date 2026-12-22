@@ -1,4 +1,4 @@
-import { desktop, configure, button, openContextTrace, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { desktop, configure, button, openContextTrace, send, shortcut, composerStop, untilIdle } from "./helpers.mjs";
 import assert from "node:assert/strict";
 const model = process.env.ZERO_COMP_MODEL || "qwen3.8-flash";
 await desktop(async ({ page: p }, restart) => {
@@ -40,7 +40,7 @@ await desktop(async ({ page: p }, restart) => {
     });
   });
   await send(p, "请只输出 FIRST_OK。无需工具，不要列计划。");
-  await topStop(p).waitFor();
+  await composerStop(p).waitFor();
   await untilIdle(p, 90000);
   const history = p.getByRole("region", { name: "对话记录" });
   await history.getByText("FIRST_OK", { exact: true }).last().waitFor();
@@ -53,14 +53,14 @@ await desktop(async ({ page: p }, restart) => {
   assert.equal(initial.at(-1).trigger, 460800);
   assert.equal(initial.at(-1).count, 0);
   await openContextTrace(p, 460_800);
-  await p.getByText(/自动压缩触发.*460,?800/).waitFor();
+  await p.getByText(/自动压缩触发.*460\.8K/).waitFor();
   await p.getByRole("button", { name: /关闭右侧面板/ }).click();
   console.log("PASS", model, "512000 at 90%, no early compaction, exact dashboard and trace threshold");
   // Trigger a real summary with a short prompt without sending a synthetic 460K-token job.
   const small = Math.max(1024, Math.min(7000, Math.floor(initial.at(-1).used * 0.8)));
   await change(8192, small);
   await send(p, "现在仅输出 SECOND_OK。不要使用任何工具。");
-  await topStop(p).waitFor();
+  await composerStop(p).waitFor();
   await untilIdle(p, 100000);
   const all = await p.evaluate(() => window.checks);
   console.log(JSON.stringify(all.slice(initial.length)));
@@ -71,7 +71,7 @@ await desktop(async ({ page: p }, restart) => {
   ({ page: p } = await restart());
   await openContextTrace(p, 460_800);
   await p.getByText("已压缩 1 次", { exact: true }).waitFor();
-  await p.getByText(/自动压缩触发.*460,?800/).waitFor();
+  await p.getByText(/自动压缩触发.*460\.8K/).waitFor();
   console.log(
     "PASS",
     model,

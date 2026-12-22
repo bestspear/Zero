@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { desktop, configure, send, topStop, untilIdle, button, shortcut, draft } from "./helpers.mjs";
+import { desktop, configure, send, composerStop, untilIdle, button, shortcut, draft } from "./helpers.mjs";
 import { withRelay, tools } from "./relay.mjs";
 
 await withRelay(async ({ url, script, request, received }) => {
   await desktop(async ({ page: p }) => {
     await configure(p, url + "/v1", "fixture");
     await send(p, "finish while renderer reloads");
-    await topStop(p).waitFor();
+    await composerStop(p).waitFor();
     const stream = await request(1);
     await p.getByText("stream1", { exact: true }).waitFor();
     await send(p, "queued during reload");
@@ -26,12 +26,15 @@ await withRelay(async ({ url, script, request, received }) => {
     const running = p.getByRole("region", { name: "对话记录" }).locator("button .animate-spin");
     await running.first().waitFor();
     await p.getByTitle("停止该命令").waitFor();
+    const header = p.locator("header");
+    await header.getByText("正在调用 exec...", { exact: true }).waitFor();
+    assert.equal(await button(header, "停止").count(), 0);
     await p.reload();
     await p.getByTitle("停止该命令").waitFor();
     await running.first().waitFor();
-    await topStop(p).click();
+    await composerStop(p).click();
     await untilIdle(p);
-    console.log("PASS active command card reattaches to a running process, then stops");
+    console.log("PASS header shows the active tool and the composer stops it after reload");
 
     await p.keyboard.press(shortcut + "+n");
     const childN = received.length + 2;

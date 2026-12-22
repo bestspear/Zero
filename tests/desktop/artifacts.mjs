@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { button, configure, desktop, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { button, configure, desktop, send, shortcut, composerStop, untilIdle } from "./helpers.mjs";
 import { tools, withRelay } from "./relay.mjs";
 
 await withRelay(async ({ url, script, received, request }) => {
@@ -87,7 +87,7 @@ await withRelay(async ({ url, script, received, request }) => {
     await title(card(), first).click();
     await check(detail(), "迭代记录");
     await detail().locator("strong").filter({ hasText: "首版正文" }).waitFor();
-    await topStop(p).waitFor();
+    await composerStop(p).waitFor();
     stream.finish("文档已生成");
     await check(history(), "文档已生成");
     await untilIdle(p);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { button, configure, desktop, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { button, configure, desktop, send, shortcut, composerStop, untilIdle } from "./helpers.mjs";
 import { eventually, tools, withRelay } from "./relay.mjs";
 
 function alive(pid) {
@@ -54,7 +54,7 @@ await withRelay(async ({ url, script, received, request }) => {
         const [command] = await tasks();
         assert.equal(command.kind, "command");
         const prior = received.length;
-        if (name === "stopped") await topStop(p).click();
+        if (name === "stopped") await composerStop(p).click();
         ({ page: p } = await restart());
         await eventually(() => !alive(pid), "worker outlived Electron", 2200);
         await button(p, "继续执行").waitFor();

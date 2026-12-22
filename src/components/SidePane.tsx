@@ -1,4 +1,4 @@
-import { compactionPercent, computeCompactionTriggerTokens } from "../../shared/compaction";
+import { compactionPercent, computeCompactionTriggerTokens, formatContextTokens } from "../../shared/compaction";
 import { hasUnresolvedPlan } from "../../shared/planning";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -1057,9 +1057,12 @@ const TraceTab: React.FC = () => {
               )}
             </div>
             <div className="flex items-center gap-2">
-              <span className="font-mono text-[11px] text-[var(--text-secondary)]">
-                {contextBreakdown.totalTokens.toLocaleString()} /{" "}
-                {contextBreakdown.contextWindowTokens.toLocaleString()} (
+              <span
+                className="font-mono text-[11px] text-[var(--text-secondary)]"
+                title={contextBreakdown.totalTokens.toLocaleString() + " / " + contextBreakdown.contextWindowTokens.toLocaleString() + " tokens"}
+              >
+                {formatContextTokens(contextBreakdown.totalTokens)} /{" "}
+                {formatContextTokens(contextBreakdown.contextWindowTokens)} (
                 {Math.round(contextBreakdown.usageRatio * 100)}%)
               </span>
               <button
@@ -1094,8 +1097,8 @@ const TraceTab: React.FC = () => {
           </div>
           {typeof contextBreakdown.compactionThreshold === "number" && (
             <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-[var(--text-muted)]">
-              <span>
-                {isZh ? "自动压缩触发" : "Auto-compact"} {pct}% · {trigger.toLocaleString()} tokens
+              <span title={trigger.toLocaleString() + " tokens"}>
+                {isZh ? "自动压缩触发" : "Auto-compact"} {pct}% · {formatContextTokens(trigger)}
               </span>
               {contextBreakdown.compactionCount > 0 && (
                 <span>
@@ -1106,32 +1109,32 @@ const TraceTab: React.FC = () => {
           )}
           <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[10.5px] text-[var(--text-muted)]">
             <span>
-              {isZh ? "原始问题" : "OrigReq"}: {contextBreakdown.originalRequestTokens}
+              {isZh ? "原始问题" : "OrigReq"}: {formatContextTokens(contextBreakdown.originalRequestTokens)}
             </span>
             <span>
-              {isZh ? "硬性约束" : "Rules"}: {contextBreakdown.hardConstraintsTokens}
+              {isZh ? "硬性约束" : "Rules"}: {formatContextTokens(contextBreakdown.hardConstraintsTokens)}
             </span>
             <span>
-              {isZh ? "当前 Plan" : "Plan"}: {contextBreakdown.currentPlanTokens}
+              {isZh ? "当前 Plan" : "Plan"}: {formatContextTokens(contextBreakdown.currentPlanTokens)}
             </span>
             <span>
-              {isZh ? "核心 Tools" : "Tools"}: {contextBreakdown.coreToolsTokens}
+              {isZh ? "核心 Tools" : "Tools"}: {formatContextTokens(contextBreakdown.coreToolsTokens)}
               {contextBreakdown.orchestrationTokens
-                ? ` (+${contextBreakdown.orchestrationTokens})`
+                ? ` (+${formatContextTokens(contextBreakdown.orchestrationTokens)})`
                 : ""}
             </span>
             <span>
               Skills (L{contextBreakdown.skillDisclosureLayer}·{contextBreakdown.skillCount}):{" "}
-              {contextBreakdown.skillsTokens}
+              {formatContextTokens(contextBreakdown.skillsTokens)}
             </span>
             <span>
               MCP (L{contextBreakdown.mcpDisclosureLayer ?? 2}·{contextBreakdown.mcpCount ?? 0}):{" "}
-              {contextBreakdown.mcpTokens ?? 0}
+              {formatContextTokens(contextBreakdown.mcpTokens ?? 0)}
             </span>
             <span>
-              {isZh ? "中间历史" : "Middle"}: {contextBreakdown.middleHistoryTokens}
+              {isZh ? "中间历史" : "Middle"}: {formatContextTokens(contextBreakdown.middleHistoryTokens)}
               {contextBreakdown.compactedSummaryTokens > 0
-                ? ` (+${contextBreakdown.compactedSummaryTokens})`
+                ? ` (+${formatContextTokens(contextBreakdown.compactedSummaryTokens)})`
                 : ""}
             </span>
           </div>

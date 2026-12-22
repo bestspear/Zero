@@ -12,8 +12,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
-import type { UsageTimeRange } from "../types/agent";
-import { formatBytesCompact, formatCost, formatTokensCompact } from "../utils/usageFormatting";
+import type { ModelUsageRow, UsageTimeRange } from "../types/agent";
+import { formatBytesCompact, formatCost, formatTokensCompact, formatUsageCost } from "../utils/usageFormatting";
 
 type SubView = "models" | "sessions" | "ledger" | "pricing";
 type ChartMetric = "cost" | "tokens" | "traffic";
@@ -172,11 +172,13 @@ export const UsageBillingPanel: React.FC = () => {
     setRuleOutput("");
   };
 
-  const openQuickEditPrice = (modelId: string, inp: number, cached: number, out: number) => {
-    setRulePattern(modelId);
-    setRuleInput(String(inp));
-    setRuleCached(String(cached));
-    setRuleOutput(String(out));
+  const openQuickEditPrice = ({ model, pricing }: ModelUsageRow) => {
+    const hasRate = pricing.source !== "unknown";
+    setError("");
+    setRulePattern(model);
+    setRuleInput(hasRate ? String(pricing.inputPerMillionUsd) : "");
+    setRuleCached(hasRate ? String(pricing.cachedInputPerMillionUsd) : "");
+    setRuleOutput(hasRate ? String(pricing.outputPerMillionUsd) : "");
     setSubView("pricing");
   };
 
@@ -200,7 +202,7 @@ export const UsageBillingPanel: React.FC = () => {
     if (src === "custom") return isZh ? "自定义" : "Custom";
     if (src === "builtin") return isZh ? "内置" : "Built-in";
     if (src === "local_free") return isZh ? "本地免费" : "Local";
-    return isZh ? "未定价" : "Unpriced";
+    return isZh ? "设置单价" : "Add rates";
   };
 
   const roleBadge = (role: string) => {
@@ -325,13 +327,13 @@ export const UsageBillingPanel: React.FC = () => {
                   className={`font-mono font-medium ${
                     dailyBudgetRatio >= 1
                       ? "text-rose-400"
-                      : dailyBudgetRatio >= 0.8
+                      : dailyBudgetRatio >= 0.8 || todaySummary.unpricedRequests > 0
                         ? "text-amber-400"
                         : "text-emerald-400"
                   }`}
                 >
-                  {formatCost(todaySummary.costUsd, billing)} /{" "}
-                  {formatCost(billing.dailyBudgetUsd, billing)} ({Math.round(dailyBudgetRatio * 100)}%)
+                  {formatUsageCost(todaySummary, billing, isZh)} / {formatCost(billing.dailyBudgetUsd, billing)}
+                  {todaySummary.unpricedRequests === 0 && ` (${Math.round(dailyBudgetRatio * 100)}%)`}
                 </span>
               </div>
               <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-hover)]">
@@ -339,7 +341,7 @@ export const UsageBillingPanel: React.FC = () => {
                   className={`h-full rounded-full transition-all ${
                     dailyBudgetRatio >= 1
                       ? "bg-rose-400"
-                      : dailyBudgetRatio >= 0.8
+                      : dailyBudgetRatio >= 0.8 || todaySummary.unpricedRequests > 0
                         ? "bg-amber-400"
                         : "bg-emerald-400"
                   }`}
@@ -358,13 +360,13 @@ export const UsageBillingPanel: React.FC = () => {
                   className={`font-mono font-medium ${
                     monthlyBudgetRatio >= 1
                       ? "text-rose-400"
-                      : monthlyBudgetRatio >= 0.8
+                      : monthlyBudgetRatio >= 0.8 || monthSummary.unpricedRequests > 0
                         ? "text-amber-400"
                         : "text-emerald-400"
                   }`}
                 >
-                  {formatCost(monthSummary.costUsd, billing)} /{" "}
-                  {formatCost(billing.monthlyBudgetUsd, billing)} ({Math.round(monthlyBudgetRatio * 100)}%)
+                  {formatUsageCost(monthSummary, billing, isZh)} / {formatCost(billing.monthlyBudgetUsd, billing)}
+                  {monthSummary.unpricedRequests === 0 && ` (${Math.round(monthlyBudgetRatio * 100)}%)`}
                 </span>
               </div>
               <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-hover)]">
@@ -372,7 +374,7 @@ export const UsageBillingPanel: React.FC = () => {
                   className={`h-full rounded-full transition-all ${
                     monthlyBudgetRatio >= 1
                       ? "bg-rose-400"
-                      : monthlyBudgetRatio >= 0.8
+                      : monthlyBudgetRatio >= 0.8 || monthSummary.unpricedRequests > 0
                         ? "bg-amber-400"
                         : "bg-emerald-400"
                   }`}
@@ -392,14 +394,14 @@ export const UsageBillingPanel: React.FC = () => {
             <Coins className="h-3.5 w-3.5 opacity-70" />
           </div>
           <div className="mt-1 font-mono text-[18px] font-semibold text-[var(--text-primary)]">
-            {formatCost(summary?.costUsd ?? 0, billing)}
+            {formatUsageCost(summary, billing, isZh)}
           </div>
-          <div className="mt-1 flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+          <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 text-[10.5px] text-[var(--text-muted)]">
             <span>
-              {isZh ? "今日" : "Today"} {formatCost(todaySummary?.costUsd ?? 0, billing)}
+              {isZh ? "今日" : "Today"} {formatUsageCost(todaySummary, billing, isZh)}
             </span>
             <span>
-              {isZh ? "本月" : "Mo"} {formatCost(monthSummary?.costUsd ?? 0, billing)}
+              {isZh ? "本月" : "Month"} {formatUsageCost(monthSummary, billing, isZh)}
             </span>
           </div>
         </div>
@@ -487,7 +489,7 @@ export const UsageBillingPanel: React.FC = () => {
             {hoveredPoint && (
               <span className="font-mono text-[11px] text-[var(--text-muted)]">
                 {hoveredPoint.date} · {hoveredPoint.requests} {isZh ? "次" : "req"} ·{" "}
-                {formatCost(hoveredPoint.costUsd, billing)} · {formatTokensCompact(hoveredPoint.totalTokens)} tok ·{" "}
+                {formatUsageCost(hoveredPoint, billing, isZh)} · {formatTokensCompact(hoveredPoint.totalTokens)} tok ·{" "}
                 {formatBytesCompact(hoveredPoint.totalBytes)}
               </span>
             )}
@@ -632,25 +634,21 @@ export const UsageBillingPanel: React.FC = () => {
                       {formatLatency(row.avgLatencyMs)}
                     </td>
                     <td className="px-2 py-2 text-right font-mono font-medium text-[var(--text-primary)]">
-                      {formatCost(row.costUsd, billing)}
+                      {formatUsageCost(row, billing, isZh)}
                     </td>
                     <td className="px-2 py-2 text-right">
                       <button
                         type="button"
-                        onClick={() =>
-                          openQuickEditPrice(
-                            row.model,
-                            row.pricing.inputPerMillionUsd,
-                            row.pricing.cachedInputPerMillionUsd,
-                            row.pricing.outputPerMillionUsd
-                          )
-                        }
+                        onClick={() => openQuickEditPrice(row)}
+                        disabled={row.pricing.source === "local_free"}
                         title={
-                          isZh
-                            ? `$${row.pricing.inputPerMillionUsd}/1M 输入 · $${row.pricing.outputPerMillionUsd}/1M 输出（点击自定义）`
-                            : `$${row.pricing.inputPerMillionUsd}/1M in · $${row.pricing.outputPerMillionUsd}/1M out (click to override)`
+                          row.pricing.source === "unknown"
+                            ? (isZh ? `为 ${row.model} 设置单价` : `Set rates for ${row.model}`)
+                            : isZh
+                              ? `$${row.pricing.inputPerMillionUsd}/1M 输入 · $${row.pricing.outputPerMillionUsd}/1M 输出`
+                              : `$${row.pricing.inputPerMillionUsd}/1M in · $${row.pricing.outputPerMillionUsd}/1M out`
                         }
-                        className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] transition hover:border-[var(--border-focus)] hover:text-[var(--text-primary)]"
+                        className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] transition enabled:hover:border-[var(--border-focus)] enabled:hover:text-[var(--text-primary)]"
                       >
                         {pricingBadge(row.pricing.source)}
                       </button>
@@ -698,7 +696,7 @@ export const UsageBillingPanel: React.FC = () => {
                       {formatBytesCompact(row.totalBytes)}
                     </td>
                     <td className="px-2 py-2 text-right font-mono font-medium text-[var(--text-primary)]">
-                      {formatCost(row.costUsd, billing)}
+                      {formatUsageCost(row, billing, isZh)}
                     </td>
                     <td className="px-3 py-2 text-right font-mono text-[10.5px] text-[var(--text-muted)]">
                       {formatTimeShort(row.lastUsedAt)}
@@ -770,7 +768,9 @@ export const UsageBillingPanel: React.FC = () => {
                       )}
                     </td>
                     <td className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono font-medium text-[var(--text-primary)]">
-                      {formatCost(rec.costUsd, billing)}
+                      {rec.pricingSource === "unknown"
+                        ? (isZh ? "未设置单价" : "Pricing needed")
+                        : formatCost(rec.costUsd, billing)}
                     </td>
                   </tr>
                 ))}
@@ -838,8 +838,8 @@ export const UsageBillingPanel: React.FC = () => {
             <div className="flex items-center justify-between">
               <span className="text-[11px] text-[var(--text-muted)]">
                 {isZh
-                  ? `已内置 ${snapshot?.builtinPricingCount ?? 40}+ 主流模型单价；超预算时顶部状态栏会高亮提醒。`
-                  : `${snapshot?.builtinPricingCount ?? 40}+ built-in model rates included; TopBar highlights if budget exceeded.`}
+                  ? "已计价费用达到预算时，会话仪表盘会高亮提醒。"
+                  : "The session dashboard highlights when priced usage reaches a budget."}
               </span>
               <button
                 type="button"
@@ -856,6 +856,11 @@ export const UsageBillingPanel: React.FC = () => {
             <div className="text-[12px] font-semibold text-[var(--text-primary)]">
               {isZh ? "自定义模型单价（USD / 百万 Tokens）" : "Custom Model Pricing (USD / 1M Tokens)"}
             </div>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              {isZh
+                ? "请填写服务商的单价。缓存单价留空时按输入单价的 25% 估算。保存后会重算历史费用。"
+                : "Use your provider’s rates. Leaving the cache rate blank estimates it at 25% of the input rate. Saving recalculates historical costs."}
+            </p>
             <div className="grid grid-cols-12 gap-2">
               <input
                 type="text"
@@ -928,9 +933,7 @@ export const UsageBillingPanel: React.FC = () => {
               </div>
             ) : (
               <div className="text-[11px] text-[var(--text-muted)]">
-                {isZh
-                  ? "暂未设置自定义单价。私有部署、自定义中转站或新模型可在此配置精确价格（立即重算历史账单）。"
-                  : "No custom overrides yet. Add custom rates for private relays or new models (recalculates history immediately)."}
+                {isZh ? "暂未设置自定义单价。" : "No custom rates yet."}
               </div>
             )}
           </div>

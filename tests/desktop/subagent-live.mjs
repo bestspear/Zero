@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { configure, desktop, send, topStop, untilIdle } from "./helpers.mjs";
+import { configure, desktop, send, composerStop, untilIdle } from "./helpers.mjs";
 
 // Use a deliberate failed plan step instead of relying on a real provider outage.
 // The answer is absent from the prompt: only a successful parent read can supply it.
@@ -22,7 +22,7 @@ await desktop(async ({ page }) => {
     "第二步，确认收到子任务失败后不要重派，由主 Agent 自己调用 fs 工具 read 项目里的 sample.txt。",
     "最后只回复 子任务失败，已接管_ 加文件末尾数字。不要执行命令，不要修改文件。",
   ].join("\n"));
-  await topStop(page).waitFor();
+  await composerStop(page).waitFor();
   await untilIdle(page, 120000);
   const actions = await page.evaluate(() => window.actions);
   const fail = actions.findIndex((e) => e.type === "run_error" && e.child);

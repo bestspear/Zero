@@ -34,6 +34,7 @@ import type {
 import {
   compactionPercent,
   computeCompactionTriggerTokens,
+  formatContextTokens,
   MAX_COMPACTION_THRESHOLD,
   MAX_CONTEXT_WINDOW_TOKENS,
   MIN_COMPACTION_THRESHOLD,
@@ -136,15 +137,6 @@ const CONTEXT_PRESETS = [
   512_000,
   1_000_000,
 ];
-
-function formatCtxLabel(tokens: number): string {
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000;
-    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
-  }
-  if (tokens >= 1000) return `${Math.round(tokens / 1000)}K`;
-  return String(tokens);
-}
 
 export const SettingsModal: React.FC = () => {
   const t = useI18n();
@@ -1013,7 +1005,7 @@ export const SettingsModal: React.FC = () => {
                                   </span>
                                   {m.contextWindowTokens && (
                                     <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                                      {formatCtxLabel(m.contextWindowTokens)}
+                                      {formatContextTokens(m.contextWindowTokens)}
                                     </span>
                                   )}
                                 </label>
@@ -1072,7 +1064,7 @@ export const SettingsModal: React.FC = () => {
               compactionThreshold
             );
             const bounds = triggerBounds(effectiveActiveWindow);
-            const range = bounds.min.toLocaleString() + "–" + bounds.max.toLocaleString();
+            const range = formatContextTokens(bounds.min) + "–" + formatContextTokens(bounds.max);
             const ratioLabel = compactionPercent(compactionThreshold);
             const windowLabel = isZh ? "默认上下文窗口大小（Tokens）" : "Default Context Window (Tokens)";
             const ratioTitle = isZh ? "自动压缩触发比例" : "Auto-compaction ratio";
@@ -1121,7 +1113,7 @@ export const SettingsModal: React.FC = () => {
                           : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                       }`}
                     >
-                      {formatCtxLabel(preset)}
+                      {formatContextTokens(preset)}
                     </button>
                   ))}
                 </div>
@@ -1174,7 +1166,7 @@ export const SettingsModal: React.FC = () => {
                       </span>{" "}
                       ·{" "}
                       <span className="font-mono text-[var(--text-primary)]">
-                        {effectiveActiveWindow.toLocaleString()}
+                        {formatContextTokens(effectiveActiveWindow)}
                       </span>
                       <span className="text-[var(--text-muted)]">
                         {activeResolved.contextWindowTokens
@@ -1187,7 +1179,7 @@ export const SettingsModal: React.FC = () => {
                       </span>{" "}
                       →{" "}
                       <strong className="font-mono text-[var(--text-primary)]">
-                        {effectiveActiveTrigger.toLocaleString()} tokens
+                        {formatContextTokens(effectiveActiveTrigger)} tokens
                       </strong>{" "}
                       ({ratioLabel}%)
                     </div>
@@ -1212,7 +1204,7 @@ export const SettingsModal: React.FC = () => {
                             className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-primary)]"
                           >
                             <span>
-                              {ov.providerName} / {ov.modelId} · {ov.contextWindowTokens.toLocaleString()}
+                              {ov.providerName} / {ov.modelId} · {formatContextTokens(ov.contextWindowTokens)}
                             </span>
                             <button
                               type="button"

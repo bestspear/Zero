@@ -55,7 +55,6 @@ export interface Messages {
   topBar: {
     expandSidebar: string;
     newConversation: string;
-    renameHint: string;
     browser: string;
     artifacts: string;
     changes: string;
@@ -359,7 +358,6 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
     topBar: {
       expandSidebar: "展开侧边栏 (⌘B)",
       newConversation: "新建对话 (⌘N)",
-      renameHint: "点击重命名",
       browser: "浏览器",
       artifacts: "产物",
       changes: "变更",
@@ -701,7 +699,6 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
     topBar: {
       expandSidebar: "Expand Sidebar (⌘B)",
       newConversation: "New Conversation (⌘N)",
-      renameHint: "Click to rename",
       browser: "Browser",
       artifacts: "Artifacts",
       changes: "Changes",

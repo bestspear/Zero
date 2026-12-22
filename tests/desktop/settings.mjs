@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdirSync, rmdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { button, desktop, draft, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { button, desktop, draft, send, shortcut, composerStop, untilIdle } from "./helpers.mjs";
 import { eventually, tools, withRelay } from "./relay.mjs";
 
 await withRelay(async ({ url, script, received, request }) => {
@@ -254,7 +254,7 @@ await withRelay(async ({ url, script, received, request }) => {
     await send(p, "paused run");
     await request(pausedIndex);
     await send(p, "queued draft");
-    await topStop(p).click();
+    await composerStop(p).click();
     await button(p, "继续执行").waitFor();
     await open();
     await click("模型供应商");

@@ -144,7 +144,76 @@ function formatDurationShort(ms: number): string {
 }
 
 /**
- * Compact tail-side orchestration & parallel capability cheat-sheet (~70-95 tokens)
+ * Normalizes a session's `pinnedOverrides` tool + MCP scope so:
+ * 1. Legacy native MCP entries (`mcp__<server>__<tool>`) inside `allowedTools` map cleanly
+ *    to the core 3-layer `mcp` tool (and infer `mcpServers` when omitted).
+ * 2. When `mcpServers` is explicitly granted alongside a non-empty `allowedTools` allowlist,
+ *    `"mcp"` is auto-included so the subagent can actually invoke the scoped MCP servers.
+ * 3. An explicit empty `allowedTools: []` remains a strict zero-tool sandbox.
+ */
+export function normalizeSubagentScope(
+  overrides?: AgentSessionRecord["pinnedOverrides"]
+): {
+  allowedTools?: string[];
+  mcpServers?: string[];
+} {
+  if (!overrides) return {};
+  const inferredMcpServers: string[] = [];
+  let normalizedAllowed: string[] | undefined;
+
+  if (Array.isArray(overrides.allowedTools)) {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of overrides.allowedTools) {
+      const name = String(raw || "").trim();
+      if (!name) continue;
+      const legacyMatch = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/.exec(name);
+      if (legacyMatch) {
+        const srv = legacyMatch[1].trim();
+        if (srv && !inferredMcpServers.includes(srv)) inferredMcpServers.push(srv);
+        if (!seen.has("mcp")) {
+          seen.add("mcp");
+          out.push("mcp");
+        }
+        continue;
+      }
+      if (!seen.has(name)) {
+        seen.add(name);
+        out.push(name);
+      }
+    }
+    normalizedAllowed = out;
+  }
+
+  let normalizedMcpServers =
+    Array.isArray(overrides.mcpServers) && overrides.mcpServers.length > 0
+      ? overrides.mcpServers.map((s) => String(s || "").trim()).filter(Boolean)
+      : inferredMcpServers.length > 0
+        ? inferredMcpServers
+        : undefined;
+
+  if (
+    normalizedMcpServers &&
+    normalizedMcpServers.length > 0 &&
+    normalizedAllowed &&
+    normalizedAllowed.length > 0 &&
+    !normalizedAllowed.includes("mcp")
+  ) {
+    normalizedAllowed = [...normalizedAllowed, "mcp"];
+  }
+
+  if (normalizedAllowed && !normalizedAllowed.includes("mcp")) {
+    normalizedMcpServers = undefined;
+  }
+
+  return {
+    allowedTools: normalizedAllowed,
+    mcpServers: normalizedMcpServers,
+  };
+}
+
+/**
+ * Compact tail-side orchestration & parallel capability cheat-sheet (~90-140 tokens)
  * plus live in-flight background tasks/subagents for this session.
  * Keeps full JSON tool schemas cached at Token 0 while eliminating "single-threaded
  * tunnel vision" in 100K-1M token loops.
@@ -152,7 +221,8 @@ function formatDurationShort(ms: number): string {
 function buildOrchestrationSection(
   baseTools: CoreToolSchema[],
   inFlightTasks: InFlightTaskBrief[] = [],
-  recentFailedTasks: FailedTaskBrief[] = []
+  recentFailedTasks: FailedTaskBrief[] = [],
+  role: AgentSessionRecord["role"] = "primary"
 ): string {
   const names = new Set(baseTools.map((t) => t.name));
   const lines: string[] = ["## Core Orchestration & Parallel Capabilities"];
@@ -162,21 +232,31 @@ function buildOrchestrationSection(
   );
   if (parallelCapable.length >= 2) {
     lines.push(
-      "- Parallel Calls: Emit multiple independent read/search/exec/mcp/subagent calls in ONE turn — Zero runs them concurrently."
+      names.has("exec")
+        ? '- Parallel Tools & Sub-Commands: Emit ALL independent tool calls in ONE turn (`fs` reads/searches/distinct-file writes, `mcp` list_tools/describe_tool/call, `exec`, `subagent`, `artifact`) — Zero runs them concurrently. For multiple independent shell checks/downloads/builds, either emit multiple `exec` calls together OR pass `exec({ commands: [{ command, cwd?, label? }, ...] })` to run all sub-commands in parallel in one call.'
+        : "- Parallel Tools: Emit ALL independent read/search/mcp/subagent/artifact calls in ONE turn — Zero executes them concurrently."
     );
   }
 
   if (names.has("subagent")) {
-    lines.push(
-      names.has("wait")
-        ? "- Multi-Agent (`subagent` + `wait`): Split independent modules/audits into parallel scoped subagents (`spawn`/`status`/`list`/`cancel`; configure their pinned modules incl. `mcpServers`), then sync via `wait({ taskIds, mode: \"all\" | \"any\" })` or non-disruptive async callbacks."
-        : "- Multi-Agent (`subagent`): Delegate independent modules/audits to scoped subagents (`spawn`/`status`/`list`/`cancel`) by configuring their pinned core modules explicitly."
-    );
+    if (role === "primary") {
+      lines.push(
+        names.has("wait")
+          ? '- Multi-Agent Delegation (`subagent` + `wait`): Act as coordinator. When a task has >=2 independent targets/modules/candidates OR requires heavy exploratory reads/logs/decompilation that would bloat this main context, proactively launch parallel workers in ONE turn with `subagent(action="spawn", title, task, blocking=false)` (only `title` and `task` are required; omit override fields to inherit parent tools/MCP). Each worker runs in its own isolated context window and returns distilled conclusions via `wait({ taskIds, mode: "all" | "any" })` or automatic non-disruptive callbacks.'
+          : '- Multi-Agent Delegation (`subagent`): Act as coordinator. Proactively delegate independent targets/modules or heavy exploratory analysis via `subagent(action="spawn", title, task)` (only `title` and `task` are required; omit overrides to inherit parent tools/MCP) so each branch runs in an isolated context.'
+      );
+    } else {
+      lines.push(
+        names.has("wait")
+          ? "- Multi-Agent (`subagent` + `wait`): Stay focused on your assigned scope; spawn child subagents only if your task genuinely splits into independent sub-branches, then sync via `wait`."
+          : "- Multi-Agent (`subagent`): Stay focused on your assigned scope; spawn a child subagent only if your task genuinely splits into independent sub-branches."
+      );
+    }
   }
 
   if (names.has("exec") && names.has("wait")) {
     lines.push(
-      "- Long Tasks (`exec` + `wait`): Launch slow builds/tests/scans with `background: true` to keep working in parallel; re-attach via `wait` or inspect 20-min checkpoints."
+      "- Long Tasks (`exec` + `wait`): Launch slow builds/tests/scans (single `command` or parallel `commands` batch) with `background: true` to keep working concurrently; re-attach via `wait({ taskIds, mode: \"all\" | \"any\" })` or inspect 20-min checkpoints."
     );
   }
 
@@ -331,8 +411,9 @@ export class ContextManager {
         : config.hardConstraints;
 
     // An empty intersection of parent/child scopes grants no tools.
-    const allowedSet = session.pinnedOverrides?.allowedTools
-      ? new Set(session.pinnedOverrides.allowedTools)
+    const normalizedScope = normalizeSubagentScope(session.pinnedOverrides);
+    const allowedSet = normalizedScope.allowedTools
+      ? new Set(normalizedScope.allowedTools)
       : null;
     const baseTools = allowedSet
       ? coreTools.filter((t) => allowedSet.has(t.name))
@@ -343,10 +424,7 @@ export class ContextManager {
     // and keeps Token 0 static for ~99% KV/prefix cache reuse). Models discover MCP tools on demand
     // via `mcp(action="list_tools")` (L2 summaries) -> `mcp(action="describe_tool")` (L3 schemas)
     // -> `mcp(action="call")`.
-    const allowMcpAccess =
-      !allowedSet ||
-      allowedSet.has("mcp") ||
-      Boolean(session.pinnedOverrides?.mcpServers?.length);
+    const allowMcpAccess = baseTools.some((t) => t.name === "mcp");
     const effectiveTools = baseTools;
 
     const permissionRule =
@@ -397,14 +475,15 @@ export class ContextManager {
 
     const mcpView =
       allowMcpAccess && this.mcpManager
-        ? this.mcpManager.buildContextSection(session.pinnedOverrides?.mcpServers)
+        ? this.mcpManager.buildContextSection(normalizedScope.mcpServers)
         : { count: 0, layer: 2 as const, domains: [], text: "None registered." };
     const mcpSection = ["## MCP Servers", mcpView.text].join("\n");
 
     const orchestrationSection = buildOrchestrationSection(
       baseTools,
       options?.inFlightTasks ?? [],
-      options?.recentFailedTasks ?? []
+      options?.recentFailedTasks ?? [],
+      session.role
     );
 
     const authoringSection = session.skillAuthoringActive ? SKILL_AUTHORING_GUIDE : "";

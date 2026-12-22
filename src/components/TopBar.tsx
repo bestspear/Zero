@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo } from "react";
 import {
   Folder,
   Loader2,
@@ -7,7 +7,6 @@ import {
   PanelRightOpen,
   PauseCircle,
   Plus,
-  Square,
 } from "lucide-react";
 import { isMacDesktop } from "../services/desktopBridge";
 import { backgroundActivity } from "../store/conversationActivity";
@@ -22,8 +21,6 @@ export const TopBar: React.FC = () => {
   const toggleSidePane = useAppStore((s) => s.toggleSidePane);
   const setSidePaneTab = useAppStore((s) => s.setSidePaneTab);
   const createConversation = useAppStore((s) => s.createConversation);
-  const renameConversation = useAppStore((s) => s.renameConversation);
-  const cancelActiveRun = useAppStore((s) => s.cancelActiveRun);
   const locale = useAppStore((s) => s.locale);
   const workspace = useAppStore((s) => s.workspace);
   const conversations = useAppStore((s) => s.conversations);
@@ -47,25 +44,6 @@ export const TopBar: React.FC = () => {
         ?.scrollIntoView({ block: "center" });
     });
   };
-  const [editingTitle, setEditingTitle] = useState(false);
-  const [draft, setDraft] = useState("");
-
-  useEffect(() => {
-    setEditingTitle(false);
-  }, [activeConversationId]);
-
-  const beginEdit = () => {
-    if (!activeConv) return;
-    setDraft(activeConv.title);
-    setEditingTitle(true);
-  };
-
-  const commitEdit = () => {
-    if (activeConv && draft.trim()) {
-      renameConversation(activeConv.id, draft);
-    }
-    setEditingTitle(false);
-  };
 
   return (
     <header
@@ -74,7 +52,7 @@ export const TopBar: React.FC = () => {
         sidebarOpen ? "pl-3.5" : isMacDesktop() ? "pl-[76px]" : "pl-3"
       }`}
     >
-      {/* Left: Collapsed sidebar controls + Editable Title + Workspace chip */}
+      {/* Sidebar controls, session title and workspace */}
       <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
         {!sidebarOpen && (
           <div className="flex shrink-0 items-center gap-1">
@@ -98,29 +76,13 @@ export const TopBar: React.FC = () => {
           </div>
         )}
 
-        {editingTitle ? (
-          <input
-            autoFocus
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onBlur={commitEdit}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === "Enter") commitEdit();
-              if (e.key === "Escape") setEditingTitle(false);
-            }}
-            className="w-56 max-w-full rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 text-[13px] font-medium text-[var(--text-primary)] outline-none ring-1 ring-[var(--border-focus)]"
-          />
-        ) : (
-          <button
-            type="button"
-            onClick={beginEdit}
-            title={t.topBar.renameHint}
-            className="min-w-0 truncate rounded-md px-1.5 py-0.5 text-left text-[13px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
-          >
-            {activeConv?.title ?? "Zero"}
-          </button>
-        )}
+        <span
+          data-session-title
+          title={activeConv?.title}
+          className="no-drag min-w-0 cursor-default truncate px-1.5 py-0.5 text-[13px] font-medium text-[var(--text-primary)]"
+        >
+          {activeConv?.title ?? "Zero"}
+        </span>
 
         <button
           type="button"
@@ -132,9 +94,8 @@ export const TopBar: React.FC = () => {
         </button>
       </div>
 
-      {/* Background commands can outlive the foreground turn. Always keep Stop reachable. */}
       {hasActivity && (
-        <div className="no-drag flex max-w-[min(340px,64%)] shrink-0 items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] py-0.5 pr-1 pl-2.5 text-[11.5px] text-[var(--text-secondary)]">
+        <div className="no-drag flex max-w-[min(340px,64%)] shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)]">
           {primaryWaiting || waitingSubagentId ? (
             <button
               type="button"
@@ -158,16 +119,6 @@ export const TopBar: React.FC = () => {
               </span>
             </>
           )}
-          <button
-            key={activeConv.id}
-            type="button"
-            onClick={() => void cancelActiveRun()}
-            title={t.composer.stopRun}
-            aria-label={t.composer.stopRun}
-            className="no-drag flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--bg-elevated)] text-[var(--text-primary)] transition hover:bg-rose-500/20 hover:text-rose-400"
-          >
-            <Square className="h-2.5 w-2.5 fill-current" />
-          </button>
         </div>
       )}
 

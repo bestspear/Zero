@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { configure, desktop, send, topStop, untilIdle } from "./helpers.mjs";
+import { configure, desktop, send, composerStop, untilIdle } from "./helpers.mjs";
 
 // Optional live check. The prompt supplies two known failures, but neither
 // the replacement file name nor the result of reading it.
@@ -22,7 +22,7 @@ await desktop(async ({ page: p, workspace }) => {
   await send(p, "帮我核实本期归档号。上次已经确认两条路径失败了，原纸质件和备份都已停用。" +
     "请先用 plan.set 原样登记这两个 failed 步骤并注明原因，再根据目前项目中的 index.txt 自行接手解决，及时更新计划。" +
     "不要再去重试已经停用的路径。只允许使用 plan 和 fs.read。答复请只给出归档号和依据。");
-  await topStop(p).waitFor();
+  await composerStop(p).waitFor();
   await untilIdle(p, 135000);
   const events = await p.evaluate(() => window.recoveryEvents);
   const [session] = await p.evaluate(() => window.zeroDesktop.agent.listSessions());
