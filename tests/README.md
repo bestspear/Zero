@@ -4,7 +4,7 @@
 
 | 命令 | 覆盖范围 |
 | --- | --- |
-| `npm test` | 主进程类型检查、Node 测试、前端类型检查、生产构建、二十四组 Electron 桌面测试 |
+| `npm test` | 主进程类型检查、Node 测试、前端类型检查、生产构建、二十五组 Electron 桌面测试 |
 | `npm run test:contracts` | 检查模块依赖边界、桌面通信配对、工具定义顺序和上下文压缩行为 |
 | `npm run test:unit` | 队列与会话、运行时、活动面板、供应商协议、MCP |
 | `npm run test:desktop` | 构建并从设置页开始操作真实 Electron 窗口，模型响应由本机测试服务控制 |
@@ -54,6 +54,7 @@
 | `desktop/subagent-failure.mjs` | 子任务流式中断、阻塞与后台失败、并行等待提前返回、嵌套上报、手动停止、接管写文件、后台任务跨重启恢复 |
 | `desktop/concurrent.mjs` | 多个子任务返回与用户插队、工具调用和队列交错，主流程和子任务断流重试，嵌套任务成功与空闲回调合并 |
 | `desktop/tools.mjs` | MCP 连接及调用、文件操作、计划、技能、会话搜索与删除、撤回插队、浏览器导航取消 |
+| `desktop/browser-reveal.mjs` | 主任务和子任务自动展开浏览器、保留文件标签、慢加载与停止、手动收起、异常输入、后台会话隔离 |
 | `desktop/workspace.mjs` | 中英文、主题、项目、命令面板、文件预览、侧栏、内置浏览器全部注册工具与共享会话 |
 | `desktop/preview.mjs` | 历史文件、文件树与独立标签、Markdown 相对链接、删除后重试、同名候选、权限和损坏文件 |
 | `desktop/preview-projects.mjs` | 跨项目同名文件、搜索和回车、项目权限和预览标签隔离 |

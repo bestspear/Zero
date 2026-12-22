@@ -29,6 +29,15 @@ export interface BrowserEngineSnapshot {
   tabs: BrowserTabState[];
 }
 
+/** A live display request, never part of getState() or a restored snapshot. */
+export interface BrowserReveal {
+  conversationId: string;
+  sessionId: string;
+  runId: string;
+}
+
+export type BrowserStateChange = BrowserEngineSnapshot & { reveal?: BrowserReveal };
+
 export interface BrowserSessionInfo {
   partition: string;
   storagePath: string;

@@ -78,10 +78,10 @@ export const browserTool: CoreTool = {
       !toolArgs.mode &&
       (mapped === "browser_navigate" || mapped === "browser_new_tab")
     ) {
-      toolArgs.mode = "headless";
+      toolArgs.mode = "webview";
     }
 
-    const res = await ctx.browserEngine.executeTool(mapped, toolArgs, ctx.signal);
+    const res = await ctx.browserEngine.executeTool(mapped, toolArgs, ctx.signal, ctx.browserOwner);
     const formatted = JSON.stringify(
       res.ok ? res.data : { error: res.error },
       (k, v) =>

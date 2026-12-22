@@ -182,7 +182,7 @@ function buildOrchestrationSection(
 
   const extras: string[] = [];
   if (names.has("browser")) {
-    extras.push("`browser` shares user WebView cookies/cache in headless mode");
+    extras.push("`browser` opens pages in the visible side pane by default. Use headless only for background browsing");
   }
   if (names.has("session")) {
     extras.push("`session` inspects peer/subagent logs");

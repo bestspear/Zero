@@ -27,6 +27,7 @@ import type {
 import type {
   BrowserBounds,
   BrowserEngineSnapshot,
+  BrowserStateChange,
   BrowserSessionInfo,
   BrowserTabMode,
   BrowserToolDefinition,
@@ -215,6 +216,9 @@ export async function openExternalUrl(url: string): Promise<void> {
 }
 
 export const browserBridge = {
+  setActiveConversation: async (id: string) => {
+    if (window.zeroDesktop) await window.zeroDesktop.browser.setActiveConversation(id);
+  },
   getState: async (): Promise<BrowserEngineSnapshot | null> =>
     window.zeroDesktop ? window.zeroDesktop.browser.getState() : null,
   getSessionInfo: async (): Promise<BrowserSessionInfo | null> =>
@@ -263,7 +267,7 @@ export const browserBridge = {
   },
   clearSession: async (options: { cookies?: boolean; cache?: boolean }) =>
     window.zeroDesktop ? window.zeroDesktop.browser.clearSession(options) : null,
-  onStateChange: (listener: (state: BrowserEngineSnapshot) => void) =>
+  onStateChange: (listener: (state: BrowserStateChange) => void) =>
     window.zeroDesktop ? window.zeroDesktop.browser.onStateChange(listener) : () => {},
 };
 

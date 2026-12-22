@@ -2809,6 +2809,11 @@ export class AgentLoopEngine {
         const tStart = Date.now();
         const toolPromise = executeCoreTool(tc.name, tc.args, {
           session,
+          browserOwner: emitToUi && tc.name === "browser" ? {
+            conversationId: this.resolveRootConversation(session).conversationId,
+            sessionId: session.id,
+            runId: activeRunId,
+          } : undefined,
           workspacePath: session.workspacePath,
           mode: stepMode,
           autoApprove: iterConfig.autoApprove,

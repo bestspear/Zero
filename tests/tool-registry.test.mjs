@@ -31,6 +31,37 @@ function context() {
   };
 }
 
+test("browser defaults to visible navigation and passes the trusted run separately from the model arguments", async () => {
+  const calls = [];
+  const ctx = {
+    ...context(),
+    browserOwner: { conversationId: "root", sessionId: "child", runId: "run" },
+    browserEngine: { executeTool: async (...args) => {
+      calls.push(args);
+      return { ok: true, data: {} };
+    } },
+  };
+  for (const [args, operation, expectedMode] of [
+    [{ action: "navigate", url: "https://example.com" }, "browser_navigate", "webview"],
+    [{ action: "browser_navigate" }, "browser_navigate", "webview"],
+    [{ action: "new_tab" }, "browser_new_tab", "webview"],
+    [{ action: "new_tab", mode: "headless" }, "browser_new_tab", "headless"],
+    [{ action: "navigate", tabId: "existing" }, "browser_navigate", undefined],
+    [{ action: "snapshot" }, "browser_snapshot", undefined],
+  ]) {
+    await executeCoreTool("browser", { ...args, conversationId: "other" }, ctx);
+    const [name, input, signal, owner] = calls.shift();
+    assert.equal(name, operation);
+    assert.equal(input.mode, expectedMode);
+    assert.equal(input.tabId, args.tabId);
+    assert.equal(signal, ctx.signal);
+    assert.equal(owner, ctx.browserOwner);
+  }
+  ctx.signal = AbortSignal.abort(new Error("stopped"));
+  await executeCoreTool("browser", { action: "new_tab" }, ctx);
+  assert.equal(calls.length, 0);
+});
+
 test("all built-ins dispatch through their registered handlers with the expected output categories", async () => {
   writeFileSync(join(root, "input.txt"), "hello");
   const ctx = {

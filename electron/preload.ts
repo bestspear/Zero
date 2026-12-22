@@ -65,7 +65,7 @@ const desktopApi: Desktop = {
   },
   browser: {
     ...requests("browser", [
-      "getState", "getSessionInfo", "listTools", "attachView", "setBounds", "detachView",
+      "getState", "getSessionInfo", "listTools", "setActiveConversation", "attachView", "setBounds", "detachView",
       "createTab", "closeTab", "switchTab", "navigate", "goBack", "goForward", "reload",
       "toggleDevTools", "clearSession",
     ]),

@@ -1,4 +1,5 @@
 import type { BrowserEngine } from "../../browserEngine";
+import type { BrowserReveal } from "../../../shared/contracts/browser";
 import type { McpManager } from "../mcpManager";
 import type { SessionStore } from "../sessionStore";
 import type { SkillStore } from "../skillStore";
@@ -38,6 +39,7 @@ export interface ToolExecutionContext {
   fullAccess?: boolean;
   signal: AbortSignal;
   browserEngine: BrowserEngine;
+  browserOwner?: BrowserReveal;
   skillStore: SkillStore;
   sessionStore: SessionStore;
   taskManager: TaskManager;

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 const fixtures = [
   "providers", "settings", "organization", "fork", "plan", "interactions", "composer-layout", "timeline", "desktop-actions",
   "billing", "flows", "reload", "shutdown", "activity", "network", "subagent-failure", "concurrent",
-  "tools", "workspace", "preview", "preview-projects", "images", "artifacts", "compaction",
+  "tools", "browser-reveal", "workspace", "preview", "preview-projects", "images", "artifacts", "compaction",
 ];
 const relay = ["live", "network-live", "subagent-live", "concurrent-live", "compaction-live"];
 const mode = process.argv[2];

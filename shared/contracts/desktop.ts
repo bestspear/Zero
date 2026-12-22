@@ -29,6 +29,7 @@ import type {
 import type {
   BrowserBounds,
   BrowserEngineSnapshot,
+  BrowserStateChange,
   BrowserSessionInfo,
   BrowserTabMode,
   BrowserToolDefinition,
@@ -186,6 +187,7 @@ export interface ZeroDesktopAPI {
     onUsageChanged?: (listener: (snapshot: UsageSnapshot) => void) => () => void;
   };
   browser: {
+    setActiveConversation: (id: string) => Promise<void>;
     getState: () => Promise<BrowserEngineSnapshot | null>;
     getSessionInfo: () => Promise<BrowserSessionInfo | null>;
     listTools: () => Promise<BrowserToolDefinition[]>;
@@ -212,7 +214,7 @@ export interface ZeroDesktopAPI {
       cookies?: boolean;
       cache?: boolean;
     }) => Promise<BrowserSessionInfo | null>;
-    onStateChange: (listener: (state: BrowserEngineSnapshot) => void) => () => void;
+    onStateChange: (listener: (state: BrowserStateChange) => void) => () => void;
   };
   shell: {
     openExternal: (url: string) => Promise<void>;

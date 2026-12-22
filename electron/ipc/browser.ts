@@ -3,6 +3,9 @@ import type { BrowserBounds, BrowserTabMode } from "../browserEngine";
 import type { IpcServices } from "./services";
 
 export function registerBrowserIpc(services: Pick<IpcServices, "browserEngine">) {
+  ipcMain.handle("browser:setActiveConversation", (_e, id: string) => {
+    if (typeof id === "string") services.browserEngine?.setActiveConversation(id);
+  });
   ipcMain.handle("browser:getState", () => services.browserEngine?.getSnapshot() ?? null);
   ipcMain.handle("browser:getSessionInfo", () => services.browserEngine?.getSessionInfo() ?? null);
   ipcMain.handle("browser:listTools", () => services.browserEngine?.getToolDefinitions() ?? []);

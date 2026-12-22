@@ -12,6 +12,7 @@ import {
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { attachContextMenu } from "./contextMenu";
+import type { BrowserReveal, BrowserStateChange } from "../shared/contracts/browser";
 
 /**
  * Single persistent Chromium partition shared by BOTH:
@@ -451,10 +452,12 @@ export class BrowserEngine {
   private tabs = new Map<string, InternalTab>();
   private activeTabId: string | null = null;
   private activeHeadlessTabId: string | null = null;
+  private activeConversationId = "";
+  private readonly agentTabs = new Map<string, { tabId: string; runId: string }>();
   private mountedView: WebContentsView | null = null;
   private viewVisible = false;
   private lastBounds: BrowserBounds = { x: 0, y: 0, width: 0, height: 0 };
-  private stateListeners = new Set<(state: BrowserEngineSnapshot) => void>();
+  private stateListeners = new Set<(state: BrowserStateChange) => void>();
   private debuggerPromises = new Map<string, Promise<void>>();
   private disposed = false;
 
@@ -482,14 +485,19 @@ export class BrowserEngine {
     });
   }
 
-  onStateChange(listener: (state: BrowserEngineSnapshot) => void): () => void {
+  setActiveConversation(id: string) {
+    this.activeConversationId = id;
+  }
+
+  onStateChange(listener: (state: BrowserStateChange) => void): () => void {
     this.stateListeners.add(listener);
     return () => this.stateListeners.delete(listener);
   }
 
-  private emitState() {
+  private emitState(reveal?: BrowserReveal) {
     if (this.disposed) return;
-    const snapshot = this.getSnapshot();
+    const snapshot: BrowserStateChange = this.getSnapshot();
+    if (reveal) snapshot.reveal = reveal;
     for (const listener of this.stateListeners) {
       try {
         listener(snapshot);
@@ -551,7 +559,7 @@ export class BrowserEngine {
     };
   }
 
-  createTab(mode: BrowserTabMode = "webview", initialUrl?: string): InternalTab {
+  createTab(mode: BrowserTabMode = "webview", initialUrl?: string, activate = true): InternalTab {
     if (this.disposed) {
       throw new Error("BrowserEngine has been disposed");
     }
@@ -703,8 +711,10 @@ export class BrowserEngine {
     this.tabs.set(id, tab);
 
     if (mode === "webview") {
-      this.activeTabId = id;
-      this.syncMountedView();
+      if (activate || !this.activeTabId) {
+        this.activeTabId = id;
+        this.syncMountedView();
+      }
     } else {
       this.activeHeadlessTabId = id;
       if (!this.activeTabId) {
@@ -744,6 +754,9 @@ export class BrowserEngine {
     }
 
     this.tabs.delete(tabId);
+    for (const [session, selection] of this.agentTabs) {
+      if (selection.tabId === tabId) this.agentTabs.delete(session);
+    }
     this.debuggerPromises.delete(tabId);
 
     if (this.activeTabId === tabId) {
@@ -762,15 +775,20 @@ export class BrowserEngine {
     return true;
   }
 
-  switchTab(tabId: string): boolean {
+  switchTab(tabId: string, owner?: BrowserReveal): boolean {
     const tab = this.tabs.get(tabId);
     if (!tab) return false;
+    // Background work can keep using its own tab without taking the user's view.
+    if (owner) {
+      this.agentTabs.set(owner.sessionId, { tabId, runId: owner.runId });
+      if (owner.conversationId !== this.activeConversationId || tab.mode === "headless") return true;
+    }
     this.activeTabId = tab.id;
     if (tab.mode === "headless") {
       this.activeHeadlessTabId = tab.id;
     }
     this.syncMountedView();
-    this.emitState();
+    this.emitState(owner);
     return true;
   }
 
@@ -1035,14 +1053,21 @@ export class BrowserEngine {
     tabId?: string,
     mode?: BrowserTabMode,
     timeoutMs = 20000,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    owner?: BrowserReveal
   ): Promise<{ tabId: string; mode: BrowserTabMode; url: string; title: string }> {
     signal?.throwIfAborted();
     const normalized = normalizeUrl(url);
-    const tab = this.resolveTab(tabId, mode);
+    const background = owner && owner.conversationId !== this.activeConversationId;
+    const tab = background && !tabId && mode === "webview"
+      ? this.createTab(mode, undefined, false)
+      : this.resolveTab(tabId, mode);
     if (tab.webContents.isDestroyed()) {
       throw new Error("Target browser tab has been closed");
     }
+    // Select a validated target before awaiting the network. Never re-open
+    // the pane on completion if the user closed it while the page loaded.
+    if (owner) this.switchTab(tab.id, owner);
     const clampedTimeout = Number.isFinite(timeoutMs) ? Math.min(60_000, Math.max(1_000, timeoutMs)) : 20_000;
 
     await this.waitForTabNavigation(
@@ -1314,12 +1339,20 @@ export class BrowserEngine {
   async executeTool(
     name: string,
     args: Record<string, unknown> = {},
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    owner?: BrowserReveal
   ): Promise<BrowserToolResult> {
     const start = Date.now();
-    const tabId = typeof args.tabId === "string" ? args.tabId : undefined;
     const mode =
       args.mode === "webview" || args.mode === "headless" ? args.mode : undefined;
+    const background = owner && owner.conversationId !== this.activeConversationId;
+    // Follow a run's selected tab across chat switches. A new foreground
+    // request starts from the user's current selection.
+    const selection = owner && this.agentTabs.get(owner.sessionId);
+    const previous = selection && this.tabs.get(selection.tabId);
+    const ownTab = previous && (background || selection.runId === owner?.runId) &&
+      (!mode || previous.mode === mode) ? previous.id : undefined;
+    const tabId = typeof args.tabId === "string" && args.tabId ? args.tabId : ownTab;
 
     const sendInput = (tab: InternalTab, method: string, params: Record<string, unknown>) =>
       this.sendCDP(tab, method, params, undefined, signal);
@@ -1329,12 +1362,16 @@ export class BrowserEngine {
         case "browser_navigate": {
           const url = String(args.url || "");
           if (!url) throw new Error("url is required");
+          // After a chat switch its last tab may still be on screen. An
+          // implicit background navigation must not overwrite that page.
+          const avoidVisible = background && !args.tabId && mode === "webview" && tabId === this.activeTabId;
           const res = await this.navigateTab(
             url,
-            tabId,
+            avoidVisible ? undefined : tabId,
             mode,
             typeof args.timeoutMs === "number" ? args.timeoutMs : 20000,
-            signal
+            signal,
+            owner
           );
           return { ok: true, tool: name, tabId: res.tabId, mode: res.mode, data: res, durationMs: Date.now() - start };
         }
@@ -1342,7 +1379,8 @@ export class BrowserEngine {
         case "browser_new_tab": {
           const targetMode = mode ?? "webview";
           const initialUrl = typeof args.url === "string" && args.url ? normalizeUrl(args.url) : undefined;
-          const tab = this.createTab(targetMode);
+          const tab = this.createTab(targetMode, undefined, !background);
+          if (owner) this.switchTab(tab.id, owner);
           if (initialUrl) {
             await this.navigateTab(initialUrl, tab.id, targetMode, undefined, signal);
           }
@@ -1370,7 +1408,7 @@ export class BrowserEngine {
             tool: name,
             data: {
               partition: snap.partition,
-              activeTabId: snap.activeTabId,
+              activeTabId: ownTab ?? snap.activeTabId,
               activeHeadlessTabId: snap.activeHeadlessTabId,
               tabs: tabs.map(({ lastScreenshot: _omit, ...rest }) => rest),
             },
@@ -1380,8 +1418,9 @@ export class BrowserEngine {
 
         case "browser_switch_tab": {
           const target = String(args.tabId || "");
-          const ok = this.switchTab(target);
-          return { ok, tool: name, tabId: target, data: { activeTabId: this.activeTabId }, durationMs: Date.now() - start };
+          const ok = this.switchTab(target, owner);
+          if (!ok) throw new Error(`Browser tab not found: ${target}`);
+          return { ok, tool: name, tabId: target, data: { activeTabId: target }, durationMs: Date.now() - start };
         }
 
         case "browser_back": {

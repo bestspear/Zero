@@ -1620,20 +1620,49 @@ export const useAppStore = create<AppState>((set, get) => ({
     activeBrowserUnsub = null;
     let disposed = false;
     let sessionInfoTimer: ReturnType<typeof setTimeout> | null = null;
-    let unsubListener: (() => void) | null = null;
+    // Listen before taking the snapshot. A slow session-info lookup must
+    // not miss a live navigation or overwrite a newer selected tab.
+    const initialState = get().browserState;
+    const unsubListener = browserBridge.onStateChange(({ reveal, ...browserState }) => {
+      if (disposed) return;
+      set((s) => {
+        if (!reveal || reveal.conversationId !== s.activeConversationId || s.browserFullView ||
+            (s.sidePaneOpen && s.sidePaneTab === "browser") || cancelledRunIds.has(reveal.runId)) {
+          return { browserState };
+        }
+        const child = s.subagentsById[reveal.sessionId];
+        const current = reveal.sessionId === reveal.conversationId
+          ? s.conversations.some(c => c.id === reveal.conversationId && c.activeRunId === reveal.runId)
+          : child?.status === "running" && child.messages[0]?.runId === reveal.runId &&
+            resolveRootConversationId(child.id, s.subagentsById) === reveal.conversationId;
+        if (!current) return { browserState };
+        return {
+          browserState,
+          ...upsertSidePaneTab(s.sidePaneTabs, s.activeSidePaneTabId, s.sidePaneWidth, "browser"),
+        };
+      });
+      if (sessionInfoTimer) clearTimeout(sessionInfoTimer);
+      sessionInfoTimer = setTimeout(() => {
+        sessionInfoTimer = null;
+        if (disposed) return;
+        void browserBridge.getSessionInfo().then((sessionInfo) => {
+          if (!disposed && sessionInfo) set({ browserSessionInfo: sessionInfo });
+        });
+      }, 400);
+    });
+    void browserBridge.setActiveConversation(get().activeConversationId);
+    const unsubConversation = useAppStore.subscribe((s, prev) => {
+      if (s.activeConversationId !== prev.activeConversationId) {
+        void browserBridge.setActiveConversation(s.activeConversationId);
+      }
+    });
 
-    // Register dispose handle synchronously BEFORE awaiting IPC so concurrent HMR calls cannot leak listeners
     const dispose = () => {
       disposed = true;
-      if (sessionInfoTimer) {
-        clearTimeout(sessionInfoTimer);
-        sessionInfoTimer = null;
-      }
-      unsubListener?.();
-      unsubListener = null;
-      if (activeBrowserUnsub === dispose) {
-        activeBrowserUnsub = null;
-      }
+      if (sessionInfoTimer) clearTimeout(sessionInfoTimer);
+      unsubConversation();
+      unsubListener();
+      if (activeBrowserUnsub === dispose) activeBrowserUnsub = null;
     };
     activeBrowserUnsub = dispose;
 
@@ -1644,22 +1673,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     ]);
     if (disposed) return dispose;
     set((s) => ({
-      browserState: state ?? s.browserState,
+      browserState: state && s.browserState === initialState ? state : s.browserState,
       browserSessionInfo: info ?? s.browserSessionInfo,
       browserTools: tools,
     }));
-    unsubListener = browserBridge.onStateChange((next) => {
-      if (disposed) return;
-      set({ browserState: next });
-      if (sessionInfoTimer) clearTimeout(sessionInfoTimer);
-      sessionInfoTimer = setTimeout(() => {
-        sessionInfoTimer = null;
-        if (disposed) return;
-        void browserBridge.getSessionInfo().then((sessionInfo) => {
-          if (!disposed && sessionInfo) set({ browserSessionInfo: sessionInfo });
-        });
-      }, 400);
-    });
     return dispose;
   },
 
