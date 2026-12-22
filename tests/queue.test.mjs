@@ -71,6 +71,29 @@ after(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("new conversations start in auto mode independently of the previous chat's selection", async () => {
+  assert.equal(sent[0].mode, "auto");
+  state().setAgentMode("planning");
+  state().enqueuePrompt("plan this");
+  const next = state().createConversation();
+  assert.equal(composerFor(state(), next).mode, "auto");
+  await state().sendPrompt("new task");
+  assert.equal(sent[1].mode, "auto");
+  assert.equal(composerFor(state(), id).mode, "planning");
+  assert.equal(queue()[0].mode, "planning");
+});
+
+test("restoring inputs defaults only missing or invalid modes to auto", () => {
+  const modes = ["planning", "fast", "auto", undefined, "unknown"];
+  const ids = modes.map((_, i) => "chat-" + i);
+  const drafts = Object.fromEntries(ids.map((id, i) => [id, { text: "", attachments: [], mode: modes[i] }]));
+  const items = ids.map((id, i) => ({ id, prompt: id, attachments: [], createdAt: i, mode: modes[i] }));
+  const restored = restoreInputs(new Set(ids), drafts, { [ids[0]]: items }, (x) => x);
+  const expected = ["planning", "fast", "auto", "auto", "auto"];
+  assert.deepEqual(ids.map((id) => restored.draftsByConversation[id].mode), expected);
+  assert.deepEqual(restored.queuedMessagesByConversation[ids[0]].map((item) => item.mode), expected);
+});
+
 test("terminal event before run_now acknowledgement does not dispatch an interjection twice", async () => {
   const { promise, resolve } = deferred();
   agent.interjectSession = () => promise;
@@ -139,7 +162,7 @@ test("editing or cancelling pending input does not leak to a different conversat
   assert.deepEqual(cancelled, [a.id, b.id]);
   assert.equal(pending().length, 0);
   assert.equal(composerFor(state()).text, "other text");
-  assert.deepEqual(composerFor(state(), id), { text: "take back", attachments: [att], mode: "planning" });
+  assert.deepEqual(composerFor(state(), id), { text: "take back", attachments: [att], mode: "auto" });
   assert.equal(sent.length, 1);
 });
 

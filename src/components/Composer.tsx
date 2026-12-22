@@ -9,7 +9,6 @@ import {
   FileCode2,
   ImagePlus,
   ListOrdered,
-  Paperclip,
   Pencil,
   Play,
   Plus,
@@ -22,8 +21,6 @@ import {
 } from "lucide-react";
 import {
   getDroppedFilePath,
-  isDesktopRuntime,
-  pickAttachmentFiles,
   searchWorkspaceFiles,
 } from "../services/desktopBridge";
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
@@ -34,7 +31,7 @@ import {
   guessImageMimeFromPath,
   isImageFilePath,
 } from "./AttachmentThumbnail";
-import { isImageAttachment, readImagePaste } from "./imageInput";
+import { isImageAttachment, readAttachmentPaste } from "./imageInput";
 import { useImageInput } from "./useImageInput";
 import { PinnedGoalDock } from "./PinnedGoalDock";
 
@@ -107,7 +104,6 @@ export const Composer: React.FC = () => {
   const isZh = locale === "zh-CN";
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const imageInputRef = useRef<HTMLInputElement>(null);
   const isComposingRef = useRef(false);
   const lastCompositionEndAtRef = useRef(0);
   const [focused, setFocused] = useState(false);
@@ -176,6 +172,13 @@ export const Composer: React.FC = () => {
         desc: isZh
           ? "通过提示词让模型总结三层并注册新 Skill"
           : "Create and register a 3-layer Skill via prompt",
+      },
+      {
+        cmd: "/mcp",
+        title: isZh ? "添加 MCP 服务" : "Add MCP Server",
+        desc: isZh
+          ? "通过对话或粘贴 JSON 让 Agent 总结三层并接入 MCP 服务"
+          : "Register and connect a 3-layer progressive MCP server via the agent",
       },
       {
         cmd: "/compact",
@@ -278,6 +281,43 @@ export const Composer: React.FC = () => {
     textareaRef.current?.focus();
   };
 
+  const attachPath = (fullPath: string, isDir = false) => {
+    const normalize = (path: string) =>
+      window.zeroDesktop?.platform === "win32" ? path.replaceAll("\\", "/") : path;
+    const root = normalize(inputRoot).replace(/\/+$/, "");
+    const path = normalize(fullPath);
+    const rel = root && path.startsWith(root + "/") ? path.slice(root.length + 1) : path;
+    addAttachment({
+      id: "att-" + rel,
+      name: rel.split("/").pop() || rel,
+      path: rel,
+      kind: isDir ? "folder" : "file",
+    }, activeConversationId);
+  };
+
+  // File handles must be read during the paste or drop event.
+  const attachFiles = (files: File[], data: DataTransfer) => {
+    const imgFiles: File[] = [];
+    const items = Array.from(data.items).filter((item) => item.kind === "file");
+    let missingPath = false;
+    files.forEach((file, i) => {
+      const isDir = items[i]?.webkitGetAsEntry?.()?.isDirectory ?? false;
+      if (!isDir && (file.type.startsWith("image/") || items[i]?.type.startsWith("image/") || isImageFilePath(file.name))) {
+        imgFiles.push(file);
+        return;
+      }
+      const path = getDroppedFilePath(file);
+      if (path) attachPath(path, isDir);
+      else missingPath = true;
+    });
+    if (imgFiles.length) images.add(imgFiles);
+    if (missingPath) {
+      images.setError(isZh
+        ? "无法读取附件路径，请从文件管理器拖入原文件，或用 @ 引用项目文件。"
+        : "File path unavailable. Drag the original file from your file manager or use @ to select a project file.");
+    }
+  };
+
   // Collect native clipboard files once, even when Chromium advertises both
   // image and HTML versions. Leave ordinary text paste and other editors alone.
   const pasteRef = useRef<(event: ClipboardEvent) => void>(() => {});
@@ -290,7 +330,7 @@ export const Composer: React.FC = () => {
     try {
       // A separate paste gesture ends any IME confirmation key sequence.
       lastCompositionEndAtRef.current = 0;
-      const { files, text } = readImagePaste(event.clipboardData, isZh);
+      const { files, text } = readAttachmentPaste(event.clipboardData, isZh);
       if (!files.length) return;
       event.preventDefault();
       textarea.focus({ preventScroll: true });
@@ -299,7 +339,7 @@ export const Composer: React.FC = () => {
         setComposerDraft(textarea.value);
       }
       setMentionDismissed(true);
-      images.add(files);
+      attachFiles(files, event.clipboardData);
     } catch (error) {
       event.preventDefault();
       images.setError(error instanceof Error ? error.message : String(error));
@@ -325,75 +365,13 @@ export const Composer: React.FC = () => {
     }
   };
 
-  const attachPath = (fullPath: string, isDir = false) => {
-    const normalize = (path: string) =>
-      window.zeroDesktop?.platform === "win32" ? path.replaceAll("\\", "/") : path;
-    const root = normalize(inputRoot).replace(/\/+$/, "");
-    const path = normalize(fullPath);
-    const rel = root && path.startsWith(root + "/") ? path.slice(root.length + 1) : path;
-    const isImg = !isDir && isImageFilePath(rel);
-    addAttachment({
-      id: "att-" + rel,
-      name: rel.split("/").pop() || rel,
-      path: rel,
-      kind: isDir ? "folder" : isImg ? "image" : "file",
-      ...(isImg ? { mimeType: guessImageMimeFromPath(rel) } : {}),
-    }, activeConversationId);
-  };
-
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     setIsDraggingOver(false);
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (files.length === 0) return;
     e.preventDefault();
 
-    const imgFiles: File[] = [];
-    const items = Array.from(e.dataTransfer.items).filter((item) => item.kind === "file");
-    let missingPath = false;
-    files.forEach((file, i) => {
-      const isDir = items[i]?.webkitGetAsEntry?.()?.isDirectory ?? false;
-      if (!isDir && (file.type.startsWith("image/") || isImageFilePath(file.name))) {
-        imgFiles.push(file);
-        return;
-      }
-      const path = getDroppedFilePath(file);
-      if (path) attachPath(path, isDir);
-      else missingPath = true;
-    });
-    if (imgFiles.length) images.add(imgFiles);
-    if (missingPath) {
-      images.setError(isZh
-        ? "无法获取拖入文件的路径，请改用回形针按钮选择文件。"
-        : "Could not read a dropped file path. Use the paperclip to select it.");
-    }
-    textareaRef.current?.focus();
-  };
-
-  const handleImageInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
-    e.target.value = "";
-    if (files.length > 0) {
-      images.add(files);
-      textareaRef.current?.focus();
-    }
-  };
-
-  const handleAttachClick = async () => {
-    if (isDesktopRuntime()) {
-      try {
-        const files = await pickAttachmentFiles(
-          inputRoot,
-          isZh ? "选择上下文文件或图片" : "Attach Files or Images"
-        );
-        for (const path of files) attachPath(path);
-        if (useAppStore.getState().activeConversationId === activeConversationId)
-          textareaRef.current?.focus();
-      } catch {
-        images.setError(isZh ? "选择文件失败，请重试。" : "Unable to select files. Try again.");
-      }
-      return;
-    }
-    setComposerDraft(composerDraft ? `${composerDraft} @` : "@");
+    attachFiles(files, e.dataTransfer);
     textareaRef.current?.focus();
   };
 
@@ -796,15 +774,6 @@ export const Composer: React.FC = () => {
               : "border-[var(--border-subtle)]"
         }`}
       >
-        <input
-          ref={imageInputRef}
-          type="file"
-          accept="image/png,image/jpeg,image/gif,image/webp,image/bmp,image/avif,image/svg+xml,image/*"
-          multiple
-          onChange={handleImageInputChange}
-          className="hidden"
-        />
-
         {isDraggingOver && (
           <div className="px-3.5 pt-2.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
             {isZh ? "松开以添加图片或文件到对话上下文" : "Drop images or files to attach"}
@@ -838,6 +807,7 @@ export const Composer: React.FC = () => {
                       onClick={() => {
                         if (att.kind !== "folder") openFilePreview({ path: att.path });
                       }}
+                      title={att.path}
                       className="inline-flex items-center gap-1.5 text-left hover:underline"
                     >
                       <FileCode2 className="h-3 w-3 text-[var(--text-muted)]" />
@@ -845,6 +815,7 @@ export const Composer: React.FC = () => {
                     </button>
                     <button
                       type="button"
+                      aria-label={isZh ? `移除附件 ${att.name}` : `Remove attachment ${att.name}`}
                       onClick={() => images.remove(att.id)}
                       className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
@@ -893,31 +864,6 @@ export const Composer: React.FC = () => {
           className="@container/composer-tools relative flex items-center gap-2 px-2.5 pt-0.5 pb-2.5"
         >
           <div className="composer-options flex min-w-0 flex-1 items-center gap-1">
-            <button
-              type="button"
-              data-composer-control="attach"
-              onClick={handleAttachClick}
-              title={t.composer.attachTitle}
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <Paperclip className="h-3.5 w-3.5" />
-            </button>
-
-            <button
-              type="button"
-              data-composer-control="image"
-              onClick={() => imageInputRef.current?.click()}
-              title={
-                isZh
-                  ? "添加图片（支持 ⌘V 直接粘贴或拖拽）"
-                  : "Attach images (or paste ⌘V / drag & drop)"
-              }
-              aria-label={isZh ? "添加图片" : "Attach images"}
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <ImagePlus className="h-3.5 w-3.5" />
-            </button>
-
             {/* Mode Selector */}
             <div className="flex shrink-0 @xl:relative" onClick={(e) => e.stopPropagation()}>
               <button
@@ -939,7 +885,7 @@ export const Composer: React.FC = () => {
                   style={{ boxShadow: "var(--shadow-popover)" }}
                   className="absolute bottom-full left-0 z-30 mb-1.5 max-w-full @xl:max-w-none w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1"
                 >
-                  {(["planning", "fast", "auto"] as AgentMode[]).map((m) => {
+                  {(["auto", "planning", "fast"] as AgentMode[]).map((m) => {
                     const meta = t.composer.modes[m];
                     const Icon = MODE_ICONS[m];
                     const active = m === agentMode;

@@ -3,13 +3,15 @@ import { button, configure, desktop, draft, send, shortcut, topStop, untilIdle }
 import { eventually, withRelay } from "./relay.mjs";
 
 await withRelay(async ({ url, received, request, script }) => {
-  await desktop(async ({ page: p }) => {
+  await desktop(async ({ page: p }, restart) => {
+    const toolbar = p.getByTestId("composer-toolbar");
+    await button(toolbar, "自动").waitFor();
     await configure(p, url + "/v1", "fixture");
     const history = p.getByRole("region", { name: "对话记录" });
     const chooseMode = async (from, to) => {
-      await button(p, from).click();
-      await p.getByRole("button", { name: new RegExp("^" + to) }).last().click();
-      await button(p, to).waitFor();
+      await button(toolbar, from).click();
+      await toolbar.getByText(to, { exact: true }).click();
+      await button(toolbar, to).waitFor();
     };
     const sent = async (prompt, response) => {
       script.push(response);
@@ -18,7 +20,15 @@ await withRelay(async ({ url, received, request, script }) => {
       await untilIdle(p);
       return JSON.stringify(received.at(-1).body);
     };
-    await chooseMode("规划", "快速");
+    await button(toolbar, "自动").waitFor();
+    assert.match(await sent("默认模式", "DEFAULT_AUTO"), /Mode: auto\b/);
+    assert.match(await sent("/plan 单次规划", "ONE_OFF_PLAN"), /Mode: planning\b/);
+    await button(toolbar, "自动").waitFor();
+    assert.match(await sent("回到默认模式", "AUTO_AGAIN"), /Mode: auto\b/);
+    await p.keyboard.press(shortcut + "+n");
+    await history.waitFor({ state: "detached" });
+    console.log("PASS Auto is the initial mode and the model returns to Auto after a single /plan turn");
+    await chooseMode("自动", "快速");
     const code = 'const value = "零";';
     const markdown = "COPY_EXAMPLE\n\n" + "\x60\x60\x60js\n" + code + "\n\x60\x60\x60";
     assert.match(await sent("/plan 新计划", markdown), /Planning mode is ON/);
@@ -51,6 +61,7 @@ await withRelay(async ({ url, received, request, script }) => {
     const active = received.length + 1;
     await send(p, "hold fast");
     const fast = await request(active);
+    assert.match(fast.body.messages.at(-1).content, /Mode: fast\b/);
     assert.doesNotMatch(JSON.stringify(fast.body), /Planning mode is ON/);
     await chooseMode("快速", "规划");
     await send(p, "midturn plan", shortcut + "+Enter");
@@ -62,6 +73,7 @@ await withRelay(async ({ url, received, request, script }) => {
     await chooseMode("自动", "规划");
     steered.finish("done-steering");
     const automatic = await request(active + 2);
+    assert.match(automatic.body.messages.at(-1).content, /Mode: auto\b/);
     assert.doesNotMatch(JSON.stringify(automatic.body), /Planning mode (is )?ON/);
     automatic.finish("done-automatic");
     await untilIdle(p);
@@ -86,6 +98,7 @@ await withRelay(async ({ url, received, request, script }) => {
     await send(p, "/clear");
     await topStop(p).waitFor({ state: "hidden" });
     await history.waitFor({ state: "detached" });
+    await button(toolbar, "自动").waitFor();
     assert.equal(await draft(p).inputValue(), "");
     assert.equal(old.closed, false);
     old.finish("return-to-previous");
@@ -96,5 +109,11 @@ await withRelay(async ({ url, received, request, script }) => {
     await untilIdle(p);
     assert.equal(received.length, total + 1);
     console.log("PASS /clear leaves active work alone and command search reopens the original completed conversation");
+    await button(toolbar, "规划").waitFor();
+    const restored = await restart();
+    await button(restored.page.getByTestId("composer-toolbar"), "规划").waitFor();
+    await restored.page.keyboard.press(shortcut + "+n");
+    await button(restored.page.getByTestId("composer-toolbar"), "自动").waitFor();
+    console.log("PASS explicit Planning survives restart while a fresh chat starts in Auto");
   });
 });

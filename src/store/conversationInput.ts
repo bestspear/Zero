@@ -11,7 +11,7 @@ type InputState = {
   draftsByConversation: Record<string, ComposerInput>;
 };
 
-const empty: ComposerInput = { text: "", attachments: [], mode: "planning" };
+const empty: ComposerInput = { text: "", attachments: [], mode: "auto" };
 
 export function composerFor(state: InputState, id = state.activeConversationId) {
   return state.draftsByConversation[id] ?? empty;
@@ -61,7 +61,8 @@ export function restoreInputs(
 ) {
   const draftsByConversation: Record<string, ComposerInput> = {};
   const queuedMessagesByConversation: Record<string, QueuedPromptItem[]> = {};
-  const mode = (value: unknown): AgentMode => (value === "fast" || value === "auto" ? value : "planning");
+  const mode = (value: unknown): AgentMode =>
+    value === "planning" || value === "fast" || value === "auto" ? value : empty.mode;
   for (const id of ids) {
     const draft = drafts?.[id];
     if (draft && typeof draft.text === "string") {

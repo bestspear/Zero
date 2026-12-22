@@ -40,7 +40,13 @@ const desktopApi: Desktop = {
       "getDefault", "resolveFolder", "confirmRemoval", "pickFolder", "pickFiles", "listDir",
       "readFile", "checkFiles", "findByName", "findHistoryFiles", "previewFile", "savePastedImage", "searchFiles",
     ]),
-    getDroppedFilePath: file => webUtils.getPathForFile(file),
+    getDroppedFilePath: file => {
+      // Only native files supplied by a drop or paste have a path. Never
+      // expose a method that accepts arbitrary path strings for preview access.
+      const path = webUtils.getPathForFile(file);
+      if (path) ipcRenderer.send("workspace:fileTransferred", path);
+      return path;
+    },
   },
   agent: {
     ...requests("agent", [

@@ -83,7 +83,6 @@ export interface Messages {
     commandsHeader: string;
     mentionHeader: string;
     noMatchingFiles: string;
-    attachTitle: string;
     modelSlotHeader: string;
     running: string;
     enterHint: string;
@@ -400,11 +399,10 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
       },
     },
     composer: {
-      placeholder: "输入消息或粘贴图片，/ 调出命令，@ 引用文件…",
+      placeholder: "输入消息或粘贴图片、文件，/ 调出命令，@ 引用文件…",
       commandsHeader: "命令",
       mentionHeader: "引用文件",
       noMatchingFiles: "未找到匹配文件",
-      attachTitle: "附加文件或 @ 引用",
       modelSlotHeader: "模型",
       running: "运行中",
       enterHint: "Enter ↵",
@@ -743,11 +741,10 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
       },
     },
     composer: {
-      placeholder: "Message Zero or paste an image…  / for commands, @ for files",
+      placeholder: "Message Zero or paste images and files…  / for commands, @ for files",
       commandsHeader: "Commands",
       mentionHeader: "Reference File",
       noMatchingFiles: "No matching files",
-      attachTitle: "Attach file or @mention",
       modelSlotHeader: "Model",
       running: "Running",
       enterHint: "Enter ↵",

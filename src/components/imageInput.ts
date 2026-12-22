@@ -11,7 +11,6 @@ import {
 export const MAX_IMAGES = MAX_VISION_IMAGES_PER_REQUEST;
 export const MAX_BYTES = 10 * 1024 * 1024;
 const supported = /^image\/(png|jpe?g|gif|webp)$/i;
-const isImage = (file: File) => file.type.startsWith("image/") || isImageFilePath(file.name);
 
 export function isImageAttachment(attachment: AttachmentRef) {
   return attachment.kind === "image" || (attachment.kind !== "folder" && isImageFilePath(attachment.path));
@@ -40,14 +39,14 @@ function dataImage(source: string, zh: boolean) {
 }
 
 // File and HTML representations of the same clipboard entry must not be
-// attached twice. Only embedded bytes are accepted, never remote URLs or paths.
-export function readImagePaste(data: DataTransfer, zh: boolean) {
-  const files = Array.from(data.files ?? []).filter(isImage);
+// attached twice. Only native Files or embedded images count as attachments.
+export function readAttachmentPaste(data: DataTransfer, zh: boolean) {
+  const files = Array.from(data.files ?? []);
   if (!files.length) {
     for (const item of Array.from(data.items ?? [])) {
       if (item.kind !== "file") continue;
       const file = item.getAsFile();
-      if (file && (isImage(file) || item.type.startsWith("image/"))) files.push(file);
+      if (file) files.push(file);
     }
   }
   const text = data.getData("text/plain") || "";
@@ -97,7 +96,7 @@ async function decodeImage(src: string, zh: boolean) {
   return image;
 }
 
-// File mentions, the paperclip and the file tree provide paths, unlike a
+// File mentions and the file tree provide paths, unlike a
 // pasted File. Re-read the selected source so a deleted file or stale cached
 // thumbnail cannot silently submit an incomplete turn. Preserve the original
 // path for native vision formats and apply the same conversion as a paste

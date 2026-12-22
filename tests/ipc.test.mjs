@@ -109,6 +109,8 @@ test("the public preload and main process agree on all requests and event subscr
   const channels = new Set();
   const subscriptions = new Map();
   let api;
+  const chosen = {};
+  ipc.webUtils = { getPathForFile: file => file === chosen ? outfile : "" };
   ipc.contextBridge = {
     exposeInMainWorld: (name, value) => {
       assert.equal(name, "zeroDesktop");
@@ -122,8 +124,12 @@ test("the public preload and main process agree on all requests and event subscr
       return { channel, args };
     },
     send(channel, value) {
-      assert.equal(channel, "app:setLocale");
-      assert.equal(value, "en-US");
+      if (channel === "workspace:fileTransferred") {
+        assert.equal(value, outfile);
+      } else {
+        assert.equal(channel, "app:setLocale");
+        assert.equal(value, "en-US");
+      }
       channels.add(channel);
     },
     on(channel, callback) {
@@ -143,6 +149,10 @@ test("the public preload and main process agree on all requests and event subscr
   require(entry);
   assert.deepEqual(Object.keys(api).sort(), ["agent", "browser", "platform", "setLocale", "shell", "workspace"]);
   api.setLocale("en-US");
+  assert.equal(api.workspace.getDroppedFilePath({ path: outfile }), "");
+  assert.equal(channels.has("workspace:fileTransferred"), false);
+  assert.equal(api.workspace.getDroppedFilePath(chosen), outfile);
+  assert.equal(channels.has("workspace:fileTransferred"), true);
   const topics = {
     onEvent: "agent://event", onSkillsChanged: "agent://skills-changed",
     onMcpChanged: "agent://mcp-changed", onTasksChanged: "agent://tasks-changed",

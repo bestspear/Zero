@@ -333,11 +333,7 @@ pre,
   white-space: nowrap;
 }
 
-.composer-options > button {
-  flex-shrink: 0;
-}
-
-@container composer-tools (width < 660px) {
+@container composer-tools (width < 596px) {
   .composer-actions > button {
     width: 28px;
     justify-content: center;
@@ -349,7 +345,7 @@ pre,
   }
 }
 
-@container composer-tools (width < 536px) {
+@container composer-tools (width < 472px) {
   .composer-options [data-composer-control] {
     width: 28px;
     justify-content: center;

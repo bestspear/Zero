@@ -106,7 +106,7 @@ await withRelay(async ({ url, received, request, script, disconnect, reconnect }
 
     {
       await fresh();
-      await button(p, "规划").click();
+      await button(p.getByTestId("composer-toolbar"), "自动").click();
       await p.getByRole("button", { name: /^快速/ }).last().click();
       await button(p, "快速").waitFor();
       const n = received.length;

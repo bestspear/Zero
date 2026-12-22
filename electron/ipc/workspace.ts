@@ -51,6 +51,17 @@ export function registerWorkspaceIpc(
       name: path.basename(selected) || selected,
     };
   });
+  async function rememberSelection(owner: NonNullable<IpcServices["mainWindow"]>, file: string) {
+    const canonical = await fs.promises.realpath(file).catch(() => null);
+    if (!canonical || !(await fs.promises.stat(canonical).catch(() => null))?.isFile()) return;
+    if (owner === services.mainWindow && !owner.isDestroyed()) services.selectedPreviewFiles.add(canonical);
+  }
+  ipcMain.on("workspace:fileTransferred", (event, file: unknown) => {
+    const owner = services.mainWindow;
+    if (!owner || owner.isDestroyed() || event.sender !== owner.webContents ||
+        event.senderFrame !== owner.webContents.mainFrame || typeof file !== "string" || !path.isAbsolute(file)) return;
+    void rememberSelection(owner, file);
+  });
   ipcMain.handle("workspace:pickFiles", async (_e, defaultPath?: string, title?: string) => {
     if (!services.mainWindow || services.mainWindow.isDestroyed()) return [];
     const owner = services.mainWindow;
@@ -60,10 +71,7 @@ export function registerWorkspaceIpc(
       properties: ["openFile", "multiSelections"],
     });
     if (result.canceled) return [];
-    await Promise.all(result.filePaths.map(async (file) => {
-      const canonical = await fs.promises.realpath(file).catch(() => null);
-      if (canonical && owner === services.mainWindow && !owner.isDestroyed()) services.selectedPreviewFiles.add(canonical);
-    }));
+    await Promise.all(result.filePaths.map(file => rememberSelection(owner, file)));
     return result.filePaths;
   });
   ipcMain.handle("workspace:listDir", (_e, root: string, relPath?: string | null) =>

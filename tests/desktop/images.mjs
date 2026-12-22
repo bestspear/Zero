@@ -51,6 +51,32 @@ async function paste(target, files, text = "", options = {}) {
   );
 }
 
+// Back the browser File objects with actual local files, as on a Finder copy
+// or drop. This exercises Electron webUtils without replacing the OS clipboard.
+async function transferFiles(p, paths, method = "paste", text = "") {
+  await p.evaluate(() => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.hidden = true;
+    input.id = "transfer-fixture";
+    document.body.append(input);
+  });
+  await p.locator("#transfer-fixture").setInputFiles(paths);
+  await draft(p).evaluate((el, { method, text }) => {
+    const input = document.querySelector("#transfer-fixture");
+    const data = new DataTransfer();
+    for (const file of input.files) data.items.add(file);
+    if (text) data.setData("text/plain", text);
+    input.remove();
+    const init = { bubbles: true, cancelable: true };
+    const event = method === "drop"
+      ? new DragEvent("drop", { ...init, dataTransfer: data })
+      : new ClipboardEvent("paste", { ...init, clipboardData: data });
+    if (el.dispatchEvent(event)) throw new Error("Attachment transfer was ignored");
+  }, { method, text });
+}
+
 function checkRequest(request, expected, prompt) {
   const content = request.body.messages.findLast((message) => message.role === "user")?.content;
   assert.ok(Array.isArray(content), "The model received plain text instead of a multimodal message");
@@ -70,7 +96,7 @@ function checkRequest(request, expected, prompt) {
 }
 
 await withRelay(async ({ url, script, received, request }) => {
-  await desktop(async ({ page: p, app, workspace }, restart) => {
+  await desktop(async ({ page: p, workspace }, restart) => {
     await configure(p, url + "/v1", "fixture");
     const green = await picture(p, "#269963", "绿图.png");
     const orange = await picture(p, "#df7731", "orange.png");
@@ -154,25 +180,18 @@ await withRelay(async ({ url, script, received, request }) => {
     );
 
     await fresh();
-    const choosing = p.waitForEvent("filechooser");
-    await button(p, "添加图片").click();
-    const chooser = await choosing;
-    await chooser.setFiles({
-      name: green.name,
-      mimeType: "image/png",
-      buffer: Buffer.from(green.url.split(",")[1], "base64"),
-    });
+    await paste(draft(p), [green]);
     await aboveDraft(1);
     assert.equal(await draft(p).inputValue(), "");
     script.push("image-only-received");
     await button(p, "发送").click();
     await reply("image-only-received");
     checkRequest(await request(2), [green]);
-    ({ page: p, app } = await restart());
+    ({ page: p } = await restart());
     await reply("image-only-received");
     await loaded(history().locator("img"), 1);
     assert.equal(await thumbnails().count(), 0);
-    console.log("PASS image-only upload through file picker and persisted history thumbnails");
+    console.log("PASS image-only paste and persisted history thumbnails");
 
     await fresh();
     await send(p, "image-queue-owner");
@@ -316,17 +335,44 @@ await withRelay(async ({ url, script, received, request }) => {
     const outside = join(workspace, "..", "outside.png");
     writeFileSync(outside, Buffer.from(orange.url.split(",")[1], "base64"));
     await p.evaluate(() => window.zeroDesktop.agent.updateConfig({ fullAccess: false }));
-    await app.evaluate(({ dialog }, path) => {
-      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] });
-    }, outside);
-    await p.getByTitle("附加文件或 @ 引用").click();
+    const note = join(workspace, "..", "粘贴 文件.txt");
+    const sibling = join(workspace, "..", "other.txt");
+    writeFileSync(note, "Selected note 8306");
+    writeFileSync(sibling, "Not selected");
+    await paste(draft(p), [], note);
+    assert.equal(await draft(p).inputValue(), note, "Plain paths must stay text");
+    await draft(p).fill("");
+    const canPreview = path => p.evaluate(async ([root, path]) => {
+      try { return (await window.zeroDesktop.workspace.previewFile(root, path)).text; }
+      catch { return null; }
+    }, [workspace, path]);
+    assert.equal(await canPreview(note), null);
+    await transferFiles(p, [note]);
+    await button(p, note).click();
+    await p.getByRole("region", { name: "文件预览内容" }).getByText("Selected note 8306").waitFor();
+    assert.equal(await canPreview(sibling), null);
+    await p.getByRole("tab", { selected: true }).getByTitle("关闭标签页").click();
+    await button(p, "移除附件 粘贴 文件.txt").click();
+    console.log("PASS only the pasted external file opens in preview, with no access to its siblings or paths in text");
+    const sample = join(workspace, "sample.txt");
+    await transferFiles(p, [sample, outside], "paste", "sample.txt\noutside.png");
     await aboveDraft(1);
+    assert.equal(await draft(p).inputValue(), "");
+    const removeFile = button(p, "移除附件 sample.txt");
+    await removeFile.waitFor();
+    await transferFiles(p, [sample]);
+    assert.equal(await removeFile.count(), 1);
+    await removeFile.click();
+    await removeFile.waitFor({ state: "hidden" });
+    await transferFiles(p, [sample], "paste", "混合附件说明");
+    assert.equal(await draft(p).inputValue(), "混合附件说明");
     script.push("selected-image-received");
-    assert.ok(await draft(p).evaluate((el) => el === document.activeElement), "Focus stayed on the paperclip");
+    assert.ok(await draft(p).evaluate((el) => el === document.activeElement));
     await p.keyboard.press("Enter");
     await reply("selected-image-received");
-    checkRequest(await request(12), [orange]);
-    console.log("PASS explicitly selected external image submitted in manual approval mode");
+    checkRequest(await request(12), [orange], "混合附件说明");
+    assert.match(JSON.stringify((await request(12)).body), /Attached files: sample\.txt/);
+    console.log("PASS pasting mixed native files, images and text deduplicates paths and sends the correct attachments");
 
     await fresh();
     await p.keyboard.insertText("说明中文图片");
@@ -345,23 +391,7 @@ await withRelay(async ({ url, script, received, request }) => {
     console.log("PASS new chat accepts typing and immediate paste after IME confirmation sends the image once");
 
     await fresh();
-    // Simulate a Finder drop with an actual OS-backed File, not a file with
-    // a test-only .path property that modern Electron does not supply.
-    await p.evaluate(() => {
-      const input = document.createElement("input");
-      input.type = "file";
-      input.hidden = true;
-      input.id = "desktop-drop-fixture";
-      document.body.append(input);
-    });
-    await p.locator("#desktop-drop-fixture").setInputFiles(join(workspace, "sample.txt"));
-    await draft(p).evaluate((el) => {
-      const input = document.querySelector("#desktop-drop-fixture");
-      const data = new DataTransfer();
-      data.items.add(input.files[0]);
-      input.remove();
-      el.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: data }));
-    });
+    await transferFiles(p, [sample], "drop");
     await p.locator("main").getByText("sample.txt", { exact: true }).first().waitFor();
     script.push("dropped-file");
     await p.keyboard.press("Enter");

@@ -12,6 +12,9 @@ await withRelay(async ({ url, request, received, script }) => {
     const toolbar = page.getByTestId("composer-toolbar");
     const control = name => toolbar.locator('[data-composer-control="' + name + '"]');
     const selectors = ["mode", "permission", "thinking", "model"];
+    await button(toolbar, "自动").waitFor();
+    assert.equal(await control("attach").count(), 0);
+    assert.equal(await control("image").count(), 0);
     const resize = async (width, height = 640) => {
       await app.evaluate(({ BrowserWindow }, size) => {
         const win = BrowserWindow.getAllWindows().find(w => w.isVisible());
@@ -54,9 +57,10 @@ await withRelay(async ({ url, request, received, script }) => {
         });
         return { left: rect.left, right: rect.right, overflow: el.scrollWidth - el.clientWidth, buttons };
       });
-      const expected = ["attach", "image", ...selectors, ...actions];
+      const expected = [...selectors, ...actions];
       const info = JSON.stringify(row);
-      assert.deepEqual(row.buttons.map(b => b.name).sort(), expected.sort(), info);
+      assert.deepEqual(row.buttons.map(b => b.name), expected, info);
+      assert.equal(await toolbar.getByRole("button").count(), expected.length, "unexpected toolbar button " + info);
       assert.ok(row.overflow <= 1, "toolbar overflows " + info);
       let edge = row.left;
       for (const btn of row.buttons) {
@@ -93,6 +97,7 @@ await withRelay(async ({ url, request, received, script }) => {
     const launcher = page.getByPlaceholder("搜索模块、文件或输入网址");
     await launcher.waitFor();
     await check(["send"], false);
+    await button(toolbar, "自动").waitFor();
     await capture("compact");
     for (const [name, label] of [
       ["mode", "快速"], ["permission", "手动审批（安全模式）"], ["thinking", "思考 · 最大"], ["model", "model-b"],
@@ -107,6 +112,7 @@ await withRelay(async ({ url, request, received, script }) => {
     await control("send").click();
     const stream = await request(1);
     assert.equal(stream.body.model, "model-b");
+    assert.match(stream.body.messages.at(-1).content, /Mode: fast\b/);
     await check(["stop"], false);
     const pending = "保留这条未发送的输入";
     await draft(page).fill(pending);
