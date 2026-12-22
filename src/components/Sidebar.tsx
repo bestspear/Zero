@@ -30,29 +30,7 @@ import {
 } from "../store/useAppStore";
 import type { Conversation, Project } from "../types/agent";
 
-export const ZeroLogo: React.FC<{ className?: string }> = ({ className = "h-5 w-5" }) => (
-  <svg viewBox="0 0 28 28" fill="none" className={className} aria-hidden="true">
-    <rect
-      x="1.5"
-      y="1.5"
-      width="25"
-      height="25"
-      rx="6.5"
-      fill="#76787D"
-      stroke="rgba(255,255,255,0.16)"
-      strokeWidth="0.9"
-    />
-    <circle
-      cx="14"
-      cy="14"
-      r="7.9"
-      stroke="#FFFFFF"
-      strokeOpacity="0.95"
-      strokeWidth="1.05"
-    />
-    <circle cx="19.87" cy="8.71" r="2.05" fill="#0B0B0D" />
-  </svg>
-);
+const zeroLogo = new URL("../../build/icons/128x128.png", import.meta.url).href;
 
 function formatRelative(ts: number, t: Messages): string {
   const diff = Math.max(0, Date.now() - ts);
@@ -413,7 +391,7 @@ export const Sidebar: React.FC = () => {
         }`}
       >
         <div className="flex items-center gap-2">
-          <ZeroLogo className="h-[20px] w-[20px]" />
+          <img src={zeroLogo} alt="" width={22} height={22} draggable={false} />
           <span className="text-[13.5px] font-semibold tracking-tight text-[var(--text-primary)]">
             Zero
           </span>
