@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -175,6 +175,75 @@ async function setup(t, replies = []) {
   return { ...deps, dir, run, engine, events, requests, callbacks, hooks, steer, openBridge };
 }
 
+test("upgrading the old plan rule preserves custom constraints, empty lists and compression settings", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zero-plan-config-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "agent-config.json");
+  const old = "严格按当前执行计划逐步推进，步骤完成或范围变化时必须通过 plan 工具同步更新，禁止跳过未完成步骤直接结束。";
+  const custom = "仅使用本月资料。";
+  const config = { schemaVersion: 2, hardConstraints: [custom, old], compactionThreshold: 0.91, contextWindowTokens: 500000 };
+  writeFileSync(path, JSON.stringify(config));
+  const store = new ConfigStore(dir);
+  const upgraded = store.getConfig();
+  assert.equal(upgraded.hardConstraints[0], custom);
+  assert.match(upgraded.hardConstraints[1], /新证据/);
+  assert.equal(upgraded.compactionThreshold, config.compactionThreshold);
+  assert.equal(upgraded.contextWindowTokens, config.contextWindowTokens);
+  assert.deepEqual(new ConfigStore(dir).getConfig().hardConstraints, upgraded.hardConstraints);
+  store.updateConfig({ hardConstraints: [old] });
+  assert.deepEqual(new ConfigStore(dir).getConfig().hardConstraints, [old]);
+  writeFileSync(path, JSON.stringify({ ...config, hardConstraints: [] }));
+  assert.deepEqual(new ConfigStore(dir).getConfig().hardConstraints, []);
+});
+
+test("a failed route keeps its evidence available for a new approach on the user's next turn", async (t) => {
+  const { run, sessionStore, requests } = await setup(t, [
+    calls(["plan", { action: "set", steps: [
+      { id: "paper", title: "Read paper copies", anchor: "Copies archived", status: "failed" },
+    ] }]),
+    textReply("Copies unavailable"),
+    calls(["plan", { action: "set", steps: [
+      { id: "digital", title: "Use signed index", anchor: "July ledger", status: "done" },
+    ] }]),
+    textReply("Index checked"),
+  ]);
+  await run("main", "one", "Check July reports");
+  await run("main", "two", "Use digital records");
+  const pinned = requests[2].body.messages.at(-1).content.split("<pinned_core_context>").at(-1);
+  assert.match(pinned, /Copies archived/);
+  assert.match(pinned, /Check July reports/);
+  assert.match(pinned, /Use digital records/);
+  assert.equal(sessionStore.get("main").currentPlan[0].id, "digital");
+});
+
+test("a rejected route change never runs its dependent action or alters the goal", async (t) => {
+  const { run, sessionStore, requests, events, dir } = await setup(t, [
+    calls(["plan", { action: "set", steps: [{ id: "review", title: "Review draft", status: "in_progress" }] }]),
+    calls(
+      ["plan", { action: "update", updates: [
+        { stepId: "review", status: "skipped" }, { stepId: "missing", status: "in_progress" },
+      ] }],
+      ["fs", { action: "write", path: "wrong.txt", content: "should never run" }]
+    ),
+    calls(["plan", { action: "set", reason: "Use the available outline", steps: [
+      { id: "outline", title: "Check outline", anchor: "contents.md", status: "done" },
+    ] }]),
+    textReply("checked"),
+  ]);
+  await run("main", "r", "Review the report");
+  assert.equal(existsSync(join(dir, "wrong.txt")), false);
+  const correction = requests[2].body.messages.filter(m => m.role === "tool").slice(-2);
+  assert.match(correction[0].content, /No changes applied/);
+  assert.match(correction[1].content, /plan edit failed/);
+  assert.match(correction[1].content, /\[>\] review: Review draft/);
+  const pinned = requests[3].body.messages.at(-1).content.split("<pinned_core_context>").at(-1);
+  assert.match(pinned, /Review the report/);
+  assert.match(pinned, /contents.md/);
+  assert.doesNotMatch(pinned, /Review draft/);
+  assert.ok(!events.some(e => e.type === "steps_updated" && e.steps.some(s => s.status === "skipped")));
+  assert.deepEqual(validateMessageProtocol(sessionStore.get("main").middleMessages), []);
+});
+
 test("Stop during SSE is immediately resumable, doesn't cancel other sessions or restart on reload", async (t) => {
   const { engine, run, events, hooks, sessionStore, dir, requests } = await setup(t, [
     null,
@@ -217,6 +286,29 @@ test("rapid Stop and Send ignores old terminal events while a new run is active"
   assert.equal(sessionStore.get("main").lastOutput, "fresh");
   assert.equal(events.at(-1).runId, "second");
   assert.deepEqual(engine.listActiveRuns(), []);
+});
+
+test("steering can replace an in-progress route while keeping the goal and verified leads", async (t) => {
+  const first = { id: "scope", title: "Check dates", status: "done", anchor: "July" };
+  const { run, events, requests, sessionStore, steer } = await setup(t, [
+    calls(["plan", { action: "set", steps: [first, { id: "one", title: "Read receipts", status: "in_progress" }] }]),
+    null,
+    calls(["plan", { action: "set", steps: [first, { id: "two", title: "Use index", status: "done" }] }]),
+    textReply("checked"),
+  ]);
+  const pending = run("main", "main-run", "Check the total");
+  await until(() => events.some(e => e.type === "text_delta"), "no stream");
+  steer("use signed index");
+  await pending;
+  const pinned = requests[2].body.messages.at(-1).content.split("<pinned_core_context>").at(-1);
+  assert.match(pinned, /Check the total/);
+  assert.match(pinned, /steer use signed index/);
+  assert.match(pinned, /July/);
+  const active = requests[3].body.messages.at(-1).content.split("## Current Plan").at(-1);
+  assert.match(active, /Use index/);
+  assert.doesNotMatch(active, /Read receipts/);
+  assert.deepEqual(sessionStore.get("main").currentPlan[0], first);
+  assert.deepEqual(validateMessageProtocol(sessionStore.get("main").middleMessages), []);
 });
 
 test("multiple steering messages interrupt stalled inference and chain run IDs in order", async (t) => {

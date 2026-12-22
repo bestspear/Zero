@@ -1,3 +1,4 @@
+import { DEFAULT_HARD_CONSTRAINTS, upgradePlanRule } from "../../shared/planning";
 import type {
   AgentConfig,
   AgentEvent,
@@ -60,11 +61,7 @@ const DEFAULT_AGENT_CONFIG: AgentConfig = {
   thinkingEffort: "medium",
   autoApprove: true,
   fullAccess: true,
-  hardConstraints: [
-    "始终围绕用户原始问题推进，不偏离目标，不编造未执行过的工具结果或文件内容。",
-    "优先复用已有上下文与最小必要的工具调用，保持输出简洁、结构清晰。",
-    "遇到步骤变化时及时通过 plan 工具同步当前执行计划。",
-  ],
+  hardConstraints: [...DEFAULT_HARD_CONSTRAINTS],
 };
 
 function readWebConfig(): AgentConfig {
@@ -72,7 +69,8 @@ function readWebConfig(): AgentConfig {
   try {
     const raw = window.localStorage.getItem(WEB_CONFIG_STORAGE_KEY);
     if (!raw) return DEFAULT_AGENT_CONFIG;
-    return { ...DEFAULT_AGENT_CONFIG, ...(JSON.parse(raw) as Partial<AgentConfig>) };
+    const config = { ...DEFAULT_AGENT_CONFIG, ...(JSON.parse(raw) as Partial<AgentConfig>) };
+    return { ...config, hardConstraints: config.hardConstraints.map(upgradePlanRule) };
   } catch {
     return DEFAULT_AGENT_CONFIG;
   }

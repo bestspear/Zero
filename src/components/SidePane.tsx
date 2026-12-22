@@ -456,6 +456,7 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
           {activeSub.plan.length > 0 && (
             <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2.5">
               <PinnedGoalDock
+                key={activeSub.id}
                 steps={activeSub.plan}
                 isZh={isZh}
                 isRunning={activeSub.status === "running" && !isSubagentWaitingApproval(activeSub)}

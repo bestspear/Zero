@@ -33,6 +33,12 @@ flowchart TB
 4. [内置工具注册表](../electron/agent/coreTools.ts) 统一检查停止与插队，然后分发到原生 MCP 或内置实现。工具通过 [ToolExecutionContext](../electron/agent/tools/contracts.ts) 使用会话、任务、审批及浏览器等服务。
 5. [消息组件](../src/components/timeline/) 分开渲染用户消息、流式思考、命令、工具结果和错误。[应用入口](../src/App.tsx) 按需加载设置、浏览器、侧栏和独立预览。命令面板随主界面加载，方便通过键盘立即搜索。面板渲染失败时，用户可以关闭该面板。
 
+## 执行中调整计划
+
+[计划工具](../electron/agent/tools/plan.ts) 在副本上校验整批修改，成功后保存并发送一次完整的 `steps_updated`。使用 `set` 替换整个有序列表，使用 `add` 或 `update` 配合 `beforeStepId`、`afterStepId` 插入或移动步骤。步骤的 `anchor` 保存依据或待验证的线索，顶层 `reason` 用于说明变更。替换计划时，显式保留同一 ID、同一标题的步骤可以沿用未填写的状态和线索。
+
+若计划编辑失败，执行循环保留原计划，给模型返回可用 ID，并为同一批尚未执行的调用补齐跳过回执，等待模型纠正。工具结果和子任务回报只作为证据，目标和约束由用户决定。新路线沿用原有计划固定区和压缩规则。参见[编辑测试](../tests/plan.test.mjs)和[桌面回归](../tests/desktop/plan.mjs)。
+
 ## 会话分支
 
 右键选择「创建分支」后，[执行循环](../electron/agent/agentLoop.ts) 读取当前流式正文、工具批次中已经返回的结果和已到达的回调。[会话存储](../electron/agent/sessionStore.ts) 复制独立的主会话，保留原始目标、计划、压缩摘要、模型校准信息和带签名的历史。未完成的工具调用只在副本中标为结果未知，原会话继续执行并接收后续回调。分支不会自动发出模型请求。

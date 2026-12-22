@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 // Live scripts make billable requests. Keep them out of discovery and CI.
 const fixtures = [
-  "providers", "settings", "organization", "fork", "interactions", "composer-layout", "timeline", "desktop-actions",
+  "providers", "settings", "organization", "fork", "plan", "interactions", "composer-layout", "timeline", "desktop-actions",
   "billing", "flows", "reload", "shutdown", "activity", "network", "subagent-failure", "concurrent",
   "tools", "workspace", "preview", "preview-projects", "images", "artifacts", "compaction",
 ];

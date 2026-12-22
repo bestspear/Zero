@@ -520,7 +520,7 @@ export const Composer: React.FC = () => {
       <div className="max-h-[33vh] overflow-y-auto">
       {/* Pinned Current Goal / Plan Dock (shown only while unfinished goals are active or paused) */}
       {hasActiveGoalDock && (
-        <PinnedGoalDock steps={activePlan} isZh={isZh} isRunning={isActivelyRunning} waitingApproval={activeConv?.status === "waiting_approval"} className="mb-2" />
+        <PinnedGoalDock key={activeConversationId} steps={activePlan} isZh={isZh} isRunning={isActivelyRunning} waitingApproval={activeConv?.status === "waiting_approval"} className="mb-2" />
       )}
 
       {/* Pending Mid-Run Interjection & Queued Prompts Tray */}

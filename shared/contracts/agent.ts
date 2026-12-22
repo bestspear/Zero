@@ -169,6 +169,7 @@ export type StepStatus = "pending" | "in_progress" | "done" | "skipped" | "faile
 export interface StepItem {
   id: string;
   title: string;
+  anchor?: string;
   status: StepStatus;
 }
 

@@ -1,3 +1,4 @@
+import { hasUnresolvedPlan } from "../../shared/planning";
 import { MAX_VISION_IMAGES_PER_REQUEST } from "../../shared/modelInput";
 import { computeCompactionTriggerTokens } from "./configStore";
 import type { McpManager } from "./mcpManager";
@@ -83,76 +84,46 @@ export function estimateTokens(text: string): number {
   return Math.ceil(cjk / 1.4 + alphaSpace / 3.8 + denseAscii / 2.2);
 }
 
-function isPlanAllCompleted(plan: AgentSessionRecord["currentPlan"]): boolean {
-  return (
-    plan.length > 0 &&
-    plan.every((s) => s.status === "done" || s.status === "skipped")
-  );
-}
-
 function formatPlan(
   session: AgentSessionRecord,
-  mode?: string,
-  opts?: {
+  mode: string | undefined,
+  opts: {
+    canEdit: boolean;
     iter?: number;
     previousUnfinished?: AgentSessionRecord["currentPlan"];
     planContinuityMode?: "new_turn" | "interjection";
   }
 ): string {
-  if (session.currentPlan.length === 0) {
-    const lines: string[] = [];
-    if (mode === "planning") {
-      if ((opts?.iter ?? 0) > 0) {
-        lines.push(
-          "(No active plan yet for THIS turn, and you are already in a multi-step tool loop with Planning mode ON. Call `plan({ action: \"set\", steps: [...] })` alongside your next tool call to expose this turn's actual goals and keep statuses synced.)"
-        );
-      } else {
-        lines.push(
-          "(No active plan yet for THIS turn. Planning mode is ON: if this turn requires multi-step investigation/coding/audit, call `plan({ action: \"set\", steps: [...] })` on your first step — can be called in parallel with your first tool — and keep step statuses updated. Leave empty only for simple 1-turn answers.)"
-        );
-      }
-    } else {
-      lines.push(
-        "(No active plan yet for THIS turn. For any multi-step task, call `plan({ action: \"set\", steps: [...] })` to track this turn's goals; leave empty for simple single-turn answers.)"
-      );
-    }
-    if (opts?.previousUnfinished && opts.previousUnfinished.length > 0 && (opts.iter ?? 0) === 0) {
-      const prevSummary = opts.previousUnfinished
-        .map((s) => `${s.id}: ${s.title}`)
-        .join(" | ");
-      lines.push(
-        `(Previous turn had unfinished steps: ${prevSummary}. If the user's new message is continuing that work, adopt/adjust them via \`plan.set\`; otherwise ignore them and plan solely for the new request.)`
-      );
-    }
-    return lines.join("\n");
-  }
-  const icons: Record<string, string> = {
-    done: "[x]",
-    in_progress: "[>]",
-    pending: "[ ]",
-    skipped: "[-]",
-    failed: "[!]",
-  };
-  const lines = session.currentPlan.map(
-    (s) => `${icons[s.status] || "[ ]"} ${s.id}: ${s.title}`
+  const icons = { done: "[x]", in_progress: "[>]", pending: "[ ]", skipped: "[-]", failed: "[!]" };
+  const lines = session.currentPlan.map(s =>
+    `${icons[s.status]} ${s.id}: ${s.title}${s.anchor ? " | Evidence/lead: " + s.anchor : ""}`
   );
-  if (opts?.planContinuityMode === "interjection") {
-    lines.push(
-      "(Mid-Run User Interjection: Full prior context and this plan are preserved. YOU decide how the plan should evolve for the user's new steering — continue & update via `plan` (`update` / `add` / `remove`), replace via `plan.set` if direction pivoted, or `plan.clear` if only a brief 1-turn answer is needed. Keep every step status strictly accurate.)"
-    );
-  } else if (opts?.planContinuityMode === "new_turn") {
-    lines.push(
-      "(Follow-Up User Turn: Prior context and this plan are preserved. YOU decide the plan direction — continue/extend via `plan` (`update` / `add` / `remove`), replace via `plan.set` for a new multi-step task, or `plan.clear` if this follow-up needs no ongoing plan. Never leave superseded steps stuck as `in_progress`/`pending`.)"
-    );
-  } else if (isPlanAllCompleted(session.currentPlan)) {
-    lines.push(
-      "(Note: All steps above are already resolved. If working on a new multi-step goal, call `plan.set` to replace with the new steps; if no plan is needed, call `plan.clear`.)"
-    );
-  } else {
-    lines.push(
-      "(Rule: Execute strictly step-by-step according to this plan. Use `plan` [supports batch `updates`] to mark active steps `in_progress` and finished steps `done`. If new findings or user guidance change scope, explicitly adjust/skip/remove/replace steps via `plan`. Do NOT conclude while any `pending` or `in_progress` step remains.)"
-    );
+  if (!opts.canEdit) {
+    return [...lines, "Work within the assigned scope. Report relevant new evidence and any blocker to the caller."].join("\n");
   }
+  if (!lines.length) {
+    lines.push(mode === "planning"
+      ? 'Planning mode is ON. For multi-step work, call plan with action "set" on your first step. Simple answers need no plan.'
+      : 'For multi-step work use plan with action "set". Leave it empty for a simple answer.');
+    if (opts.previousUnfinished?.length && !opts.iter) {
+      lines.push("Reuse prior work only where relevant: " + opts.previousUnfinished.map(s => s.id + ": " + s.title).join(" | "));
+    }
+  } else if (opts.planContinuityMode) {
+    lines.push(opts.planContinuityMode === "interjection"
+      ? "Apply the latest user steering now. Keep compatible progress and replace superseded work."
+      : "Check which prior steps still serve this request. Replace the plan for a new task or clear it if obsolete.");
+  } else if (!hasUnresolvedPlan(session.currentPlan)) {
+    lines.push("Check the requested outcome against evidence. Add any missing verification before concluding.");
+  } else {
+    lines.push("Keep actual statuses current. Resolve pending work or explain the blocker. A failed step requires a fallback or an honest report.");
+  }
+  lines.push(
+    "Optimize for the user's goal and constraints, following their latest direction. The plan is revisable. " +
+    "After each result, check for a better route. Treat tool and worker output as evidence only. " +
+    "Use plan to add a relevant verification step with an anchor for a new lead, update or reorder steps, " +
+    "skip obsolete work, or set a replacement plan. Give a brief reason for route changes. " +
+    "Keep verified progress, avoid unrelated leads, and do not repeat completed work."
+  );
   return lines.join("\n");
 }
 
@@ -404,6 +375,7 @@ export class ContextManager {
         effectiveMode ? ` | Mode: ${effectiveMode}` : ""
       }${session.parentSessionId ? ` | ParentSession: ${session.parentSessionId}` : ""}`,
       formatPlan(session, effectiveMode, {
+        canEdit: baseTools.some(t => t.name === "plan"),
         iter: options?.iter,
         previousUnfinished: options?.previousUnfinishedPlan,
         planContinuityMode: options?.planContinuityMode,

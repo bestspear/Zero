@@ -13,14 +13,14 @@ const outfile = join(root, "tools.cjs");
 await build({ entryPoints: ["electron/agent/coreTools.ts"], platform: "node", bundle: true, outfile });
 const { CORE_TOOL_SCHEMAS, executeCoreTool } = createRequire(import.meta.url)(outfile);
 
-test("the serialized built-in tools retain the original order, schema and descriptions", () => {
+test("the serialized built-in tools retain their order and reviewed schema and descriptions", () => {
   assert.deepEqual(CORE_TOOL_SCHEMAS.map(tool => tool.name), [
     "browser", "fs", "computer", "skill", "exec", "session",
     "artifact", "plan", "subagent", "wait", "mcp",
   ]);
-  // Baseline from 6388274. Even descriptions and field order affect the model input.
+  // Includes adaptive plan edits and anchors on initial worker plans. Even descriptions and field order affect the model input.
   const digest = createHash("sha256").update(JSON.stringify(CORE_TOOL_SCHEMAS)).digest("hex");
-  assert.equal(digest, "842aaa80ac547720c6022196f539de16a82362eabcc00e5a0e391bd437d6982e");
+  assert.equal(digest, "e7f7496deb4c671c4c447b597de64026a6f354e30550f0465ee5ba84c143c7c7");
 });
 
 function context() {

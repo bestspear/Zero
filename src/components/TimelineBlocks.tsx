@@ -1,12 +1,12 @@
 import React, { useState } from "react";
 import {
-  AlertCircle, ArrowUpRight, CheckCircle2, ChevronDown, ChevronRight, Circle, FileText, Loader2,
-  PauseCircle, ShieldAlert, XCircle,
+  ArrowUpRight, CheckCircle2, ChevronDown, ChevronRight, FileText, ShieldAlert, XCircle,
 } from "lucide-react";
 import { useAppStore, useI18n } from "../store/useAppStore";
 import type {
   ApprovalBlock, ArtifactRefBlock, AssistantBlock, StepsBlock,
 } from "../types/agent";
+import { PlanCounts, PlanSteps, planProgress } from "./PlanSteps";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { ThinkingView } from "./timeline/ThinkingView";
 import { ToolCallView } from "./timeline/ToolCallView";
@@ -17,31 +17,29 @@ const StepsView: React.FC<{ block: StepsBlock; isRunning?: boolean }> = ({
 }) => {
   const t = useI18n();
   const [collapsed, setCollapsed] = useState(false);
-  const doneCount = block.steps.filter((s) => s.status === "done").length;
-  const skippedCount = block.steps.filter((s) => s.status === "skipped").length;
-  const total = block.steps.length;
-  const pct = total > 0 ? Math.round(((doneCount + skippedCount) / total) * 100) : 0;
+  const isZh = useAppStore(s => s.locale === "zh-CN");
+  const progress = planProgress(block.steps);
+  if (!progress.total) return null;
 
   return (
-    <div className="my-2.5 min-w-0 max-w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
+    <div data-plan-timeline className="my-2.5 min-w-0 max-w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
       <button
         type="button"
+        aria-expanded={!collapsed}
         onClick={() => setCollapsed((v) => !v)}
         className="flex w-full items-center justify-between px-3.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
       >
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <span className="text-[12px] font-semibold text-[var(--text-primary)]">
             {t.timeline.executionPlan}
           </span>
-          <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
-            {doneCount}/{total}
-          </span>
+          <PlanCounts progress={progress} isZh={isZh} />
         </div>
-        <div className="flex items-center gap-2.5">
-          <div className="h-1.5 w-20 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+        <div className="flex shrink-0 items-center gap-2.5">
+          <div className="h-1.5 w-14 sm:w-20 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
             <div
               className="h-full rounded-full bg-[var(--text-secondary)] transition-all duration-300"
-              style={{ width: `${pct}%` }}
+              style={{ width: `${progress.pct}%` }}
             />
           </div>
           {collapsed ? (
@@ -52,49 +50,7 @@ const StepsView: React.FC<{ block: StepsBlock; isRunning?: boolean }> = ({
         </div>
       </button>
 
-      {!collapsed && (
-        <div className="space-y-1 border-t border-[var(--border-subtle)] px-3.5 py-2.5">
-          {block.steps.map((step) => (
-            <div key={step.id} className="flex items-center gap-2.5 py-0.5 text-[12.5px]">
-              {step.status === "done" && (
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-              )}
-              {step.status === "in_progress" &&
-                (isRunning ? (
-                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
-                ) : (
-                  <PauseCircle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                ))}
-              {step.status === "pending" && (
-                <Circle className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] opacity-60" />
-              )}
-              {step.status === "failed" && (
-                <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
-              )}
-              {step.status === "skipped" && (
-                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-400/80" />
-              )}
-              <span
-                className={`min-w-0 break-words [overflow-wrap:anywhere] ${
-                  step.status === "done"
-                    ? "text-[var(--text-secondary)]"
-                    : step.status === "in_progress"
-                      ? isRunning
-                        ? "font-medium text-[var(--text-primary)]"
-                        : "text-[var(--text-secondary)]"
-                      : step.status === "failed"
-                        ? "text-rose-400"
-                        : step.status === "skipped"
-                          ? "text-[var(--text-muted)] line-through opacity-75"
-                          : "text-[var(--text-muted)]"
-                }`}
-              >
-                {step.title}
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
+      {!collapsed && <PlanSteps steps={block.steps} isRunning={isRunning} isZh={isZh} />}
     </div>
   );
 };

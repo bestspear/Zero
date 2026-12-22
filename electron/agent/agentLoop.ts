@@ -1,3 +1,4 @@
+import { hasUnresolvedPlan } from "../../shared/planning";
 import type { BrowserEngine } from "../browserEngine";
 import { detectImageMimeType, hydrateMultimodalMessages } from "../filePreviewService";
 import { compactionPercent, computeCompactionTriggerTokens, type ConfigStore } from "./configStore";
@@ -227,7 +228,7 @@ export function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string
               ? resultObj.error.trim()
               : "";
         const rawPlan = Array.isArray(resultObj?.finalPlan)
-          ? (resultObj!.finalPlan as Array<{ id?: string; title?: string; status?: string }>)
+          ? (resultObj!.finalPlan as Array<Partial<PlanStep>>)
           : [];
         const planSummary =
           rawPlan.length > 0
@@ -235,7 +236,8 @@ export function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string
                 .slice()
                 .sort((a, b) => Number(b.status === "failed") - Number(a.status === "failed"))
                 .slice(0, 12)
-                .map((s) => `${s.status === "done" ? "[x]" : s.status === "skipped" ? "[-]" : s.status === "failed" ? "[!]" : "[ ]"} ${taskExcerpt(s.title || s.id || "", 180)}`)
+                .map((s) => `${s.status === "done" ? "[x]" : s.status === "skipped" ? "[-]" : s.status === "failed" ? "[!]" : "[ ]"} ${taskExcerpt(s.title || s.id || "", 180)}` +
+                  (s.anchor ? " (" + taskExcerpt(s.anchor, 160) + ")" : ""))
                 .join(" | ")
             : "";
 
@@ -948,10 +950,7 @@ export class AgentLoopEngine {
       // so the Agent can decide whether to continue, update, replace, or clear them.
       if (!input.isCallbackWakeup) {
         session.latestUserPrompt = userContent;
-        const hasUnfinishedPrevPlan = session.currentPlan.some(
-          (s) => s.status === "pending" || s.status === "in_progress"
-        );
-        if (session.currentPlan.length > 0 && !hasUnfinishedPrevPlan) {
+        if (session.currentPlan.length > 0 && !hasUnresolvedPlan(session.currentPlan)) {
           session.currentPlan = [];
         }
       }
@@ -1297,8 +1296,8 @@ export class AgentLoopEngine {
 
       const resumeNote =
         input.reason === "auto_restart"
-          ? "## Snapshot Resume\nThe desktop process restarted while this task was running. Resume directly from the Current Plan and existing tool/working history without repeating completed steps."
-          : "## Snapshot Resume\nThe user resumed this paused task from its saved snapshot. Continue directly from the Current Plan and existing tool/working history without repeating completed steps.";
+          ? "## Snapshot Resume\nThe desktop process restarted during this task. Recheck the plan against the goal and existing results before continuing. Avoid repeating completed steps."
+          : "## Snapshot Resume\nThe user resumed this paused task. Use the saved results, adjust the plan if needed and continue without repeating completed steps.";
 
       let loopOutcome = await this.executeLoopForSession({
         session,
@@ -1925,10 +1924,7 @@ export class AgentLoopEngine {
         }
       }
 
-      if (
-        session.currentPlan.length > 0 &&
-        !session.currentPlan.some((s) => s.status === "pending" || s.status === "in_progress")
-      ) {
+      if (session.currentPlan.length > 0 && !hasUnresolvedPlan(session.currentPlan)) {
         session.currentPlan = [];
         if (emitToUi) {
           hooks.emit({
@@ -1941,13 +1937,14 @@ export class AgentLoopEngine {
       }
 
       consecutivePlanNudges = 0;
+      toolRoundsThisTurn = 0;
+      planReminderSent = false;
       emptyReplyRetries = 0;
       lastAssistantText = "";
       activePlanContinuityMode = "interjection";
       activeInterjectionCue =
         "[Mid-Run User Interjection Active] The user just interjected mid-run with new guidance above. " +
-        "Chain seamlessly from all prior findings and completed work in this session, then YOU decide the Current Plan direction right now: " +
-        "continue & update steps (`plan.update`/`add`/`remove`), replace the plan (`plan.set`), or clear it (`plan.clear`) if no longer needed.";
+        "Follow the latest direction. Preserve verified results, drop superseded tasks and adapt the route to the current goal.";
       this.sanitizeSessionHistory(session);
       this.sessionStore.update(session);
 
@@ -2039,7 +2036,7 @@ export class AgentLoopEngine {
         );
       } else if (iter > 0 && loopPromptParts.length === 0) {
         loopPromptParts.push(
-          `[Loop Step #${iter + 1}] Continue advancing the Original User Request & Current Plan above based on the latest tool result.`
+          `[Loop Step #${iter + 1}] Check the latest evidence against the current goal. Revise the route if a better one emerged, then take the next useful action.`
         );
       }
       // Recompile the same logical step after compaction or a reconnect.
@@ -2683,8 +2680,8 @@ export class AgentLoopEngine {
               ...currentBase(),
               type: "focus_updated",
               focus: isZh
-                ? `计划尚有 ${unfinishedSteps.length} 项未完成步骤，正在继续按计划推进...`
-                : `${unfinishedSteps.length} plan step(s) still unfinished — continuing...`,
+                ? `还有 ${unfinishedSteps.length} 项待处理，正在核对目标与最新结果...`
+                : `Checking ${unfinishedSteps.length} open step(s) against the goal and latest results...`,
             });
           }
           session.middleMessages.push({
@@ -2693,10 +2690,10 @@ export class AgentLoopEngine {
               `[Plan Gate] ${unfinishedSteps.length}/${session.currentPlan.length} step(s) in your Current Plan are still unfinished:`,
               remainingLines,
               "",
-              "Do NOT stop prematurely while plan steps remain pending/in_progress. Choose one now:",
-              "1. Continue executing the next unfinished step (mark it `in_progress` -> `done` via `plan`).",
-              "2. If a step was already completed earlier, or scope genuinely changed, explicitly reconcile the plan via `plan` (`update` with batch `updates` -> `done`/`skipped`, `remove`, `set`, or `clear`) BEFORE writing your final response.",
-              "Only reply without tool calls if you are genuinely blocked waiting for user input/decision.",
+              "Check the current user goal and latest evidence before doing more work.",
+              "Use plan to record verified progress, skip obsolete steps, add relevant checks with anchors or replace the route with set.",
+              "Continue only work that still advances the requested outcome. Do not mark unverified work done.",
+              "If blocked, explain the constraint and what is needed. Respect any instruction to pause or stop.",
             ].join("\n"),
             timestamp: Date.now(),
             synthetic: true,
@@ -2952,10 +2949,11 @@ export class AgentLoopEngine {
       const hasPendingFailure = () => session.pendingCallbacks.some(cb =>
         cb.kind === "subagent" && cb.status === "failed");
       let failedBatch = false;
+      let invalidPlan = false;
       try {
         for (const batch of batches) {
           if (ctrl.signal.aborted || (session.role === "primary" && session.pendingInterjections?.length) ||
-              hasPendingFailure() || failedBatch) break;
+              hasPendingFailure() || failedBatch || invalidPlan) break;
 
           if (emitToUi) {
             if (batch.items.length > 1) {
@@ -3008,6 +3006,8 @@ export class AgentLoopEngine {
 
           for (const { message, execResult } of results) {
             if ("subagentFailed" in execResult && execResult.subagentFailed) failedBatch = true;
+            // Later actions can depend on a route that failed validation.
+            if (message.toolName === "plan" && !execResult.ok) invalidPlan = true;
             session.middleMessages.push(message);
           }
           this.sessionStore.update(session);
@@ -3023,9 +3023,11 @@ export class AgentLoopEngine {
               ? "[Stopped by user before tool completed.]"
               : session.pendingInterjections?.length
                 ? "[Skipped before execution because the user sent a new instruction.]"
-                : failedBatch || hasPendingFailure()
-                  ? "[Skipped before execution due to a subagent failure. Reassess before retrying.]"
-                  : "[Tool execution did not return a result.]";
+                : invalidPlan
+                  ? "[Skipped before execution because the plan edit failed. Correct the plan before retrying dependent actions.]"
+                  : failedBatch || hasPendingFailure()
+                    ? "[Skipped before execution due to a subagent failure. Reassess before retrying.]"
+                    : "[Tool execution did not return a result.]";
           if (this.sanitizeSessionHistory(session, stopNote)) {
             this.sessionStore.update(session);
           }

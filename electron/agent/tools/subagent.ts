@@ -1,6 +1,6 @@
 import type { PinnedCoreOverrides } from "../types";
 import type { CoreTool } from "./contracts";
-import { normalizeSteps } from "./plan";
+import { normalizeSteps, planStepSchema } from "./plan";
 import { summarizeTaskSnapshotForTool, taskResultJson } from "./taskResults";
 import { truncateText } from "./values";
 
@@ -22,14 +22,7 @@ export const subagentTool: CoreTool = {
         },
         initialPlan: {
           type: "array",
-          items: {
-            type: "object",
-            properties: {
-              id: { type: "string" },
-              title: { type: "string" },
-              status: { type: "string" },
-            },
-          },
+          items: planStepSchema,
           description: "Subagent Module 3: initial plan steps.",
         },
         allowedTools: {

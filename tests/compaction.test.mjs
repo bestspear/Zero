@@ -441,7 +441,8 @@ test("a later completion-only SSE usage frame preserves the provider's 200K prom
   assert.equal(bridge.getContextSnapshot("stream").tokenSource, "api");
 });
 
-test("AgentLoop respects configured threshold via real API promptTokens", async (t) => {
+test("AgentLoop respects configured threshold and keeps plan evidence across compaction", async (t) => {
+  let afterCompaction;
   let callCount = 0;
   let compactorCalls = 0;
   const { turn, events } = await agentFixture(t, (body, res) => {
@@ -479,7 +480,7 @@ test("AgentLoop respects configured threshold via real API promptTokens", async 
                       name: "plan",
                       arguments: JSON.stringify({
                         action: "set",
-                        steps: [{ id: "s1", title: "Step 1", status: "in_progress" }],
+                        steps: [{ id: "s1", title: "Step 1", status: "in_progress", anchor: "Signed July report" }],
                       }),
                     },
                   },
@@ -524,6 +525,7 @@ test("AgentLoop respects configured threshold via real API promptTokens", async 
       return;
     }
     // Turn 3: after auto-compaction triggered at 470K >= 460.8K, finish cleanly
+    afterCompaction = body.messages.at(-1).content.split("## Current Plan").at(-1).split("## Skills")[0];
     res.end(
       JSON.stringify({
         choices: [
@@ -534,6 +536,7 @@ test("AgentLoop respects configured threshold via real API promptTokens", async 
     );
   });
   assert.equal(await turn("conv-comp"), "run_completed");
+  assert.match(afterCompaction, /\[x\] s1: Step 1.*Signed July report/);
   // Compaction MUST have fired ONLY ONCE — after 470K crossed 460.8K, NOT after 210K!
   assert.equal(compactorCalls, 1);
   const compactStartEvents = events.filter(

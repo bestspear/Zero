@@ -89,6 +89,8 @@ export interface SkillRecord {
 
 export interface PlanStep {
   id: string;
+  /** Short evidence or a lead to verify for this step. */
+  anchor?: string;
   title: string;
   status: "pending" | "in_progress" | "done" | "skipped" | "failed";
 }

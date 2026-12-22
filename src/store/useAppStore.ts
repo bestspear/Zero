@@ -1,3 +1,4 @@
+import { hasUnresolvedPlan } from "../../shared/planning";
 import { computeCompactionTriggerTokens, MAX_CONTEXT_WINDOW_TOKENS } from "../../shared/compaction";
 import { create } from "zustand";
 import { branchTitle, forkTimeline, replyArtifactId } from "./conversationFork";
@@ -212,9 +213,23 @@ function sanitizePersistedPlan(raw: unknown): StepItem[] | undefined {
     const status: StepItem["status"] = VALID_STEP_STATUSES.has(obj.status as StepItem["status"])
       ? (obj.status as StepItem["status"])
       : "pending";
-    out.push({ id, title, status });
+    const anchor = typeof obj.anchor === "string" ? obj.anchor.trim() : "";
+    out.push({ id, title, status, ...(anchor ? { anchor } : {}) });
   }
   return out;
+}
+
+// A plan event contains the complete list in display order. Update only
+// the owning reply and leave earlier turns as historical snapshots.
+function withPlan(msg: AssistantMessage, steps: StepItem[], blockId = `${msg.runId}-plan`): AssistantMessage {
+  const index = msg.blocks.findIndex(b => b.kind === "steps");
+  if (!steps.length && index < 0) return msg;
+  const blocks = msg.blocks.filter((b, i) => b.kind !== "steps" || (steps.length > 0 && i === index));
+  if (steps.length) {
+    if (index < 0) blocks.push({ kind: "steps", id: blockId, steps });
+    else blocks[index] = { kind: "steps", id: blocks[index].id, steps };
+  }
+  return { ...msg, blocks };
 }
 
 function stripAttachmentPreviewUrls(attachments: AttachmentRef[]): AttachmentRef[] {
@@ -1744,7 +1759,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     for (const r of subRecords) {
       hydratedSubs[r.id] = hydrateSubagentFromRecord(r);
     }
-    const replayedTerminals = new Set([...events, ...incoming]
+    const replay = [...events, ...incoming];
+    const replayedPlans = new Set(replay.filter(e => e.type === "steps_updated").map(e => e.conversationId));
+    const replayedTerminals = new Set(replay
       .filter(e => e.isSubagentEvent &&
         (e.type === "run_completed" || e.type === "run_error" || e.type === "run_cancelled"))
       .map(e => e.subagentSessionId || e.conversationId));
@@ -1753,7 +1770,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       // The renderer can detach just as a worker finishes. A cached stream
       // may replace a terminal record only if replay will close it again.
       if (sub.status === "running" && record && record.status !== "running" && !replayedTerminals.has(sub.id)) return;
-      hydratedSubs[sub.id] = sub;
+      // Keep uncommitted text from the renderer, but take the latest worker
+      // plan from the session record. Later events are replayed below.
+      hydratedSubs[sub.id] = record && sub.status === "running"
+        ? { ...sub, plan: record.plan, messages: sub.messages.map(m => withPlan(m, record.plan)) }
+        : sub;
     };
     const backendModelByConv = new Map<string, { providerId?: string; model?: string }>();
     const pending: Record<string, QueuedPromptItem[]> = {};
@@ -1855,9 +1876,21 @@ export const useAppStore = create<AppState>((set, get) => ({
             messages: restoredMsgs,
           };
         }
-        // Only hydrate plan from disk if conversation isn't already actively receiving live updates
-        if (next.status !== "running" && backendPlanByConv.has(c.id)) {
-          next = { ...next, currentPlan: backendPlanByConv.get(c.id)! };
+        // The renderer can reload between a plan edit and its throttled cache
+        // write. Restore the live card and dock together before replaying events.
+        // When steering rotated the run while detached, replay assigns
+        // the new plan to the continuation and preserves the old reply.
+        const plan = backendPlanByConv.get(c.id);
+        if (plan && next.status === "idle") {
+          next = { ...next, currentPlan: plan };
+        } else if (plan && liveRunId && next.activeRunId === liveRunId && !replayedPlans.has(c.id)) {
+          next = {
+            ...next,
+            currentPlan: plan,
+            messages: next.messages.map(m =>
+              m.role === "assistant" && m.runId === liveRunId ? withPlan(m, plan) : m
+            ),
+          };
         }
         // Keep valid existing pinned session models untouched; migrate stale/deleted ones cleanly!
         if (next.providerId && next.modelId) {
@@ -1896,7 +1929,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     // Restore the run at navigation time, then advance it once in IPC order.
     liveBlockIdsByRun.clear();
     attaching = false;
-    for (const event of [...events, ...incoming]) get().applyAgentEvent(event);
+    for (const event of replay) get().applyAgentEvent(event);
 
     // Step 2: Now trigger startup auto-resume cleanly after initial state is hydrated
     const autoRes = await agentDesktopBridge.triggerAutoResume();
@@ -3065,11 +3098,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               modelId: resolvedModel?.modelId ?? c.modelId,
               // Clear any already-completed plan from the previous turn when starting a new turn;
               // preserve only unfinished plans so the Agent can continue/update/replace/clear them.
-              currentPlan: c.currentPlan?.some(
-                (step) => step.status === "pending" || step.status === "in_progress"
-              )
-                ? c.currentPlan
-                : [],
+              currentPlan: hasUnresolvedPlan(c.currentPlan) ? c.currentPlan : [],
               messages: [...c.messages, userMsg, assistantMsg],
             }
           : c
@@ -3489,7 +3518,6 @@ export const useAppStore = create<AppState>((set, get) => ({
             const results = new Map(r.middleMessages.filter(m => m.role === "tool").map(m => [m.toolCallId, m]));
             const livePrefix = existing.messages[0].runId + "-tc-";
             const blocks = sanitizeFinishedBlocks(existing.messages[0].blocks.map(b => {
-              if (b.kind === "steps") return { ...b, steps: restored.plan };
               if (b.kind !== "tool_call" || b.status !== "running") return b;
               const callId = b.id.startsWith(livePrefix)
                 ? b.id.slice(livePrefix.length).replace(/^\d+-/, "")
@@ -3508,7 +3536,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 blocks.push(finalText);
               }
             }
-            next[r.id] = { ...restored, messages: [{ ...msg, blocks }] };
+            next[r.id] = { ...restored, messages: [withPlan({ ...msg, blocks }, restored.plan)] };
             continue;
           }
           if (existingHasContent || (r.status === "running" && r.updatedAt === existing.updatedAt)) continue;
@@ -3805,23 +3833,13 @@ export const useAppStore = create<AppState>((set, get) => ({
             };
             break;
 
-          case "steps_updated": {
-            const idx = msg.blocks.findIndex((b) => b.kind === "steps");
-            const nextBlocks: AssistantBlock[] =
-              event.steps.length === 0
-                ? msg.blocks.filter((b) => b.kind !== "steps")
-                : idx !== -1
-                  ? msg.blocks.map((b, i) =>
-                      i === idx ? { kind: "steps", id: b.id, steps: event.steps } : b
-                    )
-                  : [...msg.blocks, { kind: "steps", id: event.blockId, steps: event.steps }];
+          case "steps_updated":
             nextSub = {
               ...nextSub,
               plan: event.steps,
-              messages: [{ ...msg, blocks: nextBlocks }],
+              messages: [withPlan(msg, event.steps, event.blockId)],
             };
             break;
-          }
 
           case "tool_started":
             nextSub = {
@@ -4327,31 +4345,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             return {
               ...conv,
               currentPlan: event.steps,
-              messages:
-                event.steps.length === 0
-                  ? updateAssistant((msg) => ({
-                      ...msg,
-                      blocks: msg.blocks.filter((b) => b.kind !== "steps"),
-                    }))
-                  : updateAssistant((msg) => {
-                      const existingIdx = msg.blocks.findIndex((b) => b.kind === "steps");
-                      if (existingIdx !== -1) {
-                        const copy = [...msg.blocks];
-                        copy[existingIdx] = {
-                          kind: "steps",
-                          id: copy[existingIdx].id,
-                          steps: event.steps,
-                        };
-                        return { ...msg, blocks: copy };
-                      }
-                      return {
-                        ...msg,
-                        blocks: [
-                          ...msg.blocks,
-                          { kind: "steps", id: event.blockId, steps: event.steps },
-                        ],
-                      };
-                    }),
+              messages: updateAssistant(msg => withPlan(msg, event.steps, event.blockId)),
             };
 
           case "tool_started":
@@ -4627,9 +4621,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               status: "done",
               blocks: sanitizeFinishedBlocks(msg.blocks),
             });
-            const keepUnfinishedPlan = conv.currentPlan?.some(
-              (step) => step.status === "pending" || step.status === "in_progress"
-            );
+            const keepUnfinishedPlan = hasUnresolvedPlan(conv.currentPlan);
             return {
               ...conv,
               status: "idle" as const,

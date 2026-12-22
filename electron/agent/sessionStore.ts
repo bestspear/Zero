@@ -226,7 +226,8 @@ function normalizePlanSteps(raw: unknown): { steps: PlanStep[]; changed: boolean
     const rawStatus = obj.status as PlanStep["status"];
     const status: PlanStep["status"] = VALID_PLAN_STATUSES.has(rawStatus) ? rawStatus : "pending";
     if (id !== obj.id || status !== obj.status || title !== obj.title) changed = true;
-    steps.push({ id, title, status });
+    const anchor = typeof obj.anchor === "string" ? obj.anchor.trim() : "";
+    steps.push({ id, title, status, ...(anchor ? { anchor } : {}) });
   }
   return { steps, changed };
 }

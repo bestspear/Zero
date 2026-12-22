@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { DEFAULT_HARD_CONSTRAINTS, upgradePlanRule } from "../../shared/planning";
 import path from "node:path";
 import type { AgentConfig, ProviderConfig, ResolvedLlmConfig } from "./types";
 
@@ -9,16 +10,12 @@ import {
 } from "../../shared/compaction";
 
 export * from "../../shared/compaction";
-export const CURRENT_CONFIG_SCHEMA_VERSION = 2;
+export const CURRENT_CONFIG_SCHEMA_VERSION = 3;
 
 const LEGACY_RESTRICTIVE_CONSTRAINT =
   "所有文件读写与命令执行必须限定在当前项目工作区内，破坏性操作前必须明确确认。";
 
-export const DEFAULT_HARD_CONSTRAINTS: string[] = [
-  "始终围绕用户原始问题推进，不偏离目标，不编造未执行过的工具结果或文件内容。",
-  "优先复用已有上下文与最小必要的工具调用，保持输出简洁、结构清晰。",
-  "严格按当前执行计划逐步推进，步骤完成或范围变化时必须通过 plan 工具同步更新，禁止跳过未完成步骤直接结束。",
-];
+export { DEFAULT_HARD_CONSTRAINTS };
 
 export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   schemaVersion: CURRENT_CONFIG_SCHEMA_VERSION,
@@ -226,7 +223,8 @@ export class ConfigStore {
                 .map((s) => String(s).trim())
                 .filter((s) => Boolean(s) && s !== LEGACY_RESTRICTIVE_CONSTRAINT)
             : [];
-          return filtered.length > 0 ? filtered : [...DEFAULT_HARD_CONSTRAINTS];
+          if (!filtered.length) return [...DEFAULT_HARD_CONSTRAINTS];
+          return rawVersion < 3 ? filtered.map(upgradePlanRule) : filtered;
         })(),
       };
       if (needsMigrationPersist) {
