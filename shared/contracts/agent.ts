@@ -296,11 +296,16 @@ export interface ArtifactDocument {
   updatedAt: number;
 }
 
+export const CONVERSATION_TITLE_COLORS = ["red", "orange", "green", "teal", "blue", "violet", "pink"] as const;
+export type ConversationTitleColor = (typeof CONVERSATION_TITLE_COLORS)[number];
+
 export interface Conversation {
   id: string;
   projectId: string;
   title: string;
   titleIsCustom?: boolean;
+  /** Local sidebar preference. Omitted to follow the current theme's default text color. */
+  titleColor?: ConversationTitleColor;
   workspacePath: string;
   pinned: boolean;
   createdAt: number;

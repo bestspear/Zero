@@ -66,6 +66,57 @@ await withRelay(async ({ url, script, request }) => {
     await sidebar().getByText("复盘计划·A").click();
     await p.keyboard.press(shortcut + "+n");
     await rename("会话 A2");
+
+    const label = name => sidebar().getByText(name, { exact: true });
+    const color = name => label(name).evaluate(async el => {
+      const row = el.closest("[data-conversation-id]");
+      await Promise.allSettled(row.getAnimations().map(a => a.finished));
+      return getComputedStyle(el).color;
+    });
+    const swatch = name => p.getByRole("group", { name: /^(字体颜色|Font color)$/ })
+      .getByRole("menuitemradio", { name, exact: true });
+    const choose = async (name, shade) => {
+      await label(name).click({ button: "right" });
+      await swatch(shade).click();
+      await p.getByRole("menu").waitFor({ state: "hidden" });
+    };
+    await title().hover();
+    const activeDefault = await color("会话 A2");
+    const inactiveDefault = await color("会话 B");
+    await choose("复盘计划·A", "蓝色");
+    await title().hover();
+    const blue = await color("复盘计划·A");
+    assert.notEqual(blue, inactiveDefault);
+    assert.equal(await title().innerText(), "会话 A2");
+    assert.equal(await color("会话 A2"), activeDefault);
+    assert.equal(await color("会话 B"), inactiveDefault);
+    await label("复盘计划·A").hover();
+    assert.equal(await color("复盘计划·A"), blue);
+    await choose("会话 B", "橙色");
+    await label("会话 A2").click({ button: "right" });
+    assert.equal(await swatch("默认").getAttribute("aria-checked"), "true");
+    await swatch("橙色").press("ArrowRight");
+    assert.ok(await swatch("绿色").evaluate(el => el === document.activeElement));
+    await p.keyboard.press("Enter");
+    await p.getByRole("menu").waitFor({ state: "hidden" });
+    const green = await color("会话 A2");
+    assert.notEqual(green, activeDefault);
+    assert.equal(new Set([blue, green, await color("会话 B")]).size, 3);
+    const capture = async theme => {
+      if (!process.env.ZERO_COLOR_SHOTS) return;
+      await sidebar().locator("[data-conversation-id]").last().press("Shift+F10");
+      await p.getByRole("group", { name: "字体颜色" }).waitFor();
+      await p.screenshot({ path: join(process.env.ZERO_COLOR_SHOTS, theme + ".png"), scale: "css", animations: "disabled" });
+      await p.keyboard.press("Escape");
+    };
+    await capture("dark");
+    await p.getByTitle("切换浅色主题").click();
+    await p.locator("html:not(.dark)").waitFor();
+    assert.notEqual(await color("复盘计划·A"), blue);
+    assert.notEqual(await color("复盘计划·A"), await color("会话 B"));
+    await capture("light");
+    await p.getByTitle("切换深色主题").click();
+    await p.locator("html.dark").waitFor();
     await p.getByTitle("Switch to English").click();
     const row = sidebar().getByRole("group", { name: /^会话 A2/ });
     const inactiveRow = sidebar().getByRole("group", { name: "复盘计划·A", exact: true });
@@ -82,6 +133,8 @@ await withRelay(async ({ url, script, request }) => {
     await sidebar().getByText("Pinned", { exact: true }).waitFor();
     await inactiveRow.press("Shift+F10");
     await action("Unpin").waitFor();
+    assert.equal(await swatch("Blue").getAttribute("aria-checked"), "true");
+    assert.equal(await color("复盘计划·A"), blue);
     await p.keyboard.press("ArrowDown");
     assert.ok(await action("Unpin").evaluate(button => button === document.activeElement));
     await p.keyboard.press("Escape");
@@ -106,9 +159,11 @@ await withRelay(async ({ url, script, request }) => {
     await edit.fill("会话 A2 · revised");
     await edit.press("Enter");
     await row.getByText("会话 A2 · revised", { exact: true }).waitFor();
+    assert.equal(await color("会话 A2 · revised"), green);
     console.log("PASS conversation menu targets inactive and pinned chats, supports keyboard and preserves native editing");
     const removeChat = async () => {
       await row.hover();
+      assert.equal(await color("会话 A2 · revised"), green);
       assert.equal(await row.getByTitle("Delete", { exact: true }).count(), 0);
       assert.equal(await row.getByRole("button", { name: "Delete", exact: true }).count(), 0);
       await row.click({ button: "right" });
@@ -122,6 +177,7 @@ await withRelay(async ({ url, script, request }) => {
     await p.getByTitle("切换为简体中文").click();
     assert.equal(await title().innerText(), "复盘计划·A");
     assert.equal(await draft(p).inputValue(), "A only");
+    assert.equal(await color("复盘计划·A"), blue);
     console.log("PASS cancel keeps a chat and confirmed deletion stays in the same project");
 
     await sidebar().getByText("会话 B").click();
@@ -130,6 +186,10 @@ await withRelay(async ({ url, script, request }) => {
     const stream = await request(2);
     await topStop(p).waitFor();
     await send(p, "留在队列中");
+    await p.getByText("排队待发 (1)").waitFor();
+    await choose("会话 B", "紫色");
+    await topStop(p).waitFor();
+    assert.equal(stream.closed, false);
     await p.getByText("排队待发 (1)").waitFor();
     const removeProject = async () => {
       await sidebar().getByText("项目 B").hover();
@@ -150,6 +210,10 @@ await withRelay(async ({ url, script, request }) => {
     await sidebar().getByText("复盘计划·A").click();
     assert.equal(await draft(p).inputValue(), "A only");
     console.log("PASS project removal explains data loss, cancellation preserves queue, confirmation stops work and retains files");
+    assert.equal(await color("复盘计划·A"), blue);
+    await choose("复盘计划·A", "默认");
+    await eventually(async () => (await color("复盘计划·A")) === activeDefault, "default title color not restored");
+    console.log("PASS sidebar colors stay per conversation across pin, rename, selection, theme and restart, and reset to default");
   });
 });
 
@@ -193,6 +257,7 @@ await withRelay(async ({ url, script, received }) => {
     await p.addInitScript(() => {
       const key = "zero.workspaceState.v2";
       const data = JSON.parse(localStorage.getItem(key));
+      data.conversations.find(c => c.id === data.activeConversationId).titleColor = "invalid-color";
       data.projects.push({ id: "broken", name: "legacy", path: 42 });
       data.conversations.push({ id: "broken-chat", projectId: "broken", workspacePath: {} });
       localStorage.setItem(key, JSON.stringify(data));
@@ -200,6 +265,9 @@ await withRelay(async ({ url, script, received }) => {
     await p.reload();
     await p.getByText("resume-folder").waitFor();
     assert.equal(await p.getByTitle("点击重命名").innerText(), "从旧目录运行");
+    await p.locator("aside").first().getByText("从旧目录运行", { exact: true }).click({ button: "right" });
+    assert.equal(await p.getByRole("menuitemradio", { name: "默认" }).getAttribute("aria-checked"), "true");
+    await p.keyboard.press("Escape");
     console.log("PASS malformed legacy workspace paths do not discard other projects or conversation history");
   });
 });

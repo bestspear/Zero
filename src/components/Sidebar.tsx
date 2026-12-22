@@ -18,7 +18,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { ConversationMenu, type ConversationMenuAnchor } from "./ConversationMenu";
+import { ConversationMenu, titleColorClasses, type ConversationMenuAnchor } from "./ConversationMenu";
 import type { Messages } from "../i18n/translations";
 import { isMacDesktop } from "../services/desktopBridge";
 import { backgroundActivity } from "../store/conversationActivity";
@@ -89,6 +89,7 @@ export const Sidebar: React.FC = () => {
   const forkConversation = useAppStore((s) => s.forkConversation);
   const selectConversation = useAppStore((s) => s.selectConversation);
   const renameConversation = useAppStore((s) => s.renameConversation);
+  const setConversationTitleColor = useAppStore((s) => s.setConversationTitleColor);
   const togglePinConversation = useAppStore((s) => s.togglePinConversation);
   const deleteConversation = useAppStore((s) => s.deleteConversation);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
@@ -253,7 +254,9 @@ export const Sidebar: React.FC = () => {
           />
         ) : (
           <>
-            <span className="min-w-0 flex-1 truncate">{conv.title}</span>
+            <span className={`min-w-0 flex-1 truncate ${conv.titleColor ? titleColorClasses[conv.titleColor] : ""}`}>
+              {conv.title}
+            </span>
             <span className="shrink-0 text-[11px] text-[var(--text-muted)] group-hover:hidden">
               {formatRelative(getConversationUserOrderTime(conv), t)}
             </span>
@@ -480,6 +483,8 @@ export const Sidebar: React.FC = () => {
         <ConversationMenu
           anchor={menu}
           pinned={menuTarget.pinned}
+          titleColor={menuTarget.titleColor}
+          onTitleColor={color => setConversationTitleColor(menuTarget.id, color)}
           forking={forking}
           dismiss={dismissMenu}
           onFork={() => void createBranch(menuTarget.id)}

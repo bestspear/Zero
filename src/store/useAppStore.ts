@@ -1,4 +1,5 @@
 import { hasUnresolvedPlan } from "../../shared/planning";
+import { CONVERSATION_TITLE_COLORS } from "../../shared/contracts/agent";
 import { computeCompactionTriggerTokens, MAX_CONTEXT_WINDOW_TOKENS } from "../../shared/compaction";
 import { create } from "zustand";
 import { branchTitle, forkTimeline, replyArtifactId } from "./conversationFork";
@@ -27,6 +28,7 @@ import type {
   ConfiguredModel,
   ContextBreakdown,
   Conversation,
+  ConversationTitleColor,
   CoreToolInfo,
   DiffPayload,
   FetchModelsResult,
@@ -1073,6 +1075,7 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
               : TRANSLATIONS[locale].store.newConversationTitle,
           titleIsCustom: c.titleIsCustom === true || (cleanMessages.length === 0 && Boolean(c.title) &&
             !Object.values(TRANSLATIONS).some(t => t.store.newConversationTitle === c.title)),
+          titleColor: CONVERSATION_TITLE_COLORS.find(color => color === c.titleColor),
           workspacePath,
           pinned: Boolean(c.pinned),
           createdAt: safeCreatedAt,
@@ -1448,6 +1451,7 @@ interface AppState {
   forkConversation: (id: string) => Promise<string>;
   selectConversation: (id: string) => void;
   renameConversation: (id: string, title: string) => void;
+  setConversationTitleColor: (id: string, color: ConversationTitleColor | undefined) => void;
   togglePinConversation: (id: string) => void;
   deleteConversation: (id: string) => void;
 
@@ -2743,6 +2747,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (typeof window !== "undefined" && get().conversations.find(c => c.id === id)?.messages.length) {
       void window.zeroDesktop?.agent.renameSession?.(id, clean);
     }
+  },
+
+  setConversationTitleColor: (id, titleColor) => {
+    if (titleColor !== undefined && !CONVERSATION_TITLE_COLORS.includes(titleColor)) return;
+    set((s) => ({
+      conversations: s.conversations.map((c) =>
+        c.id === id ? { ...c, titleColor } : c
+      ),
+    }));
   },
 
   togglePinConversation: (id) => {

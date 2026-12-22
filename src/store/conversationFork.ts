@@ -24,7 +24,7 @@ export function forkTimeline(
 ) {
   const branch: Conversation = {
     ...structuredClone(source),
-    id, title, titleIsCustom: true, pinned: false,
+    id, title, titleIsCustom: true, titleColor: undefined, pinned: false,
     workspacePath: snapshot.workspacePath,
     createdAt: snapshot.createdAt, updatedAt: snapshot.createdAt, lastUserInputAt: snapshot.createdAt,
     status: "idle", liveFocus: undefined, liveRetry: undefined, activeRunId: undefined,

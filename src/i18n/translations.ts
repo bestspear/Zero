@@ -1,3 +1,5 @@
+import type { ConversationTitleColor } from "../types/agent";
+
 export type Locale = "zh-CN" | "en-US";
 
 export interface Messages {
@@ -31,6 +33,8 @@ export interface Messages {
     unpin: string;
     pin: string;
     rename: string;
+    fontColor: string;
+    titleColors: Record<ConversationTitleColor | "default", string>;
     delete: string;
     settings: string;
     switchToLight: string;
@@ -330,6 +334,11 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
       unpin: "取消置顶",
       pin: "置顶",
       rename: "重命名",
+      fontColor: "字体颜色",
+      titleColors: {
+        default: "默认", red: "红色", orange: "橙色", green: "绿色", teal: "青色",
+        blue: "蓝色", violet: "紫色", pink: "粉色",
+      },
       delete: "删除",
       settings: "设置",
       switchToLight: "切换浅色主题",
@@ -667,6 +676,11 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
       unpin: "Unpin",
       pin: "Pin",
       rename: "Rename",
+      fontColor: "Font color",
+      titleColors: {
+        default: "Default", red: "Red", orange: "Orange", green: "Green", teal: "Teal",
+        blue: "Blue", violet: "Purple", pink: "Pink",
+      },
       delete: "Delete",
       settings: "Settings",
       switchToLight: "Switch to Light mode",
