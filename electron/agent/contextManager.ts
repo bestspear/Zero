@@ -102,9 +102,13 @@ function formatPlan(
     return [...lines, "Work within the assigned scope. Report relevant new evidence and any blocker to the caller."].join("\n");
   }
   if (!lines.length) {
-    lines.push(mode === "planning"
-      ? 'Planning mode is ON. For multi-step work, call plan with action "set" on your first step. Simple answers need no plan.'
-      : 'For multi-step work use plan with action "set". Leave it empty for a simple answer.');
+    lines.push(
+      mode === "planning"
+        ? 'Planning mode is ON. For multi-step work, call plan({ action: "set", steps: [...] }) on your FIRST step (before or alongside exploration) and separate independent workstreams for parallel subagents. Simple 1-step answers need no plan.'
+        : mode === "fast"
+          ? 'For multi-step work use plan with action "set". Leave it empty for a simple answer.'
+          : 'For any multi-step task (2+ steps), call plan({ action: "set", steps: [...] }) on your first or second step so goals stay pinned and independent branches can be delegated to parallel subagents. Leave empty ONLY for a simple 1-step answer.'
+    );
     if (opts.previousUnfinished?.length && !opts.iter) {
       lines.push("Reuse prior work only where relevant: " + opts.previousUnfinished.map(s => s.id + ": " + s.title).join(" | "));
     }

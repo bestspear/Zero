@@ -1980,7 +1980,7 @@ export class McpManager {
     const tokens = (params.query || "")
       .trim()
       .toLowerCase()
-      .split(/\s+/)
+      .split(/[\s,;|/]+/)
       .filter(Boolean);
     const limit = Math.min(100, Math.max(1, Math.floor(params.limit ?? 40)));
 
@@ -2018,13 +2018,30 @@ export class McpManager {
       const dom = normalizeMcpDomain(s.domain);
       try {
         const conn = await this.ensureConnected(s.id, params.signal);
-        const matched =
-          tokens.length === 0
-            ? conn.tools
-            : conn.tools.filter((t) => {
-                const hay = `${t.name} ${t.description}`.toLowerCase();
-                return tokens.every((tok) => hay.includes(tok));
-              });
+        let matched = conn.tools;
+        if (tokens.length > 0) {
+          // Rank full-AND matches highest, then partial multi-keyword matches by hit count & tool-name weight
+          // so exploratory queries like "search immediates field access write" never return 0/130 tools.
+          const scored: Array<{ tool: (typeof conn.tools)[number]; score: number }> = [];
+          for (const t of conn.tools) {
+            const nameLow = t.name.toLowerCase();
+            const hay = `${nameLow} ${(t.description || "").toLowerCase()}`;
+            let hits = 0;
+            let nameHits = 0;
+            for (const tok of tokens) {
+              if (hay.includes(tok)) {
+                hits += 1;
+                if (nameLow.includes(tok)) nameHits += 1;
+              }
+            }
+            if (hits > 0) {
+              const allMatchBonus = hits === tokens.length ? 1000 : 0;
+              scored.push({ tool: t, score: allMatchBonus + hits * 10 + nameHits * 5 });
+            }
+          }
+          scored.sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
+          matched = scored.map((entry) => entry.tool);
+        }
         const sliced = matched.slice(0, limit).map((t) => ({
           name: t.name,
           summary: summarizeToolBriefly(t),

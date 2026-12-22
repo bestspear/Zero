@@ -1853,11 +1853,33 @@ test("primary receives coordinator delegation guidance and one-shot Delegation C
   const body0 = JSON.stringify(requests[0].body.messages);
   assert.match(body0, /Multi-Agent Delegation/);
   assert.match(body0, /Act as coordinator/);
-  // Fires once on the 5th LLM call (after 4 completed tool rounds with >=2 unresolved steps and 0 subagents)
+  // Fires on the 5th LLM call (after 4 completed tool rounds with >=2 unresolved steps and 0 subagents)
+  // and lists the open plan steps directly inside [Delegation Check]
   const checkMatches = requests.filter((r) => JSON.stringify(r.body.messages).includes("[Delegation Check]"));
   assert.equal(checkMatches.length, 1);
-  assert.equal(JSON.stringify(requests[4].body.messages).includes("[Delegation Check]"), true);
+  const req4Str = JSON.stringify(requests[4].body.messages);
+  assert.equal(req4Str.includes("[Delegation Check]"), true);
+  assert.match(req4Str, /Audit module A/);
+  assert.match(req4Str, /Audit module B/);
   assert.equal(JSON.stringify(requests[5].body.messages).includes("[Delegation Check]"), false);
+});
+
+test("auto mode issues repeated Plan Required reminders at rounds 2 and 5 when plan stays empty", async (t) => {
+  const { run, requests } = await setup(t, [
+    calls(["computer", { action: "info" }]),
+    calls(["computer", { action: "info" }]),
+    calls(["computer", { action: "info" }]),
+    calls(["computer", { action: "info" }]),
+    calls(["computer", { action: "info" }]),
+    calls(["computer", { action: "info" }]),
+    textReply("done without plan"),
+  ]);
+  await run();
+  // Round 2 -> requests[2]; Round 5 -> requests[5]
+  assert.equal(JSON.stringify(requests[1].body.messages).includes("[Plan Required]"), false);
+  assert.equal(JSON.stringify(requests[2].body.messages).includes("[Plan Required]"), true);
+  assert.equal(JSON.stringify(requests[3].body.messages).includes("[Plan Required]"), false);
+  assert.equal(JSON.stringify(requests[5].body.messages).includes("[Plan Required]"), true);
 });
 
 test("subagent allowedTools + mcpServers auto-retains mcp tool, maps legacy mcp__server__tool entries, and enforces parent privilege monotonicity", async (t) => {

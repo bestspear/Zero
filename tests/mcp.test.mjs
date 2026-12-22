@@ -583,6 +583,17 @@ test("3-layer progressive MCP keeps Token-0 schemas static (~0 MCP schema bloat)
   assert.equal(l2Parsed[0].tools[0].name, "disasm_function");
   assert.equal("inputSchema" in l2Parsed[0].tools[0], false);
 
+  // Layer 2 exploratory multi-keyword query ranks partial matches instead of returning 0 tools
+  const l2MultiKw = await mcpTool.execute(
+    { action: "list_tools", server: "oploom", query: "disasm nonexistent_token field write" },
+    toolCtx,
+    () => {}
+  );
+  assert.equal(l2MultiKw.ok, true);
+  const l2MultiParsed = JSON.parse(l2MultiKw.output);
+  assert.ok(l2MultiParsed[0].matchedTools >= 1, "exploratory multi-keyword query must rank partial matches");
+  assert.equal(l2MultiParsed[0].tools[0].name, "disasm_function");
+
   // Layer 3: describe_tool loads ONLY requested schemas + suggestions for typos
   const l3Res = await mcpTool.execute(
     { action: "describe_tool", server: "oploom", tools: ["disasm_function", "xref"] },

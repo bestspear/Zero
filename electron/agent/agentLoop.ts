@@ -1938,8 +1938,8 @@ export class AgentLoopEngine {
     let emptyReplyRetries = 0;
     let lastCompactionIter = -10;
     let toolRoundsThisTurn = 0;
-    let planReminderSent = false;
-    let delegationReminderSent = false;
+    let planRemindersSent = 0;
+    let delegationRemindersSent = 0;
     let activePlanContinuityMode: "new_turn" | "interjection" | undefined =
       initialPlanContinuityMode;
     let activeInterjectionCue: string | null = null;
@@ -2071,8 +2071,8 @@ export class AgentLoopEngine {
       consecutivePlanNudges = 0;
       planReviewFocus = undefined;
       toolRoundsThisTurn = 0;
-      planReminderSent = false;
-      delegationReminderSent = false;
+      planRemindersSent = 0;
+      delegationRemindersSent = 0;
       emptyReplyRetries = 0;
       lastAssistantText = "";
       activePlanContinuityMode = "interjection";
@@ -2155,38 +2155,55 @@ export class AgentLoopEngine {
         loopPromptParts.push(activeInterjectionCue);
       }
       const stepMode = session.lastRunConfig?.mode ?? mode;
-      const planTriggerRounds = stepMode === "planning" ? 2 : stepMode === "auto" ? 4 : Infinity;
-      const unresolvedPlanCount = session.currentPlan.filter(
+      const planReminderSchedule =
+        stepMode === "planning" ? [1, 3, 6] : stepMode === "auto" ? [2, 5, 9] : [];
+      const nextPlanReminderRound =
+        planRemindersSent < planReminderSchedule.length
+          ? planReminderSchedule[planRemindersSent]
+          : Infinity;
+      const unresolvedSteps = session.currentPlan.filter(
         (s) => s.status === "pending" || s.status === "in_progress"
-      ).length;
+      );
       const canSpawnSubagent =
         session.role === "primary" &&
         (!session.pinnedOverrides?.allowedTools ||
           session.pinnedOverrides.allowedTools.includes("subagent"));
+      const delegationReminderSchedule = [4, 10];
+      const nextDelegationReminderRound =
+        delegationRemindersSent < delegationReminderSchedule.length
+          ? delegationReminderSchedule[delegationRemindersSent]
+          : Infinity;
       if (
         session.role === "primary" &&
-        !planReminderSent &&
         session.currentPlan.length === 0 &&
-        toolRoundsThisTurn >= planTriggerRounds
+        toolRoundsThisTurn >= nextPlanReminderRound &&
+        (!session.pinnedOverrides?.allowedTools || session.pinnedOverrides.allowedTools.includes("plan"))
       ) {
-        planReminderSent = true;
+        planRemindersSent += 1;
         loopPromptParts.push(
-          '[Plan Reminder] You are now in a multi-step investigation/execution on this turn without an active plan. ' +
-            'If more work remains, call `plan({ action: "set", steps: [...] })` (3-6 concise steps, marking the active step `in_progress`) alongside your next tool call so goals stay pinned across compaction and restarts. ' +
-            "Skip `plan` only if you are ready to give the final answer right now."
+          `[Plan Required] You are ${toolRoundsThisTurn} tool round(s) into a multi-step task with NO active plan. ` +
+            'Call `plan({ action: "set", steps: [...] })` (3-6 concrete steps, marking the active step `in_progress`) in THIS turn alongside your tool calls — do not postpone it. ' +
+            'Separate independent targets/modules into distinct steps so you can fan them out via parallel `subagent(action="spawn", blocking=false)`.'
         );
       } else if (
         canSpawnSubagent &&
-        !delegationReminderSent &&
         loopPromptParts.length === 0 &&
-        toolRoundsThisTurn >= 4 &&
-        unresolvedPlanCount >= 2 &&
+        toolRoundsThisTurn >= nextDelegationReminderRound &&
+        (unresolvedSteps.length >= 2 || toolRoundsThisTurn >= 5) &&
         this.taskManager.listTasks(session.id, "subagent").length === 0
       ) {
-        delegationReminderSent = true;
+        delegationRemindersSent += 1;
+        const openStepSummary =
+          unresolvedSteps.length > 0
+            ? ` Open plan steps: ${unresolvedSteps
+                .slice(0, 5)
+                .map((s) => `${s.id} [${s.status}]: ${s.title.slice(0, 60)}`)
+                .join("; ")}.`
+            : "";
         loopPromptParts.push(
-          '[Delegation Check] Multiple plan steps remain unresolved while running single-threaded in the main context. ' +
-            'If >=2 remaining targets/modules are independent (or involve heavy logs/decompilation/reads), fan them out in parallel via `subagent(action="spawn", title, task, blocking=false)` to isolate context and finish faster; otherwise continue directly.'
+          `[Delegation Check] You have run ${toolRoundsThisTurn} tool rounds single-threaded in the main context with 0 subagents spawned.${openStepSummary} ` +
+            'Stop grinding independent workstreams serially here: fan out >=2 independent targets/candidates/audits in parallel via `subagent(action="spawn", title, task, blocking=false)` in THIS turn (omit override params to inherit tools/MCP), and keep this main session for one branch + synthesis. ' +
+            "Skip spawning ONLY if every remaining action strictly depends sequentially on the current step's output."
         );
       } else if (iter > 0 && loopPromptParts.length === 0) {
         loopPromptParts.push(
