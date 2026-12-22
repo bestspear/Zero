@@ -4,7 +4,7 @@ import { computeCompactionTriggerTokens, MAX_CONTEXT_WINDOW_TOKENS } from "../..
 import { create } from "zustand";
 import { branchTitle, forkTimeline, replyArtifactId } from "./conversationFork";
 import { resolveRootConversationId } from "./conversationActivity";
-import { callbackBlock, compactFailureOutput, hasCallback } from "./subagentOutcomes";
+import { callbackBlock, compactFailureOutput, hasCallback, normalizeCallbackTiming } from "./subagentOutcomes";
 import { changeComposer, composerFor, restoreInputs, restorePrompt, setQueueHold, type ComposerInput } from "./conversationInput";
 import { TRANSLATIONS, type Locale, type Messages } from "../i18n/translations";
 import { ElectronAgentRuntime } from "../runtime/ElectronAgentRuntime";
@@ -301,7 +301,7 @@ function sanitizePersistedBlocks(raw: unknown, msgId: string): AssistantBlock[] 
           obj.status === "success" || obj.status === "error" || obj.status === "cancelled" || obj.status === "snapshot"
             ? obj.status
             : "error";
-        out.push({
+        out.push(normalizeCallbackTiming({
           kind: "tool_call",
           id,
           name: typeof obj.name === "string" && obj.name ? obj.name : "tool",
@@ -329,7 +329,7 @@ function sanitizePersistedBlocks(raw: unknown, msgId: string): AssistantBlock[] 
           ...(typeof obj.startedAt === "number" ? { startedAt: obj.startedAt } : {}),
           ...(typeof obj.durationMs === "number" ? { durationMs: obj.durationMs } : {}),
           ...(obj.diff && typeof obj.diff === "object" ? { diff: obj.diff as DiffPayload } : {}),
-        });
+        }));
         break;
       }
       case "approval":

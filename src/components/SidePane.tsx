@@ -30,6 +30,7 @@ import {
   X,
 } from "lucide-react";
 import { parseFilePathRef } from "../utils/filePathDetector";
+import { formatSubagentDuration, formatTaskDuration } from "../utils/taskDuration";
 import { usePreviewSearch } from "../store/usePreviewSearch";
 import { browserBridge } from "../services/desktopBridge";
 import {
@@ -65,13 +66,6 @@ const TAB_ICONS: Record<SidePaneTab, React.FC<{ className?: string }>> = {
   artifacts: Package,
   trace: Activity,
 };
-
-function formatSubElapsed(startMs: number, endMs: number): string {
-  const sec = Math.max(0, Math.floor((endMs - startMs) / 1000));
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return m > 0 ? `${m}:${String(s).padStart(2, "0")}` : `${sec}s`;
-}
 
 /**
  * Converts vertical mouse wheel scrolling into smooth horizontal scrolling
@@ -260,7 +254,6 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
         {subagents.map((sub) => {
           const selected = sub.id === activeSub?.id;
           const sm = statusMeta(sub);
-          const endTime = sub.status === "running" ? nowTick : sub.updatedAt;
           return (
             <button
               key={sub.id}
@@ -275,7 +268,7 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
               <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${sm.dot}`} />
               <span className="truncate">{sub.title}</span>
               <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-                {formatSubElapsed(sub.startedAt, endTime)}
+                {formatSubagentDuration(sub, nowTick)}
               </span>
             </button>
           );
@@ -826,7 +819,7 @@ const CommandsTab: React.FC = () => {
                   </span>
                   <span className="truncate font-mono">{task.label}</span>
                   <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-                    {formatSubElapsed(task.startedAt, nowTick)}
+                    {formatTaskDuration(nowTick - task.startedAt, "live")}
                   </span>
                 </button>
               );
@@ -869,7 +862,7 @@ const CommandsTab: React.FC = () => {
                       : "Running Command"}
                 </span>
                 <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-400">
-                  {formatSubElapsed(selectedTask.startedAt, nowTick)}
+                  {formatTaskDuration(nowTick - selectedTask.startedAt, "live")}
                 </span>
               </div>
               <button
@@ -982,11 +975,7 @@ const CommandsTab: React.FC = () => {
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] text-[var(--text-muted)]">
                         {typeof blk.durationMs === "number" && (
-                          <span>
-                            {blk.durationMs >= 1000
-                              ? `${(blk.durationMs / 1000).toFixed(1)}s`
-                              : `${blk.durationMs}ms`}
-                          </span>
+                          <span>{formatTaskDuration(blk.durationMs)}</span>
                         )}
                         {open ? (
                           <ChevronDown className="h-3 w-3" />
@@ -1431,7 +1420,7 @@ const LauncherTabView: React.FC = () => {
         label: tk.label,
         kind: tk.kind === "mcp" ? "mcp" : "command",
         running: true,
-        elapsed: formatSubElapsed(tk.startedAt, nowTick),
+        elapsed: formatTaskDuration(nowTick - tk.startedAt, "live"),
       });
     }
 
@@ -1446,12 +1435,7 @@ const LauncherTabView: React.FC = () => {
         label,
         kind: blk.category === "mcp" ? "mcp" : "command",
         running: false,
-        elapsed:
-          typeof blk.durationMs === "number"
-            ? blk.durationMs >= 1000
-              ? `${(blk.durationMs / 1000).toFixed(1)}s`
-              : `${blk.durationMs}ms`
-            : "",
+        elapsed: typeof blk.durationMs === "number" ? formatTaskDuration(blk.durationMs) : "",
       });
     }
 
@@ -1672,7 +1656,7 @@ const LauncherTabView: React.FC = () => {
                       <span className="truncate">{sub.title}</span>
                     </span>
                     <span className="shrink-0 font-mono text-[11px] text-[var(--text-muted)]">
-                      {formatSubElapsed(sub.startedAt, isRun ? nowTick : sub.updatedAt)}
+                      {formatSubagentDuration(sub, nowTick)}
                     </span>
                   </button>
                 );

@@ -16,13 +16,7 @@ import {
 import { SessionArtifactCard } from "./SessionFiles";
 import type { useSessionFiles } from "../store/useSessionFiles";
 import { useAppStore } from "../store/useAppStore";
-
-function formatElapsedCompact(startMs: number, endMs: number): string {
-  const sec = Math.max(0, Math.floor((endMs - startMs) / 1000));
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return m > 0 ? `${m}:${String(s).padStart(2, "0")}` : `${sec}s`;
-}
+import { formatSubagentDuration, formatTaskDuration } from "../utils/taskDuration";
 
 function baseName(filePath: string): string {
   const parts = filePath.split("/").filter(Boolean);
@@ -205,7 +199,7 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
                           {task.label}
                         </span>
                         <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-                          {formatElapsedCompact(task.startedAt, nowTick)}
+                          {formatTaskDuration(nowTick - task.startedAt, "live")}
                         </span>
                       </button>
                       <button
@@ -301,7 +295,7 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
                             )}
                           </span>
                           <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-                            {formatElapsedCompact(sub.startedAt, isRun ? nowTick : sub.updatedAt)}
+                            {formatSubagentDuration(sub, nowTick)}
                           </span>
                         </button>
                         {isRun && (

@@ -14,6 +14,8 @@ await build({
     resolveDir: process.cwd(),
     contents: `
       export * from "./src/store/conversationActivity";
+      export { formatTaskDuration } from "./src/utils/taskDuration";
+      export { callbackBlock, normalizeCallbackTiming } from "./src/store/subagentOutcomes";
       export { buildTurnNavItems } from "./src/components/TurnNavigator";
       import { createElement } from "react";
       import { renderToStaticMarkup } from "react-dom/server";
@@ -45,8 +47,44 @@ await build({
   define: { "process.env.NODE_ENV": '"production"' },
   outfile,
 });
-const { render, buildTurnNavItems, conversationSubagents, commandHistory, resolveRootConversationId } =
-  createRequire(import.meta.url)(outfile);
+const {
+  render, buildTurnNavItems, conversationSubagents, commandHistory, resolveRootConversationId,
+  formatTaskDuration, callbackBlock, normalizeCallbackTiming,
+} = createRequire(import.meta.url)(outfile);
+
+test("tool durations roll over to minutes and hours while short commands keep millisecond precision", () => {
+  for (const [ms, expected] of [
+    [10, "10ms"], [999, "999ms"], [1000, "1.0s"], [30_100, "30.1s"],
+    [59_900, "59.9s"], [59_999, "1m"], [60_000, "1m"], [692_036, "11m 32s"],
+    [3_599_999, "59m 59s"], [3_600_000, "1h"], [3_723_456, "1h 2m 3s"], [90_000_000, "25h"],
+  ]) assert.equal(formatTaskDuration(ms), expected);
+  assert.equal(formatTaskDuration(10, "subagent"), "<0.1s");
+  assert.equal(formatTaskDuration(412, "subagent"), "0.4s");
+  assert.equal(formatTaskDuration(3_723_456, "live"), "1h 2m 3s");
+  assert.equal(formatTaskDuration(-100, "live"), "0s");
+});
+
+test("callback titles and timings stay separate for live, saved and truncated results", () => {
+  const summary = "子 Agent「样本 (20ms)」已完成";
+  const cb = {
+    id: "a", kind: "subagent", status: "completed", summary: summary + " (692036ms)",
+    payload: { durationMs: 692_036 },
+  };
+  const block = callbackBlock(cb);
+  assert.equal(block.summary, summary);
+  assert.equal(block.durationMs, 692_036);
+  assert.deepEqual(JSON.parse(block.output), cb.payload);
+  assert.equal(callbackBlock({ ...cb, summary }).durationMs, 692_036);
+  for (const name of ["subagent_callback", "exec_callback", "mcp_callback"]) {
+    const old = { name, summary: cb.summary, status: "success", output: "..." };
+    const restored = normalizeCallbackTiming(old);
+    assert.equal(restored.summary, summary);
+    assert.equal(restored.durationMs, 692_036);
+    assert.deepEqual(normalizeCallbackTiming(restored), restored);
+  }
+  const command = { name: "exec", summary: cb.summary, status: "success" };
+  assert.equal(normalizeCallbackTiming(command), command);
+});
 
 function sub(id, parentConversationId, startedAt, status = "running") {
   return {
@@ -129,6 +167,16 @@ test("activity card exposes each active nested command and does not reorder live
     );
   }
   assert.equal(resolveRootConversationId("loop", { loop: sub("loop", "loop", 1) }), "");
+});
+
+test("the sidebar and subagent details show the same completed duration", () => {
+  const worker = { ...sub("worker", "one", 1, "completed"), updatedAt: 3_723_457 };
+  const view = { ...state, subagentsById: { worker } };
+  assert.match(render("RightActivityCard", view), /1h 2m 3s/);
+  assert.match(render("SidePane", {
+    ...view, sidePaneOpen: true, activeSidePaneTabId: "tab",
+    sidePaneTabs: [{ id: "tab", kind: "subagents", subagentId: worker.id }],
+  }), /1h 2m 3s/);
 });
 
 test("failed subagents keep their reason in the detail pane and out of the activity card", () => {

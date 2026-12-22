@@ -110,5 +110,28 @@ await withRelay(async ({ url, script, request }) => {
     await thinking.click();
     await turn.getByText(reasoning).waitFor();
     console.log("PASS finished reasoning collapses by default and remains available on request");
+
+    // Old clients stored the elapsed time inside the callback title, even when
+    // the raw output was too large to keep. Replay one in the narrow layout.
+    await page.addInitScript(() => {
+      const key = "zero.workspaceState.v2";
+      const workspace = JSON.parse(localStorage.getItem(key));
+      const current = workspace.conversations.find(c => c.id === workspace.activeConversationId);
+      current.messages.at(-1).blocks.push({
+        kind: "tool_call", name: "subagent_callback", id: "old-callback", category: "mcp",
+        status: "success", summary: "子 Agent「核对数据」已完成 (692036ms)",
+        input: { status: "completed", label: "核对数据" }, output: "...",
+      });
+      localStorage.setItem(key, JSON.stringify(workspace));
+    });
+    await page.reload();
+    const callback = history.locator('[data-tool="subagent_callback"]');
+    const title = callback.getByText("子 Agent「核对数据」已完成", { exact: true });
+    const time = callback.getByText("11m 32s", { exact: true });
+    await time.waitFor();
+    assert.doesNotMatch(await callback.innerText(), /692036ms/);
+    assert.ok((await time.boundingBox()).x > (await title.boundingBox()).x);
+    await capture("restored-duration");
+    console.log("PASS a legacy callback restores its duration to the right of its title");
   });
 });

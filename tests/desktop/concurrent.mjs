@@ -108,6 +108,10 @@ await withRelay(async ({ url, received, request, script }) => {
       await draft(p).fill("private-draft");
       a.finish("FIRST_FINDING");
       await callbacks(["Alpha"]);
+      const completed = chat.locator('[data-tool="subagent_callback"]').first();
+      await completed.getByText("子 Agent「Alpha」已完成", { exact: true }).waitFor();
+      await completed.getByText(/^(?:<0\.1|\d+\.\d)s$/).waitFor();
+      assert.doesNotMatch(await completed.innerText(), /\d+ms\b/);
       assert.equal(current.closed || b.closed, false);
       assert.equal(received.length, n + 1);
       script.push(silent);

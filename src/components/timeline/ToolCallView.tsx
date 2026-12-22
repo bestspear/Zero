@@ -3,16 +3,8 @@ import { ArrowUpRight, Check, ChevronDown, ChevronRight, Loader2, PauseCircle, X
 import { useAppStore, useI18n } from "../../store/useAppStore";
 import { progressExcerpt, subagentOutcomes } from "../../store/subagentOutcomes";
 import type { ToolCallBlock } from "../../types/agent";
+import { formatTaskDuration } from "../../utils/taskDuration";
 import { ToolIcon } from "./ToolIcon";
-
-function formatElapsed(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return mins > 0
-    ? `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`
-    : `${totalSec}s`;
-}
 
 export const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean }> = ({
   block,
@@ -62,8 +54,11 @@ export const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean 
 
   const state = failed ? "error" : stopped ? "cancelled"
     : block.status === "running" && !isRunning ? "paused" : block.status;
-  const liveElapsedMs =
-    isActivelyRunning && block.startedAt ? Math.max(0, now - block.startedAt) : null;
+  const duration = isActivelyRunning && block.startedAt !== undefined
+    ? formatTaskDuration(now - block.startedAt, "live")
+    : block.durationMs !== undefined
+      ? formatTaskDuration(block.durationMs, block.name === "subagent" || block.name === "subagent_callback" ? "subagent" : "tool")
+      : null;
 
   return (
     <div
@@ -99,18 +94,10 @@ export const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean 
                 <span className="text-rose-600 dark:text-rose-400">-{block.diff.deletions}</span>
               </span>
             )}
-            {liveElapsedMs !== null ? (
-              <span className="font-mono text-[10.5px] text-[var(--text-secondary)]">
-                {formatElapsed(liveElapsedMs)}
+            {duration && (
+              <span className="whitespace-nowrap font-mono text-[11px] text-[var(--text-secondary)]">
+                {duration}
               </span>
-            ) : (
-              typeof block.durationMs === "number" && (
-                <span className="font-mono text-[11px] text-[var(--text-secondary)]">
-                  {block.durationMs >= 1000
-                    ? `${(block.durationMs / 1000).toFixed(1)}s`
-                    : `${block.durationMs}ms`}
-                </span>
-              )
             )}
             {state === "snapshot" && (
               <span className="text-[11px] text-[var(--text-secondary)]">

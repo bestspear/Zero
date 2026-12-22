@@ -1,7 +1,23 @@
 import type { AssistantBlock, CallbackEnvelope, ToolCallBlock } from "../types/agent";
 
-export function callbackBlock(cb: CallbackEnvelope): ToolCallBlock {
+// Live callbacks and older saved blocks can carry the elapsed time in the
+// title. Keep it in the same field as other tools, even if output was trimmed.
+export function normalizeCallbackTiming(block: ToolCallBlock): ToolCallBlock {
+  if (block.status !== "success" ||
+      (block.name !== "subagent_callback" && block.name !== "exec_callback" && block.name !== "mcp_callback")) {
+    return block;
+  }
+  const suffix = /」已完成 \((\d+)ms\)$/.exec(block.summary);
+  if (!suffix) return block;
   return {
+    ...block,
+    summary: block.summary.slice(0, suffix.index) + "」已完成",
+    durationMs: block.durationMs ?? Number(suffix[1]),
+  };
+}
+
+export function callbackBlock(cb: CallbackEnvelope): ToolCallBlock {
+  return normalizeCallbackTiming({
     kind: "tool_call",
     id: `cb-block-${cb.id}`,
     name: cb.kind === "command" ? "exec_callback" : `${cb.kind}_callback`,
@@ -15,8 +31,10 @@ export function callbackBlock(cb: CallbackEnvelope): ToolCallBlock {
       status: cb.status,
     },
     output: JSON.stringify(cb.payload, null, 2),
+    ...(cb.status === "completed" && typeof cb.payload?.durationMs === "number"
+      ? { durationMs: cb.payload.durationMs } : {}),
     status: cb.status === "failed" ? "error" : cb.status === "cancelled" ? "cancelled" : "success",
-  };
+  });
 }
 
 export function hasCallback(blocks: AssistantBlock[], next: ToolCallBlock) {
