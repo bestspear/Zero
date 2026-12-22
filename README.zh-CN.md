@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./build/icons/icon.png" width="88" height="88" alt="Zero Logo" />
+<img src="./build/icons/128x128.png" width="88" height="88" alt="Zero 标志" />
 
 # Zero
 
@@ -19,6 +19,16 @@
 ---
 
 **Zero** 是一款基于 Electron、React 和 TypeScript 的桌面端 AI Agent 工作台。你可以同时运行多个子 Agent，查看命令进度、预览文件，并随时补充指令。Zero 将目标、规则和计划锚定在每次请求的尾部，仅压缩中间工作历史。
+
+## 界面预览
+
+![Zero 深色主题下的项目会话、工具结果和运行与产物面板](./docs/images/zero-workspace.webp)
+
+*用示例发布任务展示命令结果、文件变更和已保存的报告。*
+
+![Zero 浅色主题下，Markdown 文件与对话并排显示](./docs/images/zero-preview.webp)
+
+*在独立标签页预览发布说明，同时保留对话。*
 
 ## 核心特性
 
@@ -40,7 +50,7 @@
 - **会话分支** — 右键点击侧栏的会话，选择「创建分支」。运行中也可创建，原会话继续执行。分支继承当时的历史、已输出的正文、模型、计划、压缩摘要和已返回的工具结果，等待你发送下一条消息。草稿、队列、审批和后台任务留在原会话。分支中的文档可以独立修改，两个会话共用同一项目文件夹。
 - **项目与会话** — 右键点击会话可置顶、重命名或删除。要删除项目或默认空间，请右键点击它的名称。删除最后一个项目后，仍可在默认目录中使用独立对话。从其他目录启动时，旧对话的文件树、`@` 引用和工具仍使用原工作目录。删除对话或移除项目需要确认，关联草稿、队列和会话内产物也会删除，磁盘上的项目文件会保留。
 - **计费与流量** — 在设置中查看按模型或会话汇总的估算费用，设置汇率、预算和模型单价。调用明细显示最近 60 条，CSV 和 JSON 导出所选时间内的所有已保留记录，本机最多保留 10,000 条。
-- **原生 MCP 服务支持** — 完整实现 JSON-RPC 2.0 协议，原生支持 **Streamable HTTP**、**HTTP + SSE** 与 **Stdio**。可在设置中导入或直接在对话中粘贴 `{ "mcpServers": { ... } }` 配置，已连接工具自动挂载为原生工具（`mcp__<server>__<tool>`），核心上下文仅保留服务名与简短描述。
+- **三层渐进式 MCP** — 在对话中接入 **Streamable HTTP**、**HTTP + SSE** 和 **Stdio** 服务。Agent 按需获取工具摘要与参数 Schema，再通过 `mcp` 调用工具。
 - **三层渐进式 Skill 体系** — 通过自然语言提示词即可让模型总结并注册新 Skill（仅在创建 Skill 的会话中动态加载编写规范）：
   - **第一层（Domain）**：领域索引（Skill 数量 `> 30` 时仅加载领域列表）
   - **第二层（Summary）**：极简摘要（Skill 数量 `<= 30` 时直接加载摘要）
@@ -66,7 +76,7 @@ flowchart LR
     Bridge["AgentBridge (IPC 调度层)"]
     Loop["AgentLoopEngine\n自主循环与子 Agent 引擎"]
     Ctx["ContextManager\n尾部锚定核心模块\n+ LLM 智能压缩"]
-    Tools["11 大核心工具 + 原生 MCP 调度"]
+    Tools["11 个核心工具（含 MCP）"]
     Tasks["TaskManager\n20 分钟巡检与异步回调"]
     Store["SessionStore · SkillStore · ConfigStore"]
     Browser["BrowserEngine\npersist:zero-browser\nWebView ⇄ Headless 共享会话"]
@@ -101,13 +111,13 @@ flowchart LR
 
 | 位置 | 模块内容 | 是否压缩 | 说明 |
 | --- | --- | :---: | --- |
-| **头部（静态）** | 身份声明 + Core/MCP Tools | 永不压缩 | 13 token 固定身份 + 精简工具 Schema，保护前缀缓存 |
+| **头部（静态）** | 身份声明 + 核心工具 Schema | 永不压缩 | 约 13 token 的固定身份声明，以及包括 `mcp` 在内的核心工具 Schema |
 | **中段（纯追加）** | 历史压缩摘要 + 中间执行记录 | **自动摘要压缩** | 达到阈值时调用模型摘要压缩（最高 1M 窗口） |
 | **尾部 · 模块 1** | 明确硬性约束 | 永不压缩 | 自定义硬约束 + 当前权限与审批策略 |
 | **尾部 · 模块 2** | 用户原始问题 | 永不压缩 | 始终紧贴尾部锚定最初目标，长对话不跑偏 |
 | **尾部 · 模块 3** | 当前执行 Plan | 永不压缩 | 跨轮隔离生命周期、底部常驻展示、受 Plan Completion Gate 强约束 |
 | **尾部 · 模块 4** | 渐进式 Skill 模块 | 永不压缩 | `<= 30` 加载第 2 层摘要 · `> 30` 仅加载第 1 层领域 |
-| **尾部 · 模块 5** | MCP 服务目录 | 永不压缩 | 仅保留服务名称与一行简短描述 |
+| **尾部 · 模块 5** | MCP 服务目录 | 永不压缩 | 会话可用服务不超过 12 个时展示领域和服务摘要，超过 12 个时仅展示各领域的服务数量 |
 | **尾部 · 模块 6** | 核心调度能力 + 在途并发任务态 | 永不压缩 | 约 80 tokens 极简并发/多 Agent 调度提示（按权限裁剪）+ 运行中命令/子 Agent 实时快照，防止长链路单线程惯性与重复派发 |
 | **尾部 · 条件加载** | Skill 编写协议 / Loop 推进提示 | 临时按需 | 仅在新增 Skill、断点恢复、多步未建 Plan 时动态拼接 |
 
@@ -125,7 +135,7 @@ flowchart LR
 | `subagent` | 配置 5 大核心模块派发隔离的子 Agent，支持阻塞等待与异步回调 |
 | `wait` | 阻塞等待或重新挂载正在运行的命令、MCP 任务与子 Agent（`all` / `any`） |
 | `session` | 跨会话查看与检索（`list`、`read`、`search`），支持查看主会话与子 Agent 会话 |
-| `mcp` | 管理并调用 Streamable HTTP / SSE / Stdio MCP 服务，支持 JSON 一键导入 |
+| `mcp` | 注册和管理服务，按需查找工具摘要（`list_tools`）、加载参数 Schema（`describe_tool`）并调用工具（`call`） |
 
 ## 快速开始
 
@@ -159,8 +169,9 @@ npm run electron:start
 
 1. 按 **`⌘,`**（macOS）/ **`Ctrl+,`**（Windows/Linux）打开 **设置 → 模型供应商**。
 2. 添加模型供应商（支持 **OpenAI 兼容**、**Anthropic**、**Gemini** 或本地 **Ollama**），填入 Base URL 与 API Key，点击 **拉取模型** 或手动添加模型 ID。
-3. 按需调整 **上下文窗口**（支持 `32K` / `64K` / `100K` / `128K` / `200K` / `400K` / `512K` / `1M`）、**思考模式** 与 **MCP 服务**。
+3. 按需调整 **上下文窗口**（支持 `32K` / `64K` / `100K` / `128K` / `200K` / `400K` / `512K` / `1M`）和 **思考模式**。
 4. 即可开始对话——每个会话均可在底部输入框独立切换模型，互不干扰。
+5. 如需接入 MCP 服务，可在对话中输入 `/mcp` 并附上服务地址或启动命令，也可以用自然语言请 Agent 接入，或直接粘贴 `{ "mcpServers": { ... } }` 配置。在 **设置 → MCP 服务** 中可查看和管理已注册的服务，或点击 **去对话添加 MCP (/mcp)** 开始接入。
 
 ## 快捷键与斜杠命令
 
@@ -176,6 +187,7 @@ npm run electron:start
 | --- | --- |
 | `/plan <目标>` | 以显式规划模式开始复杂任务 |
 | `/skill <描述>` | 触发三层 Skill 编写规范，由模型总结并保存新 Skill |
+| `/mcp <服务信息>` | 让 Agent 注册并连接 MCP 服务 |
 | `/compact` | 立即对中间历史执行一次摘要压缩（保留全部核心模块） |
 | `/clear` | 在当前项目下开启全新对话 |
 
@@ -193,7 +205,7 @@ zero/
 │   └── agent/
 │       ├── agentLoop.ts        # 自主循环引擎、快照恢复与子 Agent 调度
 │       ├── contextManager.ts   # 核心上下文编译、Token 估算与 LLM 摘要压缩
-│       ├── coreTools.ts        # 11 大精简核心工具与原生 MCP 分发器
+│       ├── coreTools.ts        # 核心工具注册与分发
 │       ├── tools/              # 每个工具的参数定义、执行逻辑与共享接口
 │       ├── llmClient.ts        # 多协议流式模型客户端与思考模式适配
 │       ├── mcpManager.ts       # Streamable HTTP / SSE / Stdio MCP 客户端

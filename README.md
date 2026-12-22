@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./build/icons/icon.png" width="88" height="88" alt="Zero Logo" />
+<img src="./build/icons/128x128.png" width="88" height="88" alt="Zero logo" />
 
 # Zero
 
@@ -19,6 +19,16 @@
 ---
 
 **Zero** is a desktop AI agent workspace built with Electron, React and TypeScript. Run parallel subagents, inspect commands and files, and steer work in progress. Zero anchors the goal, rules and plan at the tail of each request and summarizes only the middle working history.
+
+## Product UI
+
+![Zero in dark mode with project conversations, tool results and the activity panel](./docs/images/zero-workspace.webp)
+
+*A sample release review with command output, changed files, and a saved report.*
+
+![Zero in light mode with a Markdown file open alongside the chat](./docs/images/zero-preview.webp)
+
+*The release notes open in a dedicated preview tab while the conversation stays visible.*
 
 ## Highlights
 
@@ -40,7 +50,7 @@
 - **Fork a conversation** — Right-click a chat in the sidebar and choose **Fork conversation**, even while a reply is streaming. The fork keeps the history, text received so far, model, plan, compacted summary and available tool results. It waits for your next message. The original continues with its drafts, queue, approvals and background tasks. Each chat has its own saved documents. Both use the same project folder.
 - **Projects and chats** — Right-click a chat to pin, rename or delete it. To delete a project or the default workspace, right-click its name. You can still use standalone chats in the default folder after deleting the last project. Existing chats keep their original folder for the file tree, `@` mentions and tools even if you launch from a different location. Deleting a chat or removing a project asks for confirmation and removes its drafts, queue and saved artifacts. Project files remain on disk.
 - **Usage and billing** — View estimated costs by model or session, change rates and budgets, or export CSV and JSON reports. The on-screen ledger shows 60 recent calls. Reports include all retained calls in the selected period, up to 10,000 local records.
-- **Native MCP Support** — Full JSON-RPC 2.0 support for **Streamable HTTP**, **HTTP + SSE**, and **Stdio** servers. Import `{ "mcpServers": { ... } }` in Settings or paste directly in chat; connected tools mount natively (`mcp__<server>__<tool>`).
+- **Progressive 3-layer MCP** — Connect **Streamable HTTP**, **HTTP + SSE**, and **Stdio** servers through chat. The agent discovers tool summaries and parameter schemas on demand before invoking a tool through `mcp`.
 - **Progressive 3-Layer Skills** — Create reusable skills through natural language prompts:
   - **Layer 1**: Domain index (loaded when `> 30` skills exist)
   - **Layer 2**: Ultra-concise summaries (loaded when `<= 30` skills exist)
@@ -66,7 +76,7 @@ flowchart LR
     Bridge["AgentBridge (IPC)"]
     Loop["AgentLoopEngine\nUnlimited Loop + Subagents"]
     Ctx["ContextManager\nTail-Anchored Pinned Core\n+ LLM Compaction"]
-    Tools["Core Tools (11) + Native MCP"]
+    Tools["11 Core Tools, including MCP"]
     Tasks["TaskManager\n20-min Watchdog + Callbacks"]
     Store["SessionStore · SkillStore · ConfigStore"]
     Browser["BrowserEngine\npersist:zero-browser\nWebView ⇄ Headless"]
@@ -101,13 +111,13 @@ Zero rebuilds `<pinned_core_context>` from the current session for each model re
 
 | Position | Module | Compressed? | Notes |
 | --- | --- | :---: | --- |
-| **Head (Static)** | Identity Line + Tools Schema | Never | ~13-token immutable identity + lean core/MCP tool schemas |
+| **Head (Static)** | Identity Line + Core Tool Schemas | Never | ~13-token immutable identity + core tool schemas, including `mcp` |
 | **Middle (Append-Only)** | Compacted Summary + Working History | **Auto-summarized** | Summarized by LLM when crossing threshold (up to 1M window) |
 | **Tail · Core 1** | Hard Constraints | Never | User rules + active permission policy |
 | **Tail · Core 2** | Original User Request | Never | Anchors every step to the session's root objective |
 | **Tail · Core 3** | Current Execution Plan | Never | Per-turn isolated lifecycle, live-pinned above Composer, enforced by Plan Gate |
 | **Tail · Core 4** | Progressive Skills | Never | `<= 30`: Layer 2 summaries · `> 30`: Layer 1 domains |
-| **Tail · Core 5** | MCP Server Directory | Never | Server name + 1-line description only |
+| **Tail · Core 5** | MCP Server Directory | Never | Domains and server summaries for up to 12 in-scope servers. Above 12, only domain counts. |
 | **Tail · Core 6** | Core Orchestration & In-Flight Tasks | Never | ~80-token parallel/multi-agent capability reminder (scoped by allowed tools) + live running commands/subagents to eliminate serial tunnel vision |
 | **Tail · Conditional** | Skill Authoring / Loop Cue | Ephemeral | Loaded strictly on demand (skill authoring, snapshot resume, multi-step reminder) |
 
@@ -125,7 +135,7 @@ Zero rebuilds `<pinned_core_context>` from the current session for each model re
 | `subagent` | Spawn and manage scoped child agents with explicit 5-module configuration |
 | `wait` | Blocking wait / re-attach to running commands, MCP tasks, or subagents (`all` / `any`) |
 | `session` | Cross-session inspection (`list`, `read`, `search`) across primary & subagent sessions |
-| `mcp` | Manage & invoke Streamable HTTP / SSE / Stdio MCP servers and import JSON configs |
+| `mcp` | Register and manage servers, find tool summaries (`list_tools`), load parameter schemas (`describe_tool`) and invoke tools (`call`) |
 
 ## Quick Start
 
@@ -159,8 +169,9 @@ npm run electron:start
 
 1. Press **`⌘,`** (macOS) / **`Ctrl+,`** (Windows/Linux) to open **Settings → Model Providers**.
 2. Add a provider (**OpenAI-compatible**, **Anthropic**, **Gemini**, or local **Ollama**), enter your Base URL / API Key, and click **Fetch Models** (or add model IDs manually).
-3. Configure your preferred **Context Window** (`32K` / `64K` / `100K` / `128K` / `200K` / `400K` / `512K` / `1M`), **Thinking Mode**, and **MCP Servers** (optional).
+3. Configure your preferred **Context Window** (`32K` / `64K` / `100K` / `128K` / `200K` / `400K` / `512K` / `1M`) and **Thinking Mode**.
 4. Start a conversation — each session can switch models independently in the composer without affecting other sessions.
+5. To add an MCP server, use `/mcp` with a server URL or launch command, ask the agent to add the server in plain language, or paste `{ "mcpServers": { ... } }` in chat. Use **Settings → MCP Servers** to view and manage registered servers or select **Add via Agent (/mcp)** to start setup in chat.
 
 ## Keyboard Shortcuts & Slash Commands
 
@@ -176,6 +187,7 @@ npm run electron:start
 | --- | --- |
 | `/plan <goal>` | Start a task with explicit structured planning |
 | `/skill <spec>` | Enter 3-layer Skill Authoring mode and register a new Skill |
+| `/mcp <server details>` | Ask the agent to register and connect an MCP server |
 | `/compact` | Manually summarize middle history while keeping all pinned core modules |
 | `/clear` | Start a fresh conversation in the current project |
 
@@ -193,7 +205,7 @@ zero/
 │   └── agent/
 │       ├── agentLoop.ts        # Unlimited agent loop, snapshot resume & subagent runner
 │       ├── contextManager.ts   # Pinned core compiler, token estimator & LLM compaction
-│       ├── coreTools.ts        # 11 lean core tools + native MCP dispatcher
+│       ├── coreTools.ts        # Core tool registry and dispatch
 │       ├── tools/              # Per-tool schemas, handlers and shared contracts
 │       ├── llmClient.ts        # Multi-protocol streaming LLM client + thinking support
 │       ├── mcpManager.ts       # Streamable HTTP / SSE / Stdio MCP JSON-RPC client
