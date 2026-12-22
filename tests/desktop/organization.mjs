@@ -73,7 +73,7 @@ await withRelay(async ({ url, script, request }) => {
       await Promise.allSettled(row.getAnimations().map(a => a.finished));
       return getComputedStyle(el).color;
     });
-    const swatch = name => p.getByRole("group", { name: /^(字体颜色|Font color)$/ })
+    const swatch = name => p.getByRole("menu").getByRole("group", { name: /^(标记|Label)$/ })
       .getByRole("menuitemradio", { name, exact: true });
     const choose = async (name, shade) => {
       await label(name).click({ button: "right" });
@@ -94,6 +94,7 @@ await withRelay(async ({ url, script, request }) => {
     assert.equal(await color("复盘计划·A"), blue);
     await choose("会话 B", "橙色");
     await label("会话 A2").click({ button: "right" });
+    await p.getByRole("menu").getByText("标记", { exact: true }).waitFor();
     assert.equal(await swatch("默认").getAttribute("aria-checked"), "true");
     await swatch("橙色").press("ArrowRight");
     assert.ok(await swatch("绿色").evaluate(el => el === document.activeElement));
@@ -105,7 +106,7 @@ await withRelay(async ({ url, script, request }) => {
     const capture = async theme => {
       if (!process.env.ZERO_COLOR_SHOTS) return;
       await sidebar().locator("[data-conversation-id]").last().press("Shift+F10");
-      await p.getByRole("group", { name: "字体颜色" }).waitFor();
+      await p.getByRole("menu").getByRole("group", { name: "标记", exact: true }).waitFor();
       await p.screenshot({ path: join(process.env.ZERO_COLOR_SHOTS, theme + ".png"), scale: "css", animations: "disabled" });
       await p.keyboard.press("Escape");
     };
@@ -129,6 +130,7 @@ await withRelay(async ({ url, script, request }) => {
     });
     await inactiveRow.click({ button: "right" });
     await action("Fork conversation").waitFor();
+    await menu.getByText("Label", { exact: true }).waitFor();
     await action("Pin").click();
     await sidebar().getByText("Pinned", { exact: true }).waitFor();
     await inactiveRow.press("Shift+F10");
@@ -191,10 +193,22 @@ await withRelay(async ({ url, script, request }) => {
     await topStop(p).waitFor();
     assert.equal(stream.closed, false);
     await p.getByText("排队待发 (1)").waitFor();
-    const removeProject = async () => {
-      await sidebar().getByText("项目 B").hover();
-      await p.getByTitle("从列表移除项目").click();
+    const projects = () => sidebar().locator("[data-project-id]");
+    const removeFromMenu = async (name, actionName) => {
+      const active = await title().innerText();
+      const text = await draft(p).inputValue();
+      const header = projects().filter({ has: p.getByText(name, { exact: true }) });
+      await header.hover();
+      assert.equal(await header.getByTitle(/^(从列表移除项目|删除项目|删除默认空间)$/).count(), 0);
+      assert.equal(await header.getByRole("button", { name: actionName, exact: true }).count(), 0);
+      await header.click({ button: "right" });
+      const item = p.getByRole("menu").getByRole("menuitem", { name: actionName, exact: true });
+      await item.waitFor();
+      assert.equal(await title().innerText(), active);
+      assert.equal(await draft(p).inputValue(), text);
+      await item.click();
     };
+    const removeProject = () => removeFromMenu("项目 B", "删除项目");
     const warning = await answerRemoval(app, removeProject, false);
     assert.match(warning.message, /项目 B.*1 条对话/);
     assert.match(warning.detail, /队列.*产物/);
@@ -203,7 +217,7 @@ await withRelay(async ({ url, script, request }) => {
     await answerRemoval(app, removeProject, true);
     await eventually(() => stream.closed, "removed project's request still running");
     await sidebar().getByText("项目 B").waitFor({ state: "detached" });
-    ({ page: p } = await restart());
+    ({ app, page: p } = await restart());
     assert.equal(readFileSync(localFile, "utf8"), "keep");
     assert.equal(await sidebar().getByText("项目 B").count(), 0);
     assert.deepEqual((await sessions()).map(s => s.title), ["复盘计划·A"]);
@@ -214,7 +228,95 @@ await withRelay(async ({ url, script, request }) => {
     await choose("复盘计划·A", "默认");
     await eventually(async () => (await color("复盘计划·A")) === activeDefault, "default title color not restored");
     console.log("PASS sidebar colors stay per conversation across pin, rename, selection, theme and restart, and reset to default");
+
+    // These projects share a disk folder. Removing one must be scoped to its
+    // project ID, even when the other project is active.
+    await p.getByTitle("添加项目").click();
+    await p.getByPlaceholder("留空则使用文件夹名称").fill("保留项目");
+    await button(p, "添加到侧边栏").click();
+    await label("保留项目").waitFor();
+    await rename("保留会话");
+    await draft(p).fill("保留草稿");
+    const removeDefault = () => removeFromMenu("默认空间", "删除默认空间");
+    const defaultWarning = await answerRemoval(app, removeDefault, false);
+    assert.match(defaultWarning.message, /默认空间/);
+    await label("复盘计划·A").waitFor();
+    assert.equal(await title().innerText(), "保留会话");
+    assert.equal(await draft(p).inputValue(), "保留草稿");
+    await answerRemoval(app, removeDefault, true);
+    await label("默认空间").waitFor({ state: "detached" });
+    assert.equal(await label("复盘计划·A").count(), 0);
+    await eventually(async () => !(await sessions()).some(item => item.id === session.id),
+      "The deleted default workspace still has a backend session");
+    ({ app, page: p } = await restart());
+    await label("保留项目").waitFor();
+    assert.equal(await projects().count(), 1);
+    assert.equal(await label("默认空间").count(), 0);
+    assert.equal(await label("复盘计划·A").count(), 0);
+    assert.equal(await title().innerText(), "保留会话");
+    assert.equal(await draft(p).inputValue(), "保留草稿");
+    assert.equal(readFileSync(join(workspace, "sample.txt"), "utf8"), "Local test token 7419");
+    console.log("PASS removing the inactive default workspace preserves the active project and survives restart");
+
+    await answerRemoval(app, () => removeFromMenu("保留项目", "删除项目"), true);
+    await projects().waitFor({ state: "detached" });
+    assert.equal(await label("保留会话").count(), 0);
+    assert.equal(await draft(p).inputValue(), "");
+    script.push("新会话可用");
+    await send(p, "删除最后一个项目后继续");
+    await p.getByText("新会话可用", { exact: true }).last().waitFor();
+    await untilIdle(p);
+    ({ page: p } = await restart());
+    await p.getByText("新会话可用", { exact: true }).last().waitFor();
+    assert.equal(await projects().count(), 0);
+    await p.keyboard.press(shortcut + "+n");
+    assert.equal(await draft(p).inputValue(), "");
+    assert.equal(readFileSync(localFile, "utf8"), "keep");
+    console.log("PASS the last project can be removed without blocking new requests or reappearing on restart");
   });
+});
+
+// Start with only the built-in project and no provider configured.
+await desktop(async ({ page: p, app }, restart) => {
+  const side = () => p.locator("aside").first();
+  const projects = () => side().locator("[data-project-id]");
+  const root = projects().filter({ hasText: "默认空间" });
+  await root.focus();
+  await p.keyboard.press("Shift+F10");
+  const first = p.getByRole("menuitem", { name: "在此项目下新建对话" });
+  await first.waitFor();
+  assert.ok(await first.evaluate(el => el === document.activeElement));
+  await p.keyboard.press("Escape");
+  assert.ok(await root.evaluate(el => el === document.activeElement));
+  await p.getByTitle("Switch to English").click();
+  await answerRemoval(app, async () => {
+    await projects().click({ button: "right" });
+    await p.getByRole("menuitem", { name: "Delete default workspace" }).click();
+  }, true);
+  await projects().waitFor({ state: "detached" });
+  await p.getByTitle("切换为简体中文").click();
+  await draft(p).fill("未归组的草稿");
+  ({ page: p } = await restart());
+  assert.equal(await projects().count(), 0);
+  assert.equal(await draft(p).inputValue(), "未归组的草稿");
+  const chat = side().locator("[data-conversation-id]");
+  const standalone = await chat.getAttribute("data-conversation-id");
+  await p.getByTitle("添加项目").click();
+  await p.getByPlaceholder("留空则使用文件夹名称").fill("重新添加的项目");
+  await button(p, "添加到侧边栏").click();
+  await projects().getByText("重新添加的项目").waitFor();
+  assert.equal(await draft(p).inputValue(), "");
+  await projects().click({ button: "right" });
+  await p.getByRole("menuitem", { name: "在此项目下新建对话" }).click();
+  assert.equal(await chat.count(), 3);
+  const selectStandalone = () => side().locator('[data-conversation-id="' + standalone + '"]').click();
+  await selectStandalone();
+  assert.equal(await draft(p).inputValue(), "未归组的草稿");
+  ({ page: p } = await restart());
+  assert.equal(await projects().count(), 1);
+  assert.equal(await draft(p).inputValue(), "未归组的草稿");
+  assert.equal(await side().getByText("默认空间").count(), 0);
+  console.log("PASS keyboard project menu and deletion of the only default workspace preserve standalone chats across re-adding a project");
 });
 
 // Simulate reopening from a different directory, e.g. from Finder after a CLI launch.

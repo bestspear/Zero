@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import { button, configure, desktop, draft, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
+import { button, configure, desktop, draft, hoverDashboard, send, shortcut, topStop, untilIdle } from "./helpers.mjs";
 import { withRelay } from "./relay.mjs";
 
 await withRelay(async ({ url, received, request, script, disconnect, reconnect }) => {
@@ -63,6 +63,9 @@ await withRelay(async ({ url, received, request, script, disconnect, reconnect }
       await p.reload();
       await retry.waitFor();
       await topStop(p).waitFor();
+      const dashboard = await hoverDashboard(p);
+      await dashboard.getByText("等待重连", { exact: true }).waitFor();
+      await dashboard.getByText("第 1 轮", { exact: true }).waitFor();
       assert.equal(await now.count(), 0);
       await network("offline");
       await network("online");
@@ -70,6 +73,8 @@ await withRelay(async ({ url, received, request, script, disconnect, reconnect }
       assert.ok(performance.now() - started >= 3950, "Reload or online bypassed Retry-After");
       await visible("AFTER_RATE_LIMIT");
       await finished(n + 2);
+      await dashboard.getByText(/上次.*第 1 轮/).waitFor();
+      await p.keyboard.press("Escape");
       console.log("PASS HTTP 429 survives reload, hides immediate retry and honors Retry-After across online events");
     }
 

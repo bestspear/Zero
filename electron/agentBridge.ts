@@ -120,7 +120,7 @@ export class AgentBridge {
       if (details.isMainFrame && !details.isSameDocument) {
         this.reconnect ??= {
           activeRuns: this.listActiveRuns(),
-          events: this.activeRetryEvents(),
+          events: this.activeRunEvents(),
         };
       }
     });
@@ -187,10 +187,14 @@ export class AgentBridge {
     }
   }
 
-  private activeRetryEvents() {
+  private activeRunEvents() {
     return this.listActiveRuns().flatMap(({ conversationId, runId }) => {
+      const context = this.loopEngine.getActiveContext(conversationId);
       const event = this.retryEvents.get(conversationId);
-      return event?.runId === runId ? [event] : [];
+      const events: Record<string, unknown>[] = [];
+      if (context) events.push({ type: "context_updated", conversationId, runId, timestamp: Date.now(), ...context });
+      if (event?.runId === runId) events.push(event);
+      return events;
     });
   }
 
@@ -231,7 +235,7 @@ export class AgentBridge {
   }
 
   attachRenderer() {
-    const snapshot = this.reconnect ?? { activeRuns: this.listActiveRuns(), events: this.activeRetryEvents() };
+    const snapshot = this.reconnect ?? { activeRuns: this.listActiveRuns(), events: this.activeRunEvents() };
     this.reconnect = null;
     // Auto-resumed sessions replay their own callbacks. Idle conversations
     // need their interruption notice before a user decides whether to resume.

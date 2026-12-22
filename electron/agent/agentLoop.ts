@@ -359,6 +359,7 @@ export class AgentLoopEngine {
     planRecoveryRunId?: string;
     declinedRunId?: string;
     nextStep: number;
+    latestContext?: { breakdown: ContextBreakdown; loopRound: number };
     partialReply?: () => string;
     batchResults?: Map<string, Extract<MiddleMessage, { role: "tool" }>>;
   }>();
@@ -512,6 +513,12 @@ export class AgentLoopEngine {
   isSessionRunning(sessionId: string): boolean {
     const run = this.runs.get(sessionId);
     return Boolean(run && !run.ctrl.signal.aborted);
+  }
+
+  // The renderer can reload while a tool, approval or retry is pending.
+  // Replay the last measurement without compiling or advancing the loop.
+  getActiveContext(conversationId: string) {
+    return this.runs.get(conversationId)?.latestContext;
   }
 
   listActiveRuns(): Array<{ conversationId: string; runId: string }> {
@@ -2048,6 +2055,12 @@ export class AgentLoopEngine {
       // Recompile the same logical step after compaction or a reconnect.
       // Only acknowledge failures the model could actually see.
       let recentFailedTasks: ReturnType<AgentLoopEngine["getRecentFailedTasks"]> = [];
+      const publishContext = (breakdown: ContextBreakdown) => {
+        if (!emitToUi) return;
+        const progress = { breakdown, loopRound: stepId + 1 };
+        if (session.role === "primary") run.latestContext = progress;
+        hooks.emit({ ...currentBase(), type: "context_updated", ...progress });
+      };
       const compileStep = () => {
         const parts = [...loopPromptParts];
         if (callbacksForTurn.length) {
@@ -2067,7 +2080,7 @@ export class AgentLoopEngine {
           })),
           recentFailedTasks,
         });
-        if (emitToUi) hooks.emit({ ...currentBase(), type: "context_updated", breakdown: result.breakdown });
+        publishContext(result.breakdown);
         return result;
       };
       let compiled = compileStep();
@@ -2191,15 +2204,10 @@ export class AgentLoopEngine {
           hooks.emit({
             ...currentBase(),
             type: "focus_updated",
-            focus: planReviewFocus ?? (
-              iter === 0 && overflowRecoveries === 0
-                ? isZh
-                  ? "正在思考与规划..."
-                  : "Reasoning..."
-                : isZh
-                  ? `Agent Loop 第 ${iter + 1} 轮推理...`
-                  : `Agent Loop iteration ${iter + 1}...`
-            ),
+            // A worker has its own detail pane. Only the primary loop has a dashboard.
+            focus: planReviewFocus ?? (session.role === "subagent" && stepId > 0
+              ? isZh ? `Agent Loop 第 ${stepId + 1} 轮推理...` : `Agent Loop iteration ${stepId + 1}...`
+              : isZh ? "正在思考与规划..." : "Reasoning..."),
           });
           planReviewFocus = undefined;
         }
@@ -2391,18 +2399,14 @@ export class AgentLoopEngine {
             session.lastMeasuredProviderId = iterConfig.providerId;
             if (emitToUi) {
               const calibratedTotal = session.lastMeasuredPromptTokens;
-              hooks.emit({
-                ...currentBase(),
-                type: "context_updated",
-                breakdown: {
-                  ...compiled.breakdown,
-                  totalTokens: calibratedTotal,
-                  tokenSource: "api",
-                  calibratedFromTokens: undefined,
-                  usageRatio: Number(
-                    (calibratedTotal / Math.max(1, iterConfig.contextWindowTokens)).toFixed(3)
-                  ),
-                },
+              publishContext({
+                ...compiled.breakdown,
+                totalTokens: calibratedTotal,
+                tokenSource: "api",
+                calibratedFromTokens: undefined,
+                usageRatio: Number(
+                  (calibratedTotal / Math.max(1, iterConfig.contextWindowTokens)).toFixed(3)
+                ),
               });
             }
           }

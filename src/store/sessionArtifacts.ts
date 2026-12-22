@@ -16,6 +16,7 @@ import {
   type DetectedFilePath,
 } from "../utils/filePathDetector";
 import { resolveRootConversationId } from "./conversationActivity";
+import { canResolveReference } from "./historyReferences";
 
 export type SessionArtifactSource = "document" | "created" | "edited" | "screenshot" | "output";
 
@@ -28,8 +29,10 @@ export interface SessionArtifactItem {
   name: string;
   category: DetectedFileCategory;
   source: SessionArtifactSource;
-  /** Mentioned as a bare code filename, with no link, tool or directory. */
+  /** Mentioned as a bare filename, with no link, tool or directory. */
   inferredNameOnly?: boolean;
+  /** An absolute reference may be displayed relative to its project. */
+  exactPathOnly?: boolean;
   /** Subagent title when this artifact came from a child subagent */
   sourceLabel?: string;
   additions?: number;
@@ -99,7 +102,7 @@ function extractPathsFromAssistantText(block: TextBlock): Reference[] {
   const references: Reference[] = [];
   const include = (file: DetectedFilePath | null, linked = false) => {
     if (!file) return;
-    const bare = !linked && file.category === "code" && !/[\\/]/.test(file.path);
+    const bare = !linked && !/[\\/]/.test(file.path);
     references.push(bare ? { rawPath: file.path, inferredNameOnly: true } : { rawPath: file.path });
   };
   try {
@@ -278,6 +281,7 @@ export function collectSessionArtifacts(params: {
     const name = fileBaseName(normPath);
     const category = getFileCategory(extOf(name));
     const existing = byFileKey.get(key);
+    const exactPathOnly = entry.source === "output" && !canResolveReference(entry.rawPath);
 
     if (!existing) {
       byFileKey.set(key, {
@@ -287,6 +291,7 @@ export function collectSessionArtifacts(params: {
         category,
         source: entry.source,
         ...(entry.inferredNameOnly ? { inferredNameOnly: true } : {}),
+        ...(exactPathOnly ? { exactPathOnly: true } : {}),
         sourceLabel: entry.sourceLabel,
         additions: entry.additions,
         deletions: entry.deletions,
@@ -301,6 +306,7 @@ export function collectSessionArtifacts(params: {
     byFileKey.set(key, {
       ...existing,
       inferredNameOnly: existing.inferredNameOnly && entry.inferredNameOnly,
+      exactPathOnly: existing.exactPathOnly && exactPathOnly,
       source: upgradeSource ? entry.source : existing.source,
       sourceLabel: entry.source === "output" ? existing.sourceLabel || entry.sourceLabel : entry.sourceLabel,
       additions: typeof entry.additions === "number" ? entry.additions : existing.additions,

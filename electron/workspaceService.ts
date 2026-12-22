@@ -264,11 +264,13 @@ export async function searchWorkspaceFiles(
   root: string,
   query: string,
   limit = 25,
-  exactName = false
+  exactName: boolean | ReadonlySet<string> = false
 ): Promise<FileEntry[]> {
   const { rootCanon } = await resolveWithin(root, null);
   const maxResults = Math.min(100, Math.max(1, limit));
   const q = exactName ? query.normalize("NFC") : query.trim().toLowerCase();
+  const historyNames = typeof exactName === "boolean" ? undefined : exactName;
+  if (historyNames && (rootCanon === path.parse(rootCanon).root || rootCanon === os.homedir())) return [];
   const maxDepth = exactName ? 7 : MAX_SEARCH_DEPTH;
   const maxScanned = exactName ? 30_000 : MAX_SEARCH_SCANNED;
   const results: FileEntry[] = [];
@@ -291,6 +293,7 @@ export async function searchWorkspaceFiles(
     for (const dirent of dirents) {
       if (scanned >= maxScanned || results.length >= maxResults) break;
       if (IGNORED_NAMES.has(dirent.name)) continue;
+      if (historyNames && (dirent.name.startsWith(".") || dirent.isSymbolicLink())) continue;
       scanned += 1;
 
       const full = path.join(dir, dirent.name);
@@ -304,7 +307,10 @@ export async function searchWorkspaceFiles(
         continue;
       }
       if (!dirent.isFile() && !dirent.isSymbolicLink()) continue;
-      if (exactName && dirent.name.normalize("NFC") !== q) continue;
+      if (exactName) {
+        const name = dirent.name.normalize("NFC");
+        if (historyNames ? !historyNames.has(name) : name !== q) continue;
+      }
 
       const rel = toRelPosix(rootCanon, full);
       if (!exactName && !dirent.isSymbolicLink() && q && !rel.toLowerCase().includes(q)) continue;
@@ -342,6 +348,8 @@ export async function searchWorkspaceFiles(
   };
 
   await walk(rootCanon, 0);
+  // A truncated list cannot establish that a short reference is unique.
+  if (historyNames && (scanned >= maxScanned || results.length >= maxResults)) return [];
   results.sort((a, b) => a.path.length - b.path.length || a.path.localeCompare(b.path));
   return results;
 }
@@ -350,5 +358,16 @@ export async function searchWorkspaceFiles(
 export async function findWorkspaceFilesByName(root: string, name: string): Promise<string[]> {
   if (!root?.trim() || typeof name !== "string" || !name.trim() || /[\/\\\0]/.test(name)) return [];
   const matches = await searchWorkspaceFiles(root, name, 6, true);
+  return matches.map(item => item.path);
+}
+
+/** Search missing chat references in one project pass, never once per link. */
+export async function findHistoryFiles(root: string, names: string[]): Promise<string[]> {
+  if (!root?.trim() || !Array.isArray(names)) return [];
+  const wanted = new Set(names.slice(0, 512)
+    .filter(n => typeof n === "string" && n && !/^[.]|[\/\\\0]/.test(n))
+    .map(n => n.normalize("NFC")));
+  if (!wanted.size) return [];
+  const matches = await searchWorkspaceFiles(root, "", 100, wanted);
   return matches.map(item => item.path);
 }

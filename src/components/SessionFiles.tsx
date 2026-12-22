@@ -204,7 +204,9 @@ function FileRow({
           : "Doc",
     output: item.attachment ? (zh ? "附件" : "Attachment") : zh ? "引用" : "Reference",
   };
-  const badge = missing ? fileIssueLabel(item.reason, zh) : source[item.source];
+  const badge = missing
+    ? item.matchingPaths ? (zh ? "选择同名文件" : "Choose matching file") : fileIssueLabel(item.reason, zh)
+    : source[item.source];
   const path =
     item.filePath !== item.name && item.filePath
       ? item.filePath.slice(0, item.filePath.lastIndexOf("/") + 1)
@@ -216,7 +218,7 @@ function FileRow({
       title={item.filePath || item.name}
       onClick={() =>
         item.filePath
-          ? openPreview({ path: item.filePath, workspacePath: root })
+          ? openPreview({ path: item.filePath, workspacePath: root, matchingPaths: missing ? item.matchingPaths : undefined })
           : openArtifact(item.artifactId)
       }
       className={

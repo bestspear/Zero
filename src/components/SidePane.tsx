@@ -39,7 +39,7 @@ import {
   isSubagentWaitingApproval,
   resolveRootConversationId,
 } from "../store/conversationActivity";
-import { fileIssue, fileIssueLabel, useCurrentSessionFiles } from "../store/useSessionFiles";
+import { fileIssue, fileIssueLabel, HistoryFileChecks, useCurrentSessionFiles } from "../store/useSessionFiles";
 import { InterruptedText, ModelRetryNotice } from "./timeline/ModelRetryNotice";
 import { useAppStore, useI18n } from "../store/useAppStore";
 import type {
@@ -1765,6 +1765,7 @@ function SessionArtifactsShortcut() {
 
 export const SidePane: React.FC = () => {
   const t = useI18n();
+  const { history } = useCurrentSessionFiles();
   const locale = useAppStore((s) => s.locale);
   const isZh = locale === "zh-CN";
   const sidePaneOpen = useAppStore((s) => s.sidePaneOpen);
@@ -1939,7 +1940,9 @@ export const SidePane: React.FC = () => {
         {activeTab?.kind === "preview" && <PreviewSidePane key={activeTab.id} tab={activeTab} />}
         {activeTab?.kind === "commands" && <CommandsTab />}
         {activeTab?.kind === "subagents" && (
-          <SubagentsTab tabSubagentId={activeTab.subagentId} />
+          <HistoryFileChecks.Provider value={history}>
+            <SubagentsTab tabSubagentId={activeTab.subagentId} />
+          </HistoryFileChecks.Provider>
         )}
         {activeTab?.kind === "browser" && <BrowserPane />}
         {activeTab?.kind === "artifacts" && <ArtifactsTab />}

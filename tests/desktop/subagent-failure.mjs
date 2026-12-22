@@ -53,7 +53,16 @@ await withRelay(async ({ url, received, request, script }) => {
         .locator("[data-subagent-failure]")
         .filter({ hasText: "fault-" + title });
     const row = (title) =>
-      p.locator('[data-subagent-row][data-status="failed"]').filter({ hasText: "fault-" + title });
+      p.locator('[data-subagent-row][data-status="failed"]').filter({ has: p.getByTitle(title, { exact: true }) });
+    const checkFailedRow = async (title) => {
+      const item = row(title);
+      await item.hover();
+      assert.doesNotMatch(await item.innerText(), /失败|fault-/);
+      assert.deepEqual(await item.locator("[title]").evaluateAll(nodes => nodes.map(n => n.title)), [title]);
+      const dot = item.getByRole("img", { name: "失败", exact: true });
+      assert.ok(await dot.isVisible());
+      assert.match(await dot.getAttribute("class"), /bg-rose-/);
+    };
     const finished = async (answer, count) => {
       await chat().getByText(answer, { exact: true }).waitFor();
       await untilIdle(p);
@@ -152,7 +161,13 @@ await withRelay(async ({ url, received, request, script }) => {
     await finished("idle-recovered", idle.next);
     await failure("Idle").waitFor();
     assert.equal(await failure("Idle").getByRole("status").count(), 0);
-    await row("Idle").waitFor();
+    await checkFailedRow("Idle");
+    await p.getByTitle("收起卡片").click();
+    const collapsed = p.getByTitle("展开卡片");
+    await collapsed.getByRole("img", { name: "失败" }).waitFor();
+    assert.doesNotMatch(await collapsed.innerText(), /失败|fault-/);
+    await collapsed.click();
+    await checkFailedRow("Idle");
     console.log(
       "PASS late failure wakes the original idle parent even with normal completion callbacks disabled"
     );
@@ -203,6 +218,8 @@ await withRelay(async ({ url, received, request, script }) => {
     assert.match(toolResult, /"failedCount":\s*1/);
     assert.match(toolResult, /"stillRunning":[\s\S]*Healthy/);
     await failure("Broken").waitFor();
+    await checkFailedRow("Broken");
+    await p.getByRole("button", { name: "停止 Healthy" }).and(p.getByTitle("停止该子 Agent")).waitFor();
     assert.equal(healthy.closed, false);
     assert.deepEqual(
       (await tasks()).map((t) => t.label),
@@ -279,6 +296,7 @@ await withRelay(async ({ url, received, request, script }) => {
     await failure("Blocking").waitFor();
     assert.match(await failure("Blocking").innerText(), /fs\.read/);
     await capture("blocking-recovered");
+    await checkFailedRow("Blocking");
     await row("Blocking").getByRole("button").click();
     const checkDetail = async () => {
       const detail = p.locator('[data-subagent-detail][data-status="failed"]');
@@ -288,6 +306,7 @@ await withRelay(async ({ url, received, request, script }) => {
       assert.equal((await detail.innerText()).split("progress-Blocking").length - 1, 1);
     };
     await checkDetail();
+    console.log("PASS failed activity rows show only a red status dot until the user opens the child details");
     console.log(
       "PASS blocking failure retains last tool and progress tail, and parent can finish the work"
     );
@@ -295,7 +314,7 @@ await withRelay(async ({ url, received, request, script }) => {
     ({ page: p } = await restart());
     await p.getByText("parent-Blocking", { exact: true }).first().click();
     await finished("blocking-recovered", n + 5);
-    await row("Blocking").waitFor();
+    await checkFailedRow("Blocking");
     await failure("Blocking").waitFor();
     await button(chat(), "查看对话").click();
     await checkDetail();

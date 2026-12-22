@@ -110,6 +110,8 @@ test("TopBar keeps Stop available for background descendants, scoped to the acti
   const background = render("TopBar", { ...state, subagentsById });
   assert.match(background, /后台任务运行中/);
   assert.match(background, /title="停止"/);
+  assert.match(background, /aria-label="会话仪表盘" aria-expanded="false"/);
+  assert.doesNotMatch(background, /上下文占用|累计用量|预估费用|Agent Loop/);
   const idle = render("TopBar", { ...state, subagentsById, runningTasks: state.runningTasks.slice(1) });
   assert.doesNotMatch(idle, /title="停止"/);
 });
@@ -127,6 +129,26 @@ test("activity card exposes each active nested command and does not reorder live
     );
   }
   assert.equal(resolveRootConversationId("loop", { loop: sub("loop", "loop", 1) }), "");
+});
+
+test("failed subagents keep their reason in the detail pane and out of the activity card", () => {
+  const worker = sub("worker", "one", 1, "failed");
+  worker.messages.push({ blocks: [], status: "error", errorMessage: "worker-fault-details" });
+  for (const locale of ["zh-CN", "en-US"]) {
+    for (const subagentsById of [{ worker }, { worker, first: state.subagentsById.first }]) {
+      const card = render("RightActivityCard", { ...state, locale, subagentsById });
+      assert.match(card, /title="worker"/);
+      assert.equal(card.split(`aria-label="${locale === "zh-CN" ? "失败" : "Failed"}"`).length - 1, 1);
+      assert.doesNotMatch(card, /worker-fault-details/);
+      assert.doesNotMatch(card.replace(/<[^>]+>/g, ""), /失败|failed/i);
+    }
+    const detail = render("SidePane", {
+      ...state, locale, subagentsById: { worker }, sidePaneOpen: true,
+      activeSidePaneTabId: "tab",
+      sidePaneTabs: [{ id: "tab", kind: "subagents", subagentId: worker.id }],
+    });
+    assert.match(detail, /role="alert"[^>]*>worker-fault-details/);
+  }
 });
 
 test("switching sessions with a pinned subagent tab never exposes the previous session's Stop button", () => {

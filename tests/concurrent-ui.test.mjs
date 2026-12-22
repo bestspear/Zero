@@ -55,6 +55,28 @@ after(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("primary loop rounds ignore worker, stale and final measurements and reset for the next run", async () => {
+  await state().sendPrompt("first");
+  const runId = main().activeRunId;
+  const breakdown = { totalTokens: 100, contextWindowTokens: 512000 };
+  event("context_updated", { breakdown, loopRound: 1 });
+  spawn();
+  child("context_updated", { breakdown, loopRound: 8 });
+  event("context_updated", { breakdown, loopRound: 5, runId: "older" });
+  assert.equal(main().loopRound, 1);
+  event("context_updated", { breakdown, loopRound: 2 });
+  event("context_updated", { breakdown });
+  event("run_completed");
+  assert.equal(main().loopRound, 2);
+  await state().sendPrompt("second");
+  assert.equal(main().loopRound, undefined);
+  event("context_updated", { breakdown, loopRound: 3, runId });
+  assert.equal(main().loopRound, undefined);
+  event("context_updated", { breakdown, loopRound: 1 });
+  event("run_cancelled");
+  assert.equal(main().loopRound, 1);
+});
+
 test("one idle continuation integrates the whole callback burst without hiding a user message", async () => {
   await state().sendPrompt("initial");
   event("text_delta", { blockId: "answer", delta: "in progress" });

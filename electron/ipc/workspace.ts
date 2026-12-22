@@ -8,6 +8,7 @@ import {
   savePastedImageToDir,
 } from "../filePreviewService";
 import {
+  findHistoryFiles,
   findWorkspaceFilesByName,
   getDefaultWorkspace,
   listWorkspaceDir,
@@ -82,6 +83,9 @@ export function registerWorkspaceIpc(
   );
   ipcMain.handle("workspace:findByName", (_e, root: string, name: string) =>
     findWorkspaceFilesByName(root, name)
+  );
+  ipcMain.handle("workspace:findHistoryFiles", (_e, root: string, names: string[]) =>
+    findHistoryFiles(root, names)
   );
   ipcMain.handle(
     "workspace:previewFile",

@@ -28,12 +28,13 @@ export interface Messages {
     defaultProjectBadge: string;
     newConversationInProject: string;
     removeProject: string;
+    removeDefault: string;
     pinnedCountInProject: (n: number) => string;
     emptyProjectHint: string;
     unpin: string;
     pin: string;
     rename: string;
-    fontColor: string;
+    conversationLabel: string;
     titleColors: Record<ConversationTitleColor | "default", string>;
     delete: string;
     settings: string;
@@ -328,13 +329,14 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
       addProject: "添加项目",
       defaultProjectBadge: "默认",
       newConversationInProject: "在此项目下新建对话",
-      removeProject: "从列表移除项目",
+      removeProject: "删除项目",
+      removeDefault: "删除默认空间",
       pinnedCountInProject: (n) => `${n} 条置顶对话`,
       emptyProjectHint: "暂无对话",
       unpin: "取消置顶",
       pin: "置顶",
       rename: "重命名",
-      fontColor: "字体颜色",
+      conversationLabel: "标记",
       titleColors: {
         default: "默认", red: "红色", orange: "橙色", green: "绿色", teal: "青色",
         blue: "蓝色", violet: "紫色", pink: "粉色",
@@ -669,14 +671,15 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
       addProject: "Add Project",
       defaultProjectBadge: "Default",
       newConversationInProject: "New conversation in this project",
-      removeProject: "Remove project from sidebar",
+      removeProject: "Delete project",
+      removeDefault: "Delete default workspace",
       pinnedCountInProject: (n) =>
         n === 1 ? "1 pinned conversation" : `${n} pinned conversations`,
       emptyProjectHint: "No conversations",
       unpin: "Unpin",
       pin: "Pin",
       rename: "Rename",
-      fontColor: "Font color",
+      conversationLabel: "Label",
       titleColors: {
         default: "Default", red: "Red", orange: "Orange", green: "Green", teal: "Teal",
         blue: "Blue", violet: "Purple", pink: "Pink",

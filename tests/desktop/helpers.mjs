@@ -70,6 +70,36 @@ export const topStop = (p) => button(p.locator("header"), "停止");
 export const draft = (p) => p.locator("main textarea").first();
 export const shortcut = process.platform === "darwin" ? "Meta" : "Control";
 
+export const dashboardButton = (p) => button(p.locator("header"), "会话仪表盘");
+
+export async function hoverDashboard(p, threshold) {
+  const panel = p.getByRole("region", { name: "会话仪表盘", exact: true });
+  await dashboardButton(p).hover();
+  await panel.waitFor();
+  if (threshold !== undefined) {
+    const tokens = threshold.toLocaleString("en-US").replaceAll(",", ",?");
+    await panel.filter({ hasText: new RegExp("自动压缩触发\\s*" + tokens + "(?![0-9,])") }).waitFor();
+  }
+  return panel;
+}
+
+export async function openContextTrace(p, threshold) {
+  const panel = await hoverDashboard(p, threshold);
+  await button(panel, "上下文详情").click();
+  await panel.waitFor({ state: "hidden" });
+}
+
+// Match OpenAI's terminal streamed usage frame, separate from the final token.
+export function finishStream(req, promptTokens, delta) {
+  const frame = (body) => req.res.write("data: " + JSON.stringify(body) + "\n\n");
+  frame({ choices: [{ delta, finish_reason: delta.tool_calls ? "tool_calls" : "stop" }] });
+  frame({
+    choices: [],
+    usage: { prompt_tokens: promptTokens, completion_tokens: 24, total_tokens: promptTokens + 24 },
+  });
+  req.res.end("data: [DONE]\n\n");
+}
+
 // Exercise the real IPC and dialog options while keeping the OS prompt unattended.
 export async function answerRemoval(app, action, accept) {
   await app.evaluate(({ dialog }, accept) => {

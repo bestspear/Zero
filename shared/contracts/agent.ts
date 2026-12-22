@@ -149,6 +149,8 @@ export interface FileCheck {
 
 export interface FilePreviewTarget {
   path: string;
+  /** Verified project-relative alternatives for a short chat reference. */
+  matchingPaths?: string[];
   line?: number;
   endLine?: number;
   workspacePath?: string;
@@ -316,6 +318,8 @@ export interface Conversation {
   status: "idle" | "running" | "waiting_approval";
   liveFocus?: string;
   liveRetry?: ModelRetryState;
+  /** One-based step of the current or most recent primary run. */
+  loopRound?: number;
   activeRunId?: string;
   /** Per-session selected provider ID (isolated from other sessions & global default) */
   providerId?: string;
@@ -514,7 +518,7 @@ export type AgentEvent = (
     }
   | { type: "text_delta"; runId: string; conversationId: string; timestamp: number; blockId: string; delta: string }
   | { type: "block_reset"; runId: string; conversationId: string; timestamp: number; blockId: string }
-  | { type: "context_updated"; runId: string; conversationId: string; timestamp: number; breakdown: ContextBreakdown }
+  | { type: "context_updated"; runId: string; conversationId: string; timestamp: number; breakdown: ContextBreakdown; loopRound?: number }
   | { type: "callback_received"; runId: string; conversationId: string; timestamp: number; callback: CallbackEnvelope }
   | {
       type: "interjection_absorbed";

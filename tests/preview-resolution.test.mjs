@@ -26,7 +26,8 @@ await build({
   stdin: {
     contents: `
       export * from "./electron/filePreviewService";
-      export {findWorkspaceFilesByName, searchWorkspaceFiles} from "./electron/workspaceService";
+      export {findWorkspaceFilesByName, searchWorkspaceFiles, findHistoryFiles} from "./electron/workspaceService";
+      export {checkHistoryFiles} from "./src/store/historyReferences";
     `,
     resolveDir: process.cwd(),
   },
@@ -40,7 +41,53 @@ const {
   checkWorkspaceFiles,
   findWorkspaceFilesByName,
   searchWorkspaceFiles,
+  findHistoryFiles,
+  checkHistoryFiles,
 } = createRequire(import.meta.url)(outfile);
+
+test("short chat paths use one project search, keep literal paths first and distinguish same-name choices", async () => {
+  const work = join(base, "workspace");
+  for (const dir of ["a/docs", "b", "node_modules", ".hidden"]) mkdirSync(join(work, dir), { recursive: true });
+  for (const path of [
+    "a/docs/记录.md", "b/记录.md", "b/code.ts", "literal.md", "a/literal.md", "a/input.txt",
+    "a/removed.txt", "node_modules/code.ts", ".hidden/code.ts",
+  ]) writeFileSync(join(work, path), "ok");
+  const refs = ["记录.md", "docs/记录.md", "workspace/b/记录.md", "code.ts", "literal.md", "wrong/code.ts",
+    "doc.md", "duplicate.md", "~/code.ts", "../code.ts", join(work, "code.ts")];
+  const searches = [];
+  const entries = await checkHistoryFiles(work, [...refs, "input.txt", "removed.txt"], new Set(refs), [
+    { name: "doc.md", artifactId: "d" },
+    { name: "duplicate.md", artifactId: "d1" }, { name: "duplicate.md", artifactId: "d2" },
+  ], {
+    checkFiles: checkWorkspaceFiles,
+    findHistoryFiles: (dir, names) => { searches.push(names); return findHistoryFiles(dir, names); },
+  });
+  assert.equal(searches.length, 1);
+  assert.deepEqual(entries.get("记录.md").choices.sort(), ["a/docs/记录.md", "b/记录.md"]);
+  assert.equal(entries.get("docs/记录.md").resolvedPath, "a/docs/记录.md");
+  assert.equal(entries.get("workspace/b/记录.md").resolvedPath, "b/记录.md");
+  assert.equal(entries.get("code.ts").resolvedPath, "b/code.ts");
+  assert.equal(entries.get("literal.md").absolutePath, join(work, "literal.md"));
+  assert.equal(entries.get("doc.md").artifactId, "d");
+  for (const name of ["duplicate.md", "wrong/code.ts", "../code.ts", join(work, "code.ts"), "input.txt", "removed.txt"]) {
+    assert.equal(entries.get(name).status, "missing", name);
+  }
+});
+
+test("session matches survive an unavailable project search without redirecting unreadable or deleted files", async () => {
+  const paths = ["generated/result.md", "result.md", "blocked.txt", "generated/blocked.txt", "closed.md"];
+  const calls = [];
+  const rows = await checkHistoryFiles(root, paths, new Set(["result.md", "blocked.txt"]), [], {
+    checkFiles: async (_, batch) => batch.map(path =>
+      path.startsWith("generated/") ? { path, status: "ready", absolutePath: join(root, path) } :
+        { path, status: path === "blocked.txt" ? "denied" : "missing" }),
+    findHistoryFiles: async (_, names) => { calls.push(names); throw new Error("unavailable"); },
+  });
+  assert.deepEqual(calls, [["result.md"]]);
+  assert.equal(rows.get("result.md").resolvedPath, "generated/result.md");
+  assert.equal(rows.get("blocked.txt").status, "denied");
+  assert.equal(rows.get("closed.md").status, "missing");
+});
 
 test("real local filenames with #, percent, spaces or location-like suffixes take precedence", async () => {
   writeFileSync(join(root, "data .txt"), "wrong");

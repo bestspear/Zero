@@ -69,7 +69,7 @@ const LIVE_SUBAGENTS_KEY = "zero.liveSubagents";
 const LOCALE_STORAGE_KEY = "zero.locale";
 const WORKSPACE_STATE_KEY = "zero.workspaceState.v2";
 const LEGACY_WORKSPACE_STATE_KEYS = ["zero.workspaceState.v1", "zero.workspaceState"];
-export const WORKSPACE_SCHEMA_VERSION = 5;
+export const WORKSPACE_SCHEMA_VERSION = 6;
 const DEFAULT_PROJ_ID = "proj-default";
 
 const electronRuntime = new ElectronAgentRuntime();
@@ -186,9 +186,20 @@ function isBrokenFrontendWorkspacePath(p: string | undefined): boolean {
   return false;
 }
 
+// An empty project ID is a standalone conversation. It uses the default
+// folder without adding a project to the sidebar or the command palette.
+function projectForChat(projects: Project[], id: string | undefined, defaultPath: string): WorkspaceInfo & { id: string } {
+  if (id !== "") {
+    const project = projects.find(p => p.id === id) ?? projects.find(p => p.isDefault) ?? projects[0];
+    if (project) return project;
+  }
+  const name = defaultPath.split(/[\\/]/).filter(Boolean).pop() || "Zero";
+  return { id: "", path: defaultPath, name };
+}
+
 // Launching Zero from another directory may change the default for new chats.
 // A previous chat's file tree and @ search must follow its actual Agent workspace.
-function workspaceFor(project: Project, conv?: Conversation): WorkspaceInfo {
+function workspaceFor(project: WorkspaceInfo, conv?: Conversation): WorkspaceInfo {
   const path = conv?.workspacePath;
   return { name: project.name, path: path && !isBrokenFrontendWorkspacePath(path) ? path : project.path };
 }
@@ -987,7 +998,7 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
     const parsed = JSON.parse(raw) as Partial<PersistedWorkspaceData>;
     const rawVersion = typeof parsed.schemaVersion === "number" ? parsed.schemaVersion : 0;
 
-    // 1. Repair & normalize projects, always guaranteeing DEFAULT_PROJ_ID exists
+    // Older caches always had a default project. From v6 its absence is intentional.
     const seenProjIds = new Set<string>();
     const projects: Project[] = [];
     if (Array.isArray(parsed.projects)) {
@@ -1017,7 +1028,7 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
         });
       }
     }
-    if (!projects.some((p) => p.id === DEFAULT_PROJ_ID)) {
+    if (rawVersion < 6 && !projects.some((p) => p.id === DEFAULT_PROJ_ID)) {
       projects.unshift({
         id: DEFAULT_PROJ_ID,
         name: TRANSLATIONS[locale].store.defaultProjectName,
@@ -1028,7 +1039,8 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
       });
     }
     const projectById = new Map(projects.map((p) => [p.id, p]));
-    const defaultProj = projectById.get(DEFAULT_PROJ_ID) || projects[0];
+    const defaultProj = projectForChat(projects, DEFAULT_PROJ_ID, defaultPath);
+    const standalone = projectForChat(projects, "", defaultPath);
 
     // 2. Repair & migrate conversations (re-attach orphan projects, sanitize corrupt blocks/plans/paths)
     const seenConvIds = new Set<string>();
@@ -1040,8 +1052,9 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
         const id = typeof c.id === "string" && c.id.trim() ? c.id.trim() : "";
         if (!id || seenConvIds.has(id)) continue;
         seenConvIds.add(id);
-        const ownerProj =
-          (typeof c.projectId === "string" ? projectById.get(c.projectId) : undefined) || defaultProj;
+        const ownerProj = c.projectId === "" && rawVersion >= 6
+          ? standalone
+          : (typeof c.projectId === "string" ? projectById.get(c.projectId) : undefined) || defaultProj;
         const workspacePath = isBrokenFrontendWorkspacePath(c.workspacePath)
           ? ownerProj.path
           : c.workspacePath!.trim();
@@ -1076,6 +1089,7 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
           titleIsCustom: c.titleIsCustom === true || (cleanMessages.length === 0 && Boolean(c.title) &&
             !Object.values(TRANSLATIONS).some(t => t.store.newConversationTitle === c.title)),
           titleColor: CONVERSATION_TITLE_COLORS.find(color => color === c.titleColor),
+          loopRound: Number.isSafeInteger(c.loopRound) && (c.loopRound ?? 0) > 0 ? c.loopRound : undefined,
           workspacePath,
           pinned: Boolean(c.pinned),
           createdAt: safeCreatedAt,
@@ -1092,7 +1106,8 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
       }
     }
     if (conversations.length === 0) {
-      conversations.push(...createFreshState(defaultPath, locale).conversations);
+      const [blank] = createFreshState(defaultProj.path, locale).conversations;
+      conversations.push({ ...blank, projectId: defaultProj.id });
     }
 
     const convIdSet = new Set(conversations.map((c) => c.id));
@@ -1101,9 +1116,7 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
         ? parsed.activeConversationId
         : conversations[0].id;
     const activeConv = conversations.find((c) => c.id === activeConversationId)!;
-    const activeProjectId = projectById.has(activeConv.projectId)
-      ? activeConv.projectId
-      : defaultProj.id;
+    const activeProjectId = activeConv.projectId;
 
     // 3. Prune orphaned artifacts & malformed diffs from older cache versions
     const artifacts: Record<string, ArtifactDocument> = {};
@@ -1511,8 +1524,7 @@ syncDocumentLocale(initialLocale);
 
 const initialDefaultPath = "~/zero-workspace";
 const persisted = loadPersistedWorkspace(initialDefaultPath, initialLocale);
-const initialActiveProject =
-  persisted.projects.find((p) => p.id === persisted.activeProjectId) || persisted.projects[0];
+const initialActiveProject = projectForChat(persisted.projects, persisted.activeProjectId, initialDefaultPath);
 
 if (typeof document !== "undefined") {
   document.documentElement.classList.toggle("dark", persisted.theme !== "light");
@@ -1603,8 +1615,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? { ...c, workspacePath: projPathById.get(c.projectId) || ws.path }
           : c
       );
-      const activeProj =
-        updatedProjects.find((p) => p.id === state.activeProjectId) || updatedProjects[0];
+      const activeProj = projectForChat(updatedProjects, state.activeProjectId, ws.path);
       return {
         defaultWorkspacePath: ws.path,
         projects: updatedProjects,
@@ -1873,6 +1884,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...next,
             status: "running",
             activeRunId: liveRunId,
+            loopRound: undefined,
             messages: restoredMsgs,
           };
         }
@@ -2458,19 +2470,18 @@ export const useAppStore = create<AppState>((set, get) => ({
   removeProject: (projectId) => {
     const state = get();
     const target = state.projects.find((p) => p.id === projectId);
-    if (!target || target.isDefault) return;
+    if (!target) return;
 
-    const deletedConvIds = state.conversations
-      .filter((c) => c.projectId === projectId)
-      .map((c) => c.id);
-    const deletedSet = new Set(deletedConvIds);
-    for (const cid of deletedConvIds) {
-      void agentDesktopBridge.deleteSession(cid);
+    const deletedSet = new Set<string>();
+    for (const conv of state.conversations) {
+      if (conv.projectId !== projectId) continue;
+      deletedSet.add(conv.id);
+      if (conv.activeRunId) markRunCancelled(conv.activeRunId);
+      void agentDesktopBridge.deleteSession(conv.id);
     }
 
     const remainingProjects = state.projects.filter((p) => p.id !== projectId);
-    const fallbackProject =
-      remainingProjects.find((p) => p.isDefault) || remainingProjects[0];
+    const fallbackProject = projectForChat(remainingProjects, undefined, state.defaultWorkspacePath);
 
     const remainingConvs = state.conversations.filter((c) => c.projectId !== projectId);
     let nextActiveConvId = state.activeConversationId;
@@ -2501,8 +2512,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const nextActiveConv = nextConvs.find((c) => c.id === nextActiveConvId);
-    const nextProj =
-      remainingProjects.find((p) => p.id === nextActiveConv?.projectId) || fallbackProject;
+    const nextProj = projectForChat(remainingProjects, nextActiveConv?.projectId, state.defaultWorkspacePath);
+    const workspace = workspaceFor(nextProj, nextActiveConv);
+    const pathChanged = state.workspace.path !== workspace.path;
 
     const nextDiffs = { ...state.diffsByConversation };
     const nextCtx = { ...state.contextByConversation };
@@ -2510,7 +2522,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const nextDrafts = { ...state.draftsByConversation };
     const nextQueues = { ...state.queuedMessagesByConversation };
     const nextPending = { ...state.pendingInterjectionsByConversation };
-    for (const cid of deletedConvIds) {
+    for (const cid of deletedSet) {
       delete nextDiffs[cid];
       delete nextCtx[cid];
       delete nextResumable[cid];
@@ -2542,7 +2554,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       conversations: nextConvs,
       activeConversationId: nextActiveConvId,
       activeProjectId: nextProj.id,
-      workspace: workspaceFor(nextProj, nextActiveConv),
+      workspace,
+      browserFullView: state.browserFullView && nextActiveConvId === state.activeConversationId,
       diffsByConversation: nextDiffs,
       contextByConversation: nextCtx,
       resumableSessions: nextResumable,
@@ -2567,11 +2580,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       sidePaneTab: activeTabStillValid
         ? state.sidePaneTab
         : (nextTabs[0]?.kind === "launcher" ? null : (nextTabs[0]?.kind ?? null)),
-      dirCache: {},
-      directoryErrors: {},
-      expandedDirs: {},
+      ...(pathChanged ? { dirCache: {}, directoryErrors: {}, expandedDirs: {} } : {}),
     });
-    void get().loadDir("");
+    if (pathChanged) void get().loadDir("");
+    if (nextActiveConvId !== state.activeConversationId) void get().loadSubagentsForConversation(nextActiveConvId);
   },
 
   loadDir: async (relPath = "") => {
@@ -2621,10 +2633,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   createConversation: (projectId) => {
     const state = get();
-    const targetProject =
-      state.projects.find((p) => p.id === (projectId || state.activeProjectId)) ||
-      state.projects.find((p) => p.isDefault) ||
-      state.projects[0];
+    const targetProject = projectForChat(state.projects, projectId ?? state.activeProjectId, state.defaultWorkspacePath);
 
     const id = makeId("conv");
     const now = Date.now();
@@ -2727,8 +2736,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const state = get();
     const conv = state.conversations.find((c) => c.id === id);
     if (!conv) return;
-    const proj =
-      state.projects.find((p) => p.id === conv.projectId) || state.projects[0];
+    const proj = projectForChat(state.projects, conv.projectId, state.defaultWorkspacePath);
     const workspace = workspaceFor(proj, conv);
     const pathChanged = workspace.path !== state.workspace.path;
 
@@ -2850,7 +2858,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
 
       if (remaining.length === 0) {
-        const defaultProj = s.projects.find((p) => p.isDefault) || s.projects[0];
+        const defaultProj = projectForChat(s.projects, target?.projectId, s.defaultWorkspacePath);
         const freshId = makeId("conv");
         const now = Date.now();
         const defModel = resolveNewSessionModel(s.lastSelectedModel, s.agentConfig);
@@ -2889,8 +2897,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? (remaining.filter((c) => c.projectId === target?.projectId).sort(compareConversationsByUserInput)[0] ?? remaining[0]).id
         : s.activeConversationId;
       const nextConv = remaining.find((c) => c.id === nextActive)!;
-      const nextProj =
-        s.projects.find((p) => p.id === nextConv.projectId) || s.projects[0];
+      const nextProj = projectForChat(s.projects, nextConv.projectId, s.defaultWorkspacePath);
       const workspace = workspaceFor(nextProj, nextConv);
       const pathChanged = workspace.path !== prevPath;
       if (pathChanged) shouldReloadDir = true;
@@ -3089,6 +3096,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               lastUserInputAt: options?.fromQueue ? getConversationUserOrderTime(c) : now,
               status: "running",
               activeRunId: runId,
+              loopRound: undefined,
               liveFocus: TRANSLATIONS[s.locale].store.initializingLoop,
               liveRetry: undefined,
               providerId: resolvedModel?.providerId ?? c.providerId,
@@ -4244,13 +4252,16 @@ export const useAppStore = create<AppState>((set, get) => ({
               ...conv,
               status: "running" as const,
               activeRunId: event.runId,
+              loopRound: conv.activeRunId === event.runId ? conv.loopRound : undefined,
               liveRetry: undefined,
               messages: baseMessages,
               updatedAt: event.timestamp,
             };
 
           case "context_updated":
-            return conv;
+            // Final measurements and manual compaction do not start a loop step.
+            if (isStaleRunEvent || !event.loopRound || event.loopRound <= (conv.loopRound ?? 0)) return conv;
+            return { ...conv, loopRound: event.loopRound };
 
           case "callback_received": {
             const cbBlock = callbackBlock(event.callback);

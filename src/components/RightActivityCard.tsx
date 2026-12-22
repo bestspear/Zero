@@ -75,7 +75,7 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
     () => subagents.filter((s) => s.status === "running" && isSubagentWaitingApproval(s)).length,
     [subagents]
   );
-  const failedSubCount = useMemo(() => subagents.filter((s) => s.status === "failed").length, [subagents]);
+  const hasFailedSubagent = useMemo(() => subagents.some((s) => s.status === "failed"), [subagents]);
 
   const totalAdds = useMemo(() => diffs.reduce((acc, d) => acc + d.additions, 0), [diffs]);
   const totalDels = useMemo(() => diffs.reduce((acc, d) => acc + d.deletions, 0), [diffs]);
@@ -91,6 +91,14 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
 
   // Step aside cleanly when the Right Side Pane is already open
   if (sidePaneOpen) return null;
+
+  const failureDot = (
+    <span
+      role="img"
+      aria-label={isZh ? "失败" : "Failed"}
+      className="size-1.5 shrink-0 rounded-full bg-rose-500 dark:bg-rose-400"
+    />
+  );
 
   return (
     <div className="flex min-h-0 w-[236px] shrink-0 flex-col py-3 pr-3 pl-2">
@@ -120,7 +128,7 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
                 </span>
                 <span className="opacity-35">·</span>
                 <span className="inline-flex items-center gap-0.5">
-                  <GitBranch className="h-2.5 w-2.5" />
+                  {hasFailedSubagent ? failureDot : <GitBranch className="h-2.5 w-2.5" />}
                   {runningSubCount > 0 ? `${runningSubCount}/${subagents.length}` : subagents.length}
                 </span>
                 <span className="opacity-35">·</span>
@@ -234,40 +242,22 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
                     <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
                   ) : runningSubCount > 0 ? (
                     <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
-                  ) : failedSubCount > 0 ? (
-                    <span className="h-2 w-2 rounded-full bg-rose-400" />
                   ) : (
                     <GitBranch className="h-3 w-3 text-[var(--text-muted)]" />
                   )}
                   <span>{isZh ? "子 Agent" : "Subagents"}</span>
                 </span>
                 <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[var(--text-muted)]">
-                  <span
-                    className={
-                      approvalSubCount > 0
-                        ? "text-amber-400"
-                        : failedSubCount > 0 && runningSubCount === 0
-                          ? "text-rose-400"
-                          : undefined
-                    }
-                  >
+                  <span className={approvalSubCount > 0 ? "text-amber-400" : undefined}>
                     {approvalSubCount > 0
                       ? isZh
                         ? `${approvalSubCount} 待审批`
                         : `${approvalSubCount} approval`
                       : runningSubCount > 0
-                        ? failedSubCount > 0
-                          ? isZh
-                            ? `${runningSubCount} 运行 · ${failedSubCount} 失败`
-                            : `${runningSubCount} live · ${failedSubCount} failed`
-                          : isZh
-                            ? `${runningSubCount} 运行中`
-                            : `${runningSubCount} live`
-                        : failedSubCount > 0
-                          ? isZh
-                            ? `${failedSubCount} 失败`
-                            : `${failedSubCount} failed`
-                          : subagents.length}
+                        ? isZh
+                          ? `${runningSubCount} 运行中`
+                          : `${runningSubCount} live`
+                        : subagents.length}
                   </span>
                   <ChevronRight className="h-3 w-3 opacity-60" />
                 </span>
@@ -277,7 +267,6 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
                 <div className="mt-1 max-h-28 space-y-0.5 overflow-y-auto">
                   {subagents.slice(0, Math.max(6, runningSubCount + 1)).map((sub) => {
                     const isRun = sub.status === "running";
-                    const error = sub.status === "failed" ? sub.messages[0]?.errorMessage : undefined;
                     const waitingApproval = isRun && isSubagentWaitingApproval(sub);
                     const dotClass = waitingApproval
                       ? "bg-amber-400 animate-pulse"
@@ -285,9 +274,7 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
                         ? "bg-emerald-400 animate-pulse"
                         : sub.status === "completed"
                           ? "bg-emerald-400/75"
-                          : sub.status === "failed"
-                            ? "bg-rose-400"
-                            : "bg-amber-400";
+                          : "bg-amber-400";
                     return (
                       <div
                         key={sub.id}
@@ -301,14 +288,11 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
                           title={sub.title}
                           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                         >
-                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                          {sub.status === "failed" ? failureDot : (
+                            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                          )}
                           <span className="min-w-0 flex-1 text-[11px] text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]">
                             <span className="block truncate">{sub.title}</span>
-                            {sub.status === "failed" && (
-                              <span title={error} className="line-clamp-2 text-rose-700 [overflow-wrap:anywhere] dark:text-rose-300">
-                                {isZh ? "失败" : "Failed"}{error && ` · ${error}`}
-                              </span>
-                            )}
                             {sub.status === "cancelled" && (
                               <span className="block text-[var(--text-muted)]">{isZh ? "已停止" : "Stopped"}</span>
                             )}

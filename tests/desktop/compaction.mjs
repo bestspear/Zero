@@ -1,19 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, rmdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { button, configure, desktop, send, shortcut, untilIdle } from "./helpers.mjs";
+import {
+  button, configure, desktop, draft, finishStream, hoverDashboard, openContextTrace, send, shortcut, untilIdle,
+} from "./helpers.mjs";
 import { eventually, tools, withRelay } from "./relay.mjs";
-
-// Match OpenAI's terminal streamed usage frame, separate from the final token.
-function finishStream(req, promptTokens, delta) {
-  const frame = (body) => req.res.write("data: " + JSON.stringify(body) + "\n\n");
-  frame({ choices: [{ delta, finish_reason: delta.tool_calls ? "tool_calls" : "stop" }] });
-  frame({
-    choices: [],
-    usage: { prompt_tokens: promptTokens, completion_tokens: 24, total_tokens: promptTokens + 24 },
-  });
-  req.res.end("data: [DONE]\n\n");
-}
 
 function readFile(id) {
   const call = tools(["fs", { action: "read", path: "sample.txt" }]).tool_calls[0];
@@ -122,10 +113,7 @@ await withRelay(async ({ url, received, request, script }) => {
     );
     assert.equal(measured?.contextWindowTokens, 512_000);
     assert.equal(measured?.compactionTriggerTokens, 309_876);
-    await p
-      .locator("header")
-      .getByTitle(/上下文占用.*309,?876/)
-      .click();
+    await openContextTrace(p, 309_876);
     await p.getByText(/自动压缩触发.*309,?876/).waitFor();
     await p.getByText(/210,?\d{3}\s*\/\s*512,?000/).waitFor();
     await capture("below-trigger");
@@ -263,10 +251,9 @@ await withRelay(async ({ url, received, request, script }) => {
     assert.equal(restored.compactionThreshold, 0.8);
     const info = await p.evaluate(() => window.zeroDesktop.agent.getRuntimeInfo());
     assert.equal(info.contextWindowTokens, 512_000);
-    await p
-      .locator("header")
-      .getByTitle(/上下文占用.*409,?600/)
-      .waitFor();
+    const restoredDashboard = await hoverDashboard(p, 409_600);
+    await draft(p).hover();
+    await restoredDashboard.waitFor({ state: "hidden" });
     console.log(
       "PASS effective model window drives exact token input and reset survives provider save and restart"
     );

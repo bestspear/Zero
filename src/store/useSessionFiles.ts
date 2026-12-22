@@ -7,16 +7,18 @@ import {
   type SessionArtifactItem,
 } from "./sessionArtifacts";
 import { useAppStore } from "./useAppStore";
+import { checkHistoryFiles, type HistoryFile, type ReferenceDocument } from "./historyReferences";
 
 export type SessionFile = SessionArtifactItem & { attachment?: boolean };
-export type UnavailableFile = SessionFile & { reason: FileCheck["status"] };
+export type UnavailableFile = SessionFile & { reason: FileCheck["status"]; matchingPaths?: string[] };
 
 // A whole message history shares one set of checks. Avoid an IPC call for each
 // rendered Markdown link, and keep files in a separately opened document scoped
 // to that document's directory.
 export const HistoryFileChecks = createContext<{
   root: string;
-  files?: ReadonlyMap<string, FileCheck>;
+  files?: ReadonlyMap<string, HistoryFile>;
+  resolve: (path: string) => Promise<HistoryFile | undefined>;
   zh: boolean;
 } | null>(null);
 
@@ -25,6 +27,7 @@ export function useHistoryFileIssue(path?: string) {
   if (!context || !path) return;
   const file = context.files?.get(normalizeArtifactPath(path, context.root));
   if (!file || file.status === "ready") return;
+  if (file.choices) return { reason: "choices", label: context.zh ? "选择同名文件" : "Choose matching file" };
   return { reason: file.status, label: fileIssueLabel(file.status, context.zh) };
 }
 
@@ -96,6 +99,7 @@ export function useSessionFiles(includeAttachments = false) {
           const known = seen.get(att.path);
           if (known) {
             known.inferredNameOnly = false;
+            known.attachment = true;
             continue;
           }
           const item: SessionFile = {
@@ -117,10 +121,26 @@ export function useSessionFiles(includeAttachments = false) {
 
   // A new token changes the conversation object on every update. Only check
   // the filesystem if the candidate paths, access, or run state changed.
-  const pathsKey = JSON.stringify(candidates.flatMap((item) => (item.filePath ? [item.filePath] : [])));
+  const pathsKey = JSON.stringify(candidates.flatMap(item =>
+    item.filePath ? [[item.filePath, item.source === "output" && !item.attachment && !item.exactPathOnly]] : []));
+  const docsKey = JSON.stringify(candidates.flatMap(item =>
+    item.artifactId ? [{ name: item.name, artifactId: item.artifactId }] : []));
   const scope = JSON.stringify([root, conversation?.id, fullAccess]);
-  const request = JSON.stringify([scope, pathsKey, sequence, conversation?.status]);
-  const [result, setResult] = useState<{ scope: string; request: string; files: Map<string, FileCheck> }>();
+  const request = JSON.stringify([scope, pathsKey, docsKey, sequence, conversation?.status]);
+  const [result, setResult] = useState<{ scope: string; request: string; files: Map<string, HistoryFile> }>();
+  // A click just after restoring a chat can arrive before the debounced batch.
+  // Share that work with the click instead of trying only the workspace root.
+  const lookup = useMemo(() => {
+    const items: [string, boolean][] = JSON.parse(pathsKey);
+    const docs: ReferenceDocument[] = JSON.parse(docsKey);
+    const references = new Set(items.filter(([, ref]) => ref).map(([path]) => path));
+    let pending: Promise<Map<string, HistoryFile>> | undefined;
+    return () => {
+      const workspace = window.zeroDesktop?.workspace;
+      if (!workspace) return Promise.resolve(new Map<string, HistoryFile>());
+      return pending ??= checkHistoryFiles(root, items.map(([path]) => path), references, docs, workspace);
+    };
+  }, [root, pathsKey, docsKey, request]);
   useEffect(() => {
     if (pathsKey === "[]") return;
     window.addEventListener("focus", refresh);
@@ -137,31 +157,36 @@ export function useSessionFiles(includeAttachments = false) {
       return;
     }
     let cancelled = false;
-    const paths: string[] = JSON.parse(pathsKey);
     const run = async () => {
-      const files = new Map<string, FileCheck>();
-      for (let i = 0; i < paths.length; i += 64) {
-        const batch = paths.slice(i, i + 64);
-        try {
-          const checked = await window.zeroDesktop?.workspace.checkFiles?.(root, batch);
-          for (const entry of checked ?? []) files.set(entry.path, entry);
-        } catch {
-          // A failed batch remains visible under unavailable references.
-        }
-        if (cancelled) return;
-      }
-      setResult({ scope, request, files });
+      const files = await lookup();
+      if (!cancelled) setResult({ scope, request, files });
     };
     const timer = setTimeout(() => void run(), 60);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [scope, pathsKey, root, request]);
+  }, [scope, pathsKey, lookup, request]);
 
   const checking = pathsKey !== "[]" && result?.request !== request;
   const files = result?.scope === scope ? result.files : undefined;
-  const history = useMemo(() => ({ root, files, zh }), [root, files, zh]);
+  const history = useMemo(() => ({
+    root, files, zh,
+    resolve: async (path: string) => {
+      const key = normalizeArtifactPath(path, root);
+      const file = (await lookup()).get(key);
+      if (!file?.resolvedPath && !file?.artifactId && !file?.choices) return file;
+      // The user or agent may have created the literal file after the batch
+      // finished. Never let an earlier short-name match override it.
+      const paths = [key, ...(file.choices ?? (file.resolvedPath ? [file.resolvedPath] : []))];
+      const checked = await window.zeroDesktop?.workspace.checkFiles(root, paths).catch(() => []);
+      if (checked?.[0]?.status !== "missing" || checked.slice(1).some(item => item.status !== "ready")) {
+        refreshSessionFiles();
+        return checked?.[0];
+      }
+      return file;
+    },
+  }), [root, files, zh, lookup]);
   const ready: SessionFile[] = [];
   const unavailable: UnavailableFile[] = [];
   const seen = new Set<string>();
@@ -173,29 +198,17 @@ export function useSessionFiles(includeAttachments = false) {
     const check = files?.get(item.filePath);
     if (!check && checking) continue;
     if (check?.status !== "ready") {
-      if (check?.status === "missing" && item.inferredNameOnly) continue;
-      unavailable.push({ ...item, reason: check?.status ?? "error" });
+      if (check?.status === "missing" && item.inferredNameOnly && !check.choices) continue;
+      unavailable.push({ ...item, reason: check?.status ?? "error", matchingPaths: check?.choices });
       continue;
     }
+    if (check.artifactId) continue; // The session document has its own row.
     const key = check.absolutePath || item.filePath;
     if (seen.has(key)) continue;
     seen.add(key);
-    ready.push(item);
+    ready.push(check.resolvedPath ? { ...item, filePath: check.resolvedPath } : item);
   }
-  // Replies often give both the project-relative path and its short name.
-  // Keep the explicit paths and never redirect a chat link to a guessed file.
-  const availableNames = new Set(ready.filter((item) => item.filePath).map((item) => item.name));
-  const distinctUnavailable = unavailable.filter(
-    (item) =>
-      !(
-        item.reason === "missing" &&
-        item.source === "output" &&
-        !item.attachment &&
-        item.filePath === item.name &&
-        availableNames.has(item.name)
-      )
-  );
-  return { root, ready, unavailable: distinctUnavailable, checking, refresh: refreshSessionFiles, history };
+  return { root, ready, unavailable, checking, refresh: refreshSessionFiles, history };
 }
 
 // The card, artifact detail, launcher and toolbar must agree on availability

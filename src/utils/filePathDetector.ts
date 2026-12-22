@@ -242,44 +242,26 @@ export function getFileCategory(extOrName: string): DetectedFileCategory {
   return Object.hasOwn(EXTENSION_CATEGORY, clean) ? EXTENSION_CATEGORY[clean] : "text";
 }
 
+// Share the complete location grammar with the prose scanner. Otherwise
+// "src/a.ts:4:2-8:3" can be truncated to the nonexistent "src/a.ts:4:2-8".
+const LOCATION_PATTERN = String.raw`(?:#L|:L?)(\d+)(?:[C:]\d+)?(?:-L?(\d+)(?:[C:]\d+)?)?`;
+const LOCATION = new RegExp(LOCATION_PATTERN + "$", "i");
+
 function extractLineRange(input: string): {
   pathPart: string;
   line?: number;
   endLine?: number;
 } {
-  let s = input;
-  let line: number | undefined;
-  let endLine: number | undefined;
-
-  const hashMatch = s.match(/#L(\d+)(?:-L?(\d+))?$/i);
-  if (hashMatch && hashMatch.index !== undefined) {
-    line = Number(hashMatch[1]);
-    if (hashMatch[2]) endLine = Number(hashMatch[2]);
-    s = s.slice(0, hashMatch.index);
-  } else {
-    const colonRange = s.match(/:(\d+)-(\d+)$/);
-    if (colonRange && colonRange.index && colonRange.index > 2) {
-      line = Number(colonRange[1]);
-      endLine = Number(colonRange[2]);
-      s = s.slice(0, colonRange.index);
-    } else {
-      const colonLineCol = s.match(/:(\d+)(?::\d+)?$/);
-      if (colonLineCol && colonLineCol.index && colonLineCol.index > 2) {
-        line = Number(colonLineCol[1]);
-        s = s.slice(0, colonLineCol.index);
-      }
-    }
-  }
-
-  if (line !== undefined && (!Number.isFinite(line) || line < 1)) line = undefined;
-  if (endLine !== undefined && (!Number.isFinite(endLine) || endLine < 1)) endLine = undefined;
-  if (line !== undefined && endLine !== undefined && endLine < line) {
-    const tmp = line;
-    line = endLine;
-    endLine = tmp;
-  }
-
-  return { pathPart: s, line, endLine };
+  const match = input.match(LOCATION);
+  if (!match?.index) return { pathPart: input };
+  let line = Number(match[1]);
+  let endLine = Number(match[2]);
+  if (Number.isSafeInteger(endLine) && endLine > 0 && endLine < line) [line, endLine] = [endLine, line];
+  return {
+    pathPart: input.slice(0, match.index),
+    line: Number.isSafeInteger(line) && line > 0 ? line : undefined,
+    endLine: Number.isSafeInteger(endLine) && endLine > 0 ? endLine : undefined,
+  };
 }
 
 function getBaseName(p: string): string {
@@ -294,6 +276,27 @@ function getExtension(baseName: string): string {
   return baseName.slice(dot + 1).toLowerCase();
 }
 
+/** Models sometimes leave a literal '#' unescaped in a local filename.
+ * Preserve it only when it completes a filename, not after a complete file
+ * or a query. Encoded %23 is always literal and decoded by the caller. */
+function localLinkTarget(value: string): string {
+  const [base, suffix] = value.split("?", 1)[0].split("#", 2);
+  if (!base) return "";
+  let path = base;
+  if (suffix) {
+    const name = getBaseName(base);
+    if (
+      (!getExtension(name) || /(?:\s|%20)$/.test(name)) &&
+      !KNOWN_EXTENSIONLESS_FILENAMES.has(name.toLowerCase()) &&
+      Object.hasOwn(EXTENSION_CATEGORY, getExtension(getBaseName(suffix)))
+    ) {
+      path += "#" + suffix;
+    }
+  }
+  const anchor = value.slice(path.length).replace(/^\?[^#]*/, "");
+  return path + (anchor.match(LOCATION)?.index === 0 ? anchor : "");
+}
+
 /** A Markdown destination is an encoded URL. A plain code span can name a file
  * with a literal # or %, so do not decode it as an URL. */
 export function parseFilePathRef(
@@ -305,14 +308,18 @@ export function parseFilePathRef(
   if (!raw || raw.length > 4096 || /[\u0000-\u001f]/.test(raw)) return null;
   let target = raw;
   if (/^(["'`]).*\1$/.test(target)) target = target.slice(1, -1);
+  // React Markdown encodes backticks and Windows separators before rendering.
+  if (options.markdownLink) target = target.replace(/^%60(.+)%60$/i, "$1").replace(/^([a-z]):%5c/i, "$1:\\");
   const fileUri = /^file:\//i.test(target);
   if (fileUri) {
     // Only local file URIs are valid. Do not reinterpret the host as a folder.
     if (/^file:\/\/(?!localhost\/|\/)/i.test(target)) return null;
     target = target.replace(/^file:(?:\/\/(?:localhost)?)?/i, "").replace(/^\/(?=[a-z]:[\\/])/i, "");
   } else if (
-    /^\/\/|^\\\\|^[a-z][\w+.-]*:(?!\d+(?::\d+|-\d+)?$)/i.test(target) &&
-    !/^[a-z]:[\\/]/i.test(target)
+    /^\/\/|^\\\\/.test(target) ||
+    (/^[a-z][\w+.-]*:/i.test(target) &&
+      !/^[a-z]:[\\/]/i.test(target) &&
+      target.match(LOCATION)?.index !== target.indexOf(":"))
   ) {
     return null;
   }
@@ -320,7 +327,7 @@ export function parseFilePathRef(
   const isLink = options.markdownLink || fileUri;
   // Preserve line anchors, discard other link fragments and cache-busting queries.
   // Parse the suffix BEFORE decoding so a literal %23 in a name is not a fragment.
-  if (isLink) target = target.replace(/#(?!L\d+(?:-L?\d+)?$).*$/i, "").replace(/\?[^#]*/, "");
+  if (isLink) target = localLinkTarget(target);
   const { pathPart, line, endLine } = extractLineRange(target);
   let cleaned = pathPart.trim();
   if (isLink && cleaned.includes("%")) {
@@ -383,25 +390,29 @@ export function relativeToDocument(filePath: string, baseDir?: string): string {
 
 /** Keep the scan bounded and anchored at a token boundary. Otherwise a long
  * unbroken console log or data URL can be retried at every single byte. */
-const SEG_CHAR = String.raw`[^\s<>()[\]"'\x60,;:!?，。；：！？（）【】《》「」『』/\\]`;
-const LOC_SUFFIX = String.raw`(?::\d+(?:-\d+|:\d+)?|#L\d+(?:-L?\d+)?)?`;
+const SEG_CHAR = String.raw`[^\s<>()[\]"'\x60,;:!?，。、；：！？（）【】《》「」『』/\\]`;
+const LOC_SUFFIX = `(?:${LOCATION_PATTERN})?`;
 const END_BOUNDARY = String.raw`(?![A-Za-z0-9_+\\/-]|\.[\w.])`;
 const SPECIAL_BASENAME = String.raw`(?:Dockerfile|Makefile|Gemfile|Procfile|Rakefile|LICENSE|README|CHANGELOG|\.gitignore|\.gitattributes|\.dockerignore|\.npmignore|\.editorconfig|\.env(?:\.[A-Za-z0-9_-]+)?)`;
 const FILENAME = String.raw`(?:${SEG_CHAR}+?\.[A-Za-z0-9]{1,10}|${SPECIAL_BASENAME})${LOC_SUFFIX}${END_BOUNDARY}`;
 const START_BOUNDARY = String.raw`(?<![A-Za-z0-9_@./\\:%$=+~*?}\]\-…])`;
 const ROOT = String.raw`(?:/|~/|\.\.?/|[A-Za-z]:[\\/])`;
+const REL_FOLDER = String.raw`(?:[\w.-]+|(?<!\p{Script=Han})[\p{Script=Han}\d_-]+)`;
 
 const SAFE_PROSE_REGEX = new RegExp(
   [
     String.raw`(?<url>(?:https?|ftp|wss?|mailto|data|sandbox):[^\s<>"'）】，。；：]+)`,
     String.raw`(?<email>[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})`,
-    String.raw`(?<fileUri>file:/[^\s<>"'）】，。；：]+)`,
+    // CommonMark leaves these as plain text. Consume the whole destination
+    // before scanning for individual paths separated by whitespace.
+    String.raw`(?<=\]\()(?<spacedLink>(?:file:/|${ROOT}|${REL_FOLDER}[\\/])[^\n<>"'\x60\[\]]{1,512}?\.[A-Za-z0-9]{1,10}${LOC_SUFFIX}(?:[?#][^()\s]{0,256})?)(?=\))`,
+    String.raw`(?<fileUri>file:/[^\s<>"'）】，。、；：]+)`,
     // Quoted paths can contain spaces, brackets and characters which delimit prose.
     String.raw`(?<quoted>"[^"\n]{1,4096}"|'[^'\n]{1,4096}'|“[^”\n]{1,4096}”|「[^」\n]{1,4096}」)`,
     String.raw`(?<explicitPath>${ROOT}(?:${SEG_CHAR}+[\\/])*?${FILENAME})`,
-    String.raw`(?<relPath>(?:[\w.-]+|(?<!\p{Script=Han})[\p{Script=Han}\d_-]+)(?:[\\/]${SEG_CHAR}+)*?[\\/]${FILENAME})`,
+    String.raw`(?<relPath>${REL_FOLDER}(?:[\\/]${SEG_CHAR}+)*?[\\/]${FILENAME})`,
     // Paths starting with a folder may also contain spaces or parentheses.
-    String.raw`(?<spacedPath>(?:${ROOT}|[\w.-]+[\\/])[^\n<>"'\x60,;:!?，。；：！？【】《》「」『』]{1,512}?\.[A-Za-z0-9]{1,10}${LOC_SUFFIX}${END_BOUNDARY})`,
+    String.raw`(?<spacedPath>(?:${ROOT}|${REL_FOLDER}[\\/])[^\n<>"'\x60,;:!?，。、；：！？【】《》「」『』]{1,512}?\.[A-Za-z0-9]{1,10}${LOC_SUFFIX}${END_BOUNDARY})`,
     String.raw`(?<bareFile>(?:(?:[A-Za-z0-9_][\w.-]*|(?<!\p{Script=Han})[\p{Script=Han}\d_-]+)(?:[ ]?(?:\([^()\n]{1,120}\)|（[^（）\n]{1,120}）))?\.[A-Za-z0-9]{1,10}|\.(?:gitignore|gitattributes|dockerignore|npmignore|editorconfig|env(?:\.[\w-]+)?))${LOC_SUFFIX}${END_BOUNDARY})`,
   ]
     .map((pattern) => START_BOUNDARY + pattern)
@@ -430,7 +441,7 @@ export function splitTextWithFilePaths(text: string): PathTextSegment[] {
     if (groups.quoted) {
       core = core.slice(1, -1);
       start++;
-    } else {
+    } else if (!groups.spacedLink) {
       if (groups.bareFile && text[SAFE_PROSE_REGEX.lastIndex] === "(") continue;
       if (groups.fileUri) core = core.replace(TRAILING_PUNCT_RE, "");
       // In "例如/Users/name/..." a prose prefix can look like a folder.
@@ -438,6 +449,7 @@ export function splitTextWithFilePaths(text: string): PathTextSegment[] {
         core.match(
           /^[\p{Script=Han}]+(?=\/(?:Users|home|tmp|var|etc|private|Volumes|mnt|opt|usr|root)\/)/u
         ) ??
+        core.match(/^(?:(?:文件|报告|结果)?(?:已经|已)?(?:写入|保存|导出|生成|输出)[到至]|请打开)(?=\p{Script=Han})/u) ??
         core.match(
           /^(?:(?:已经|这次|请|已|另)?(?:查看|生成|更新|输出|写入|保存|参考|详见|参见|请见|见|和|与|以及|还有|另见))(?=\p{Script=Han})/u
         );
@@ -446,7 +458,7 @@ export function splitTextWithFilePaths(text: string): PathTextSegment[] {
         core = core.slice(glued[0].length);
       }
     }
-    const parsed = parseFilePathRef(core, { allowBareFilename: true });
+    const parsed = parseFilePathRef(core, { markdownLink: Boolean(groups.spacedLink) });
     if (!parsed) continue;
     if (start > lastIndex) segments.push({ type: "text", value: text.slice(lastIndex, start) });
     segments.push({ type: "file", file: parsed });

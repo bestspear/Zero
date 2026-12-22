@@ -50,8 +50,19 @@ await withRelay(async ({ url }) => {
     await palette("打开产物面板");
     await p.getByText("暂无文档产物").waitFor();
     await p.keyboard.press(shortcut + "+\\");
-    await sidebar.getByText("Second project").hover();
-    await answerRemoval(app, () => p.getByTitle("从列表移除项目").dispatchEvent("click"), true);
+    const project = sidebar.getByText("Second project", { exact: true });
+    await project.hover();
+    assert.equal(await sidebar.getByTitle("从列表移除项目").count(), 0);
+    const remove = p.getByRole("menu").getByRole("menuitem", { name: "删除项目", exact: true });
+    await project.click({ button: "right" });
+    await remove.waitFor();
+    await p.keyboard.press("Escape");
+    await remove.waitFor({ state: "hidden" });
+    assert.equal(await draft(p).inputValue(), "a project draft");
+    await answerRemoval(app, async () => {
+      await project.click({ button: "right" });
+      await remove.click();
+    }, true);
     await sidebar.getByText("Second project").waitFor({ state: "hidden" });
     assert.equal(await draft(p).inputValue(), "");
     console.log(
@@ -75,6 +86,20 @@ await withRelay(async ({ url }) => {
     await palette("打开内置浏览器面板");
     await eventually(async () => (await state()).viewAttached, "webview didn't mount");
     await clickTitle("浏览器全图视角");
+    await button(p, "侧栏模式").waitFor();
+    await clickTitle("Switch to English");
+    await p.locator("aside + .cursor-col-resize").first().hover();
+    await p.mouse.down();
+    await p.mouse.move(160, 240, { steps: 5 });
+    await p.mouse.up();
+    await eventually(async () => (await sidebar.boundingBox()).width === 210, "sidebar did not reach minimum width");
+    await sidebar.locator("[data-project-id]").click({ button: "right" });
+    await p.getByRole("menuitem", { name: "Delete default workspace" }).waitFor();
+    const bounds = await p.getByRole("menu").boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= (await sidebar.boundingBox()).width,
+      "project menu overlaps the native browser");
+    await p.keyboard.press("Escape");
+    await clickTitle("切换为简体中文");
     await button(p, "侧栏模式").click();
     await p.getByTitle("浏览器全图视角", { exact: true }).waitFor();
     await p.keyboard.press(shortcut + "+,");

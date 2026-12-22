@@ -208,7 +208,8 @@ function PreviewProblem({
     .split(/[\\/]/)
     .pop()
     ?.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:[-:]\d+)?)$/i, "");
-  const suggest = reason === "missing" && name && !!window.zeroDesktop?.workspace.findByName;
+  const choices = reason === "missing" ? target.matchingPaths : undefined;
+  const suggest = !choices && reason === "missing" && name && !!window.zeroDesktop?.workspace.findByName;
   useEffect(() => {
     if (!suggest || !name) return;
     let current = true;
@@ -224,6 +225,29 @@ function PreviewProblem({
       current = false;
     };
   }, [root, name, suggest]);
+  if (choices?.length) {
+    return (
+      <div className="h-full overflow-y-auto px-4 py-5">
+        <h3 className="text-sm font-medium text-[var(--text-primary)]">
+          {zh ? "选择要打开的文件" : "Choose a file to open"}
+        </h3>
+        <p className="mt-1 mb-3 text-xs text-[var(--text-muted)]">
+          {zh ? "项目中有多个匹配的文件，请确认路径。" : "Several files match this reference. Check the paths below."}
+        </p>
+        {choices.map(path => (
+          <button
+            key={path}
+            type="button"
+            onClick={() => open({ ...target, path, matchingPaths: undefined, workspacePath: root })}
+            className="flex w-full items-center gap-2 break-all rounded-lg px-2 py-2 text-left font-mono text-xs text-[var(--accent-text)] hover:bg-[var(--bg-hover)]"
+          >
+            <FileCode2 size={14} className="shrink-0" />
+            {path}
+          </button>
+        ))}
+      </div>
+    );
+  }
   return (
     <div className="flex h-full overflow-y-auto px-5 py-6">
       <div className="m-auto w-full max-w-[440px] text-center">

@@ -75,6 +75,45 @@ test("document URLs decode once, preserve literal #, and resolve in the document
   assert.equal(parseFilePathRef("report #1 (v2).md").path, "report #1 (v2).md");
 });
 
+test("rendered links and historical artifacts agree on local names with spaces, hashes and Markdown quoting", () => {
+  for (const [md, path] of [
+    ["[报告](docs/第一%20版#2.md)", "docs/第一 版#2.md"],
+    ["[报告](<docs/第一 版#2.md>)", "docs/第一 版#2.md"],
+    ["[报告](`docs/实际.md`)", "docs/实际.md"],
+    ["[报告](file:///tmp/报告 2026 (1).md)", "/tmp/报告 2026 (1).md"],
+    ["[报告](docs/2025.1 #3.md)", "docs/2025.1 #3.md"],
+    ["[报告](<C:\\Users\\me\\Project A\\报告.md>)", "C:\\Users\\me\\Project A\\报告.md"],
+    ["输出在 资料/第一 版/报告.md", "资料/第一 版/报告.md"],
+    ["文件已保存至资料/报告.md", "资料/报告.md"],
+    ["请打开报告.md", "报告.md"],
+  ]) {
+    const html = render(md);
+    assert.ok(html.includes('title="' + path + '"'), md);
+    assert.deepEqual(files([message(text(md))]), [path.replaceAll("\\", "/")], md);
+  }
+  assert.equal(link("docs/guide.md#contents.md").path, "docs/guide.md");
+  assert.equal(link("docs/README#usage.md").path, "docs/README");
+  assert.equal(link("file:///tmp/notes?cache=1#section.md").path, "/tmp/notes");
+  assert.deepEqual(files([message(text("file:///tmp/a.md、file:///tmp/b.md"))]), ["/tmp/a.md", "/tmp/b.md"]);
+});
+
+test("line and column ranges never become part of a Markdown, code or prose filename", () => {
+  for (const suffix of [":12:4-14:7", ":L12-L14", "#L12C4-L14C7", "#L12:4-L14:7"]) {
+    for (const path of ["src/main.ts", "main.ts"]) {
+      const target = path + suffix;
+      const parsed = link(target);
+      assert.deepEqual([parsed.path, parsed.line, parsed.endLine], [path, 12, 14], target);
+      assert.ok(render("[code](" + target + ")").includes('title="' + path + '"'), target);
+      for (const md of ["`" + target + "`", "见 " + target + "。"]) {
+        assert.ok(render(md).includes('title="' + path + ':12-14"'), md);
+        assert.deepEqual(files([message(text(md))]), [path]);
+      }
+    }
+  }
+  const withQuery = link("file:///tmp/data#2.md?cache=1#L12C2-L15C9");
+  assert.deepEqual([withQuery.path, withQuery.line, withQuery.endLine], ["/tmp/data#2.md", 12, 15]);
+});
+
 test("external links, glob patterns and commands are not local filenames", () => {
   for (const href of [
     "file://example.org/secret.txt",

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { button, configure, desktop, send, shortcut, untilIdle } from "./helpers.mjs";
-import { withRelay } from "./relay.mjs";
+import { tools, withRelay } from "./relay.mjs";
 
 await withRelay(async ({ url, script }) => {
   await desktop(async ({ page: p, app, workspace }, restart) => {
@@ -116,7 +116,8 @@ await withRelay(async ({ url, script }) => {
       "PASS file tree remains separate, retains expanded folders and opens same-named files independently"
     );
     await region("对话记录").getByText("短路径").click();
-    await check("找不到文件");
+    await check("选择要打开的文件");
+    assert.equal(await pageBody().getByRole("alert").count(), 0);
     await button(pageBody(), "docs/report.md").waitFor();
     await button(pageBody(), "second/report.md").waitFor();
     await capture("missing");
@@ -190,5 +191,61 @@ await withRelay(async ({ url, script }) => {
     assert.equal(await tab("预览").count(), 1);
     assert.equal(await tab("文件").count(), 1);
     console.log("PASS artifact list revalidation and rapid search changes never open stale entries");
+
+    // Only the assistant knows where it wrote the reports. The reply uses short
+    // references, and the TypeScript file has never been mentioned by a tool.
+    await p.getByRole("button", { name: /^关闭右侧面板/ }).click();
+    await p.keyboard.press(shortcut + "+n");
+    await p.evaluate(() => window.zeroDesktop.agent.updateConfig({ autoApprove: true, fullAccess: false }));
+    write("docs/uniqueHelper.ts", "export const nestedOnly = 7419;");
+    const docTitle = "计划纪要.md";
+    const openReply = (label) => region("对话记录").getByText(label, { exact: true }).click();
+    script.push(
+      tools(
+        ["fs", { action: "write", path: "reports/result.md", content: "# 任务结果\n\n实际输出内容" }],
+        ["fs", { action: "write", path: "reports/details/summary.md", content: "# 分项明细" }],
+        ["artifact", { action: "write", title: docTitle, content: "# 仅保存在会话中的纪要" }]
+      ),
+      [
+        "查看 [本轮结果](result.md) 和 [定位到正文](result.md#L3)。",
+        "另见 [子目录简写](details/summary.md) 和 [会话文档](计划纪要.md)。",
+        "源码见 `uniqueHelper.ts`，另有 [根目录原件](actual.txt) 和 [另一份](docs/actual.txt)。",
+      ].join("\n\n")
+    );
+    await send(p, "生成报告和会话文档");
+    await region("对话记录").getByText("本轮结果", { exact: true }).waitFor();
+    await untilIdle(p);
+    assert.ok(existsSync(join(workspace, "reports/result.md")));
+    assert.equal(existsSync(join(workspace, docTitle)), false);
+    await openReply("本轮结果");
+    await check("任务结果");
+    await openReply("子目录简写");
+    await check("分项明细");
+    write("result.md", "# 新增的原路径文件");
+    await openReply("本轮结果");
+    await check("新增的原路径文件");
+    rmSync(join(workspace, "result.md"));
+    console.log("PASS conversation links open a generated file by basename and trailing directory path");
+
+    ({ page: p } = await restart());
+    await openReply("本轮结果");
+    await check("任务结果");
+    await openReply("定位到正文");
+    await check("L3");
+    await pageBody().getByRole("row").filter({ hasText: "实际输出内容" }).waitFor();
+    await openReply("子目录简写");
+    await check("分项明细");
+    await openReply("uniqueHelper.ts");
+    await check("export const nestedOnly = 7419;");
+    await openReply("根目录原件");
+    await check("WRONG_root");
+    await openReply("另一份");
+    await check("NESTED_content");
+    console.log("PASS restored links retain line numbers, resolve a unique nested code file and prefer exact paths");
+    await openReply("会话文档");
+    await region("产物详情").getByText("仅保存在会话中的纪要", { exact: true }).waitFor();
+    assert.equal(await pageBody().count(), 0);
+    assert.equal(existsSync(join(workspace, docTitle)), false);
+    console.log("PASS a filename matching a saved conversation document opens its content without a disk copy");
   });
 });

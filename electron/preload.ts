@@ -38,7 +38,7 @@ const desktopApi: Desktop = {
   workspace: {
     ...requests("workspace", [
       "getDefault", "resolveFolder", "confirmRemoval", "pickFolder", "pickFiles", "listDir",
-      "readFile", "checkFiles", "findByName", "previewFile", "savePastedImage", "searchFiles",
+      "readFile", "checkFiles", "findByName", "findHistoryFiles", "previewFile", "savePastedImage", "searchFiles",
     ]),
     getDroppedFilePath: file => webUtils.getPathForFile(file),
   },

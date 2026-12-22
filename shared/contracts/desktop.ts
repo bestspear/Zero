@@ -50,6 +50,7 @@ export interface ZeroDesktopAPI {
     readFile: (root: string, relPath: string) => Promise<FileContent>;
     checkFiles: (root: string, paths: string[]) => Promise<FileCheck[]>;
     findByName: (root: string, name: string) => Promise<string[]>;
+    findHistoryFiles: (root: string, names: string[]) => Promise<string[]>;
     previewFile?: (
       root: string,
       targetPath: string,

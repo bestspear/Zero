@@ -1,8 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  BarChart3,
   Folder,
-  Gauge,
   Loader2,
   PanelLeftOpen,
   PanelRightClose,
@@ -14,7 +12,7 @@ import {
 import { isMacDesktop } from "../services/desktopBridge";
 import { backgroundActivity } from "../store/conversationActivity";
 import { useAppStore, useI18n } from "../store/useAppStore";
-import { formatBytesCompact, formatCost, formatTokensCompact } from "./UsageBillingPanel";
+import { SessionDashboard } from "./SessionDashboard";
 
 export const TopBar: React.FC = () => {
   const t = useI18n();
@@ -33,23 +31,8 @@ export const TopBar: React.FC = () => {
   const runningTasks = useAppStore((s) => s.runningTasks);
   const subagents = useAppStore((s) => s.subagentsById);
   const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
-  const usageSnapshot = useAppStore((s) => s.usageSnapshot);
-  const openSettingsTab = useAppStore((s) => s.openSettingsTab);
 
   const activeConv = conversations.find((c) => c.id === activeConversationId);
-  const sessionUsage = usageSnapshot?.sessionTotals?.[activeConversationId];
-  const context = useAppStore((s) => s.contextByConversation[activeConversationId]);
-  const restoreContext = useAppStore((s) => s.restoreContextSnapshot);
-  const needsContext = !context && activeConv?.status === "idle" && Boolean(activeConv.messages?.length);
-  useEffect(() => {
-    if (needsContext) void restoreContext(activeConversationId);
-  }, [activeConversationId, needsContext, restoreContext]);
-  const budgetExceeded = Boolean(
-    (usageSnapshot?.billing.dailyBudgetUsd &&
-      usageSnapshot.todaySummary.costUsd >= usageSnapshot.billing.dailyBudgetUsd) ||
-      (usageSnapshot?.billing.monthlyBudgetUsd &&
-        usageSnapshot.monthSummary.costUsd >= usageSnapshot.billing.monthlyBudgetUsd)
-  );
   const activity = useMemo(() => backgroundActivity(runningTasks, subagents), [runningTasks, subagents]);
   const waitingSubagentId = activity.waitingApproval.get(activeConversationId);
   const primaryWaiting = activeConv?.status === "waiting_approval";
@@ -188,53 +171,14 @@ export const TopBar: React.FC = () => {
         </div>
       )}
 
-      {/* Current prompt occupancy and the cumulative usage ledger are separate. */}
       <div className="flex shrink-0 items-center gap-1">
-        {context?.compactionTriggerTokens && (
-          <button
-            type="button"
-            onClick={() => setSidePaneTab("trace")}
-            title={
-              (isZh ? "上下文占用 " : "Context ") + context.totalTokens.toLocaleString() +
-              " / " + context.contextWindowTokens.toLocaleString() +
-              (isZh ? " · 自动压缩触发 " : " · Auto-compact at ") +
-              context.compactionTriggerTokens.toLocaleString() + " tokens"
-            }
-            className="no-drag hidden h-7 items-center gap-1 rounded-lg px-1.5 text-[11px] tabular-nums text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] @[800px]:inline-flex"
-          >
-            <Gauge size={14} />
-            {isZh ? "上下文" : "Context"} {Math.floor(context.totalTokens * 100 / context.contextWindowTokens)}%
-          </button>
+        {activeConv && (
+          <SessionDashboard
+            key={activeConv.id}
+            conversation={activeConv}
+            background={waitingSubagentId ? "waiting_approval" : activity.running.has(activeConv.id) ? "running" : "idle"}
+          />
         )}
-        <button
-          type="button"
-          onClick={() => openSettingsTab("usage")}
-          title={
-            sessionUsage && usageSnapshot
-              ? isZh
-                ? `本会话累计 ${formatCost(sessionUsage.costUsd, usageSnapshot.billing)} · ${formatTokensCompact(sessionUsage.totalTokens)} tokens · ${formatBytesCompact(sessionUsage.totalBytes)} 流量 · ${sessionUsage.requests} 次调用（点击查看计费与流量统计）`
-                : `Session total ${formatCost(sessionUsage.costUsd, usageSnapshot.billing)} · ${formatTokensCompact(sessionUsage.totalTokens)} tokens · ${formatBytesCompact(sessionUsage.totalBytes)} traffic · ${sessionUsage.requests} calls (click for Usage & Billing)`
-              : isZh
-                ? "计费与流量统计"
-                : "Usage & Billing"
-          }
-          className={`no-drag hidden h-7 items-center gap-1.5 rounded-lg border px-2 font-mono text-[11px] transition @[560px]:inline-flex ${
-            budgetExceeded
-              ? "border-rose-500/40 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20"
-              : "border-transparent text-[var(--text-muted)] hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          }`}
-        >
-          <BarChart3 className="h-3.5 w-3.5 shrink-0" />
-          {sessionUsage && usageSnapshot ? (
-            <>
-              <span>{formatCost(sessionUsage.costUsd, usageSnapshot.billing)}</span>
-              <span className="opacity-35">·</span>
-              <span>{isZh ? "累计" : "Total"} {formatTokensCompact(sessionUsage.totalTokens)}</span>
-            </>
-          ) : (
-            <span className="font-sans text-[11.5px]">{isZh ? "统计" : "Usage"}</span>
-          )}
-        </button>
 
         <button
           type="button"

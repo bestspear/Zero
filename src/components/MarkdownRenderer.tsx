@@ -22,7 +22,9 @@ import {
 } from "lucide-react";
 import { openExternalUrl, previewWorkspaceFile } from "../services/desktopBridge";
 import { useAppStore, useI18n } from "../store/useAppStore";
-import { useHistoryFileIssue } from "../store/useSessionFiles";
+import { HistoryFileChecks, useHistoryFileIssue } from "../store/useSessionFiles";
+import { canResolveReference } from "../store/historyReferences";
+import { normalizeArtifactPath } from "../store/sessionArtifacts";
 import {
   formatCompactFileLabel,
   parseFilePathRef,
@@ -83,7 +85,7 @@ function FileChip({
   // Never insert a competing button that opens the label in the workspace root.
   const issue = useHistoryFileIssue(file.path);
   if (React.useContext(InsideLink)) return <>{displayText || file.raw}</>;
-  if (issue?.reason === "missing" && file.category === "code" && !/[\\/]/.test(file.path)) {
+  if (issue?.reason === "missing" && !/[\\/]/.test(file.path)) {
     return displayText ? <code>{displayText}</code> : <>{file.raw}</>;
   }
   const Icon = getCategoryIcon(file.category);
@@ -134,6 +136,10 @@ const MarkdownImage: React.FC<{
     () => (src && !isRemoteOrData ? parseFilePathRef(src, { markdownLink: true }) : null),
     [src, isRemoteOrData]
   );
+  const history = React.useContext(HistoryFileChecks);
+  const imagePath = localRef && !baseDir && history && canResolveReference(localRef.path)
+    ? history.files?.get(normalizeArtifactPath(localRef.path, history.root))?.resolvedPath
+    : undefined;
 
   useEffect(() => {
     if (!localRef) return;
@@ -141,7 +147,7 @@ const MarkdownImage: React.FC<{
     setDataSrc(null);
     setFailed(false);
 
-    void previewWorkspaceFile(workspacePath, relativeToDocument(localRef.path, baseDir))
+    void previewWorkspaceFile(workspacePath, imagePath || relativeToDocument(localRef.path, baseDir))
       .then((res) => {
         if (cancelled) return;
         if ((res.kind === "image" || res.kind === "svg") && res.base64) {
@@ -157,7 +163,7 @@ const MarkdownImage: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [localRef, workspacePath, baseDir]);
+  }, [localRef, workspacePath, baseDir, imagePath]);
 
   if (!src) return <>{alt}</>;
 
@@ -304,31 +310,46 @@ function safeUrlTransform(url: string): string {
   if (!trimmed) return "";
   // Block dangerous script/data schemes while explicitly preserving `file://`, `https://`, `http://`, `mailto:`, `#`, and relative/local paths
   if (/^(javascript|vbscript|data):/i.test(trimmed)) return "";
-  if (/^(https?:|file:|mailto:|#|\/|\.|~|[A-Za-z]:[\\/])/i.test(trimmed)) return trimmed;
-  if (/^[\w.-]+:\d+(?::\d+|-\d+)?$/.test(trimmed)) return trimmed;
+  if (/^(https?:|file:|mailto:|#|\/|\.|~|[A-Za-z]:(?:[\\/]|%5c))/i.test(trimmed)) return trimmed;
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
-  return "";
+  // A bare filename followed by a source location can resemble a URL scheme.
+  return parseFilePathRef(trimmed, { markdownLink: true })?.line ? trimmed : "";
 }
 
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
   ({ content, className = "", workspacePath, baseDir }) => {
     const t = useI18n();
     const openFilePreview = useAppStore((s) => s.openFilePreview);
+    const history = React.useContext(HistoryFileChecks);
     const activeWorkspacePath = useAppStore((s) => {
       const active = s.conversations.find((c) => c.id === s.activeConversationId);
       return workspacePath || active?.workspacePath || s.workspace.path;
     });
 
     const handleOpenDetectedFile = useCallback(
-      (file: DetectedFilePath) => {
+      async (file: DetectedFilePath) => {
+        let path = relativeToDocument(file.path, baseDir);
+        let matchingPaths: string[] | undefined;
+        if (!baseDir && history?.root === activeWorkspacePath && canResolveReference(file.path)) {
+          const conversation = useAppStore.getState().activeConversationId;
+          const ref = await history.resolve(file.path);
+          if (useAppStore.getState().activeConversationId !== conversation) return;
+          if (ref?.artifactId) {
+            useAppStore.getState().openArtifact(ref.artifactId);
+            return;
+          }
+          if (ref?.resolvedPath) path = ref.resolvedPath;
+          matchingPaths = ref?.choices;
+        }
         openFilePreview({
-          path: relativeToDocument(file.path, baseDir),
+          path,
+          matchingPaths,
           line: file.line,
           endLine: file.endLine,
           workspacePath: activeWorkspacePath,
         });
       },
-      [activeWorkspacePath, baseDir, openFilePreview]
+      [activeWorkspacePath, baseDir, openFilePreview, history]
     );
 
     const renderTextWithFileChips = useCallback(

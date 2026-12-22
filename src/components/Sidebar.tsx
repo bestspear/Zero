@@ -15,10 +15,10 @@ import {
   Search,
   Settings,
   Sun,
-  Trash2,
   X,
 } from "lucide-react";
-import { ConversationMenu, titleColorClasses, type ConversationMenuAnchor } from "./ConversationMenu";
+import { ConversationMenu, titleColorClasses } from "./ConversationMenu";
+import { SidebarMenu, type SidebarMenuAnchor } from "./SidebarMenu";
 import type { Messages } from "../i18n/translations";
 import { isMacDesktop } from "../services/desktopBridge";
 import { backgroundActivity } from "../store/conversationActivity";
@@ -64,6 +64,8 @@ function formatRelative(ts: number, t: Messages): string {
   return t.common.daysAgo(Math.floor(hrs / 24));
 }
 
+type RowKind = "conversation" | "project";
+
 export const Sidebar: React.FC = () => {
   const t = useI18n();
   const locale = useAppStore((s) => s.locale);
@@ -97,9 +99,10 @@ export const Sidebar: React.FC = () => {
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
-  const [menu, setMenu] = useState<ConversationMenuAnchor | null>(null);
+  const [menu, setMenu] = useState<(SidebarMenuAnchor & { kind: RowKind }) | null>(null);
   const dismissMenu = useCallback(() => setMenu(null), []);
-  const menuTarget = menu && conversations.find(c => c.id === menu.id);
+  const menuTarget = menu?.kind === "conversation" && conversations.find(c => c.id === menu.id);
+  const projectTarget = menu?.kind === "project" && projects.find(p => p.id === menu.id);
   const [forking, setForking] = useState(false);
   const [forkError, setForkError] = useState("");
   const activity = useMemo(
@@ -112,6 +115,11 @@ export const Sidebar: React.FC = () => {
       [...conversations]
         .filter((c) => c.pinned)
         .sort(compareConversationsByUserInput),
+    [conversations]
+  );
+
+  const standalone = useMemo(() =>
+    conversations.filter(c => !c.projectId && !c.pinned).sort(compareConversationsByUserInput),
     [conversations]
   );
 
@@ -170,11 +178,12 @@ export const Sidebar: React.FC = () => {
     const isProject = "path" in target;
     const count = isProject ? conversations.filter((c) => c.projectId === target.id).length : 1;
     const message = isProject
-      ? zh ? `移除项目“${target.name}”并删除其中的 ${count} 条对话？` : `Remove “${target.name}” and delete its ${count} conversations?`
+      ? zh ? `删除“${target.name}”及其中的 ${count} 条对话？` : `Delete “${target.name}” and its ${count} ${count === 1 ? "conversation" : "conversations"}?`
       : zh ? `删除对话“${target.title}”？` : `Delete “${target.title}”?`;
-    const detail = zh
+    const warning = zh
       ? "正在运行的相关任务会停止，草稿、队列和会话内保存的产物将一并删除，无法撤销。磁盘上的项目文件会保留。"
       : "Related tasks will stop. Drafts, queued messages and saved artifacts will be permanently deleted. Project files on disk will be kept.";
+    const detail = isProject ? [target.path, warning].join("\n\n") : warning;
     const confirmed = window.zeroDesktop
       ? await window.zeroDesktop.workspace.confirmRemoval(message, detail, zh)
       : window.confirm(message + "\n\n" + detail);
@@ -183,10 +192,35 @@ export const Sidebar: React.FC = () => {
     else deleteConversation(target.id);
   };
 
+  const rowActions = (kind: RowKind, id: string, activate: () => void, editing = false): React.HTMLAttributes<HTMLDivElement> => ({
+    role: "group",
+    tabIndex: editing ? -1 : 0,
+    "aria-haspopup": "menu",
+    "aria-expanded": menu?.kind === kind && menu.id === id,
+    onClick: editing ? undefined : activate,
+    onContextMenu: event => {
+      if (editing) return; // Keep the native edit menu while renaming.
+      event.preventDefault();
+      setMenu({ kind, id, x: event.clientX, y: event.clientY, row: event.currentTarget });
+    },
+    onKeyDown: event => {
+      if (editing || event.target !== event.currentTarget) return;
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+        event.preventDefault();
+        const row = event.currentTarget;
+        const rect = row.getBoundingClientRect();
+        setMenu({ kind, id, x: rect.left + 16, y: rect.bottom, row });
+      } else if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        activate();
+      }
+    },
+  });
+
   const renderConversationRow = (conv: Conversation, indented: boolean) => {
     const isActive = conv.id === activeConversationId;
     const isEditing = editingId === conv.id;
-    const menuOpen = menuTarget?.id === conv.id;
+    const menuOpen = menu?.kind === "conversation" && menu.id === conv.id;
     const waitingApproval = conv.status === "waiting_approval" || activity.waitingApproval.has(conv.id);
     const isSessionRunning = conv.status === "running" || activity.running.has(conv.id);
 
@@ -194,29 +228,8 @@ export const Sidebar: React.FC = () => {
       <div
         key={conv.id}
         data-conversation-id={conv.id}
-        tabIndex={isEditing ? -1 : 0}
-        role="group"
         aria-label={conv.title}
-        aria-haspopup="menu"
-        aria-expanded={menuOpen}
-        onContextMenu={event => {
-          if (isEditing) return; // Preserve the native edit menu while renaming.
-          event.preventDefault();
-          setMenu({ id: conv.id, x: event.clientX, y: event.clientY, row: event.currentTarget });
-        }}
-        onKeyDown={event => {
-          if (isEditing || event.target !== event.currentTarget) return;
-          if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-            event.preventDefault();
-            const row = event.currentTarget;
-            const rect = row.getBoundingClientRect();
-            setMenu({ id: conv.id, x: rect.left + 16, y: rect.bottom, row });
-          } else if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            selectConversation(conv.id);
-          }
-        }}
-        onClick={() => !isEditing && selectConversation(conv.id)}
+        {...rowActions("conversation", conv.id, () => selectConversation(conv.id), isEditing)}
         onDoubleClick={event => {
           if (!isEditing && !(event.target as Element).closest("button")) startRename(conv);
         }}
@@ -294,19 +307,23 @@ export const Sidebar: React.FC = () => {
     const bucket = convsByProject.get(project.id) ?? { unpinned: [], pinnedCount: 0 };
     const isActiveProj = project.id === activeProjectId;
     const isOpen = !project.collapsed;
+    const menuOpen = menu?.kind === "project" && menu.id === project.id;
+    const activate = () => {
+      void selectProject(project.id);
+      if (project.collapsed) toggleProjectCollapse(project.id);
+    };
 
     return (
       <div key={project.id} className="mb-2.5">
         {/* Project Header Row */}
         <div
-          onClick={() => {
-            void selectProject(project.id);
-            if (project.collapsed) {
-              toggleProjectCollapse(project.id);
-            }
-          }}
+          data-project-id={project.id}
+          aria-label={project.name}
+          {...rowActions("project", project.id, activate)}
           title={project.path}
-          className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded-lg px-1.5 py-1.5 text-[13px] transition-colors ${
+          className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded-lg px-1.5 py-1.5 text-[13px] transition-colors focus-visible:outline-1 focus-visible:outline-[var(--border-focus)] ${
+            menuOpen ? "ring-1 ring-inset ring-[var(--border-focus)]" : ""
+          } ${
             isActiveProj
               ? "text-[var(--text-primary)]"
               : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -336,7 +353,7 @@ export const Sidebar: React.FC = () => {
             <span className="truncate font-medium">{project.name}</span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+          <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
             <button
               type="button"
               title={t.sidebar.newConversationInProject}
@@ -348,19 +365,6 @@ export const Sidebar: React.FC = () => {
             >
               <Plus className="h-3.5 w-3.5" />
             </button>
-            {!project.isDefault && (
-              <button
-                type="button"
-                title={t.sidebar.removeProject}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void confirmRemoval(project);
-                }}
-                className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-500/15 hover:text-rose-400"
-              >
-                <Trash2 className="h-3 w-3" />
-              </button>
-            )}
           </div>
         </div>
 
@@ -460,6 +464,15 @@ export const Sidebar: React.FC = () => {
           </div>
         )}
 
+        {standalone.length > 0 && (
+          <div className="mb-4">
+            <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+              {t.palette.groups.conversations}
+            </div>
+            <div className="space-y-0.5">{standalone.map(conv => renderConversationRow(conv, false))}</div>
+          </div>
+        )}
+
         <div>
           <div className="mb-1 flex items-center justify-between px-2 py-1">
             <span className="text-[11px] font-medium text-[var(--text-muted)]">
@@ -479,6 +492,16 @@ export const Sidebar: React.FC = () => {
         </div>
       </div>
 
+      {menu && projectTarget && (
+        <SidebarMenu
+          anchor={menu}
+          label={locale === "zh-CN" ? "项目操作" : "Project actions"}
+          actions={[{ label: t.sidebar.newConversationInProject, icon: Plus, run: () => createConversation(projectTarget.id) }]}
+          deleteLabel={projectTarget.isDefault ? t.sidebar.removeDefault : t.sidebar.removeProject}
+          onDelete={() => void confirmRemoval(projectTarget)}
+          dismiss={dismissMenu}
+        />
+      )}
       {menu && menuTarget && (
         <ConversationMenu
           anchor={menu}

@@ -27,7 +27,7 @@ export function forkTimeline(
     id, title, titleIsCustom: true, titleColor: undefined, pinned: false,
     workspacePath: snapshot.workspacePath,
     createdAt: snapshot.createdAt, updatedAt: snapshot.createdAt, lastUserInputAt: snapshot.createdAt,
-    status: "idle", liveFocus: undefined, liveRetry: undefined, activeRunId: undefined,
+    status: "idle", liveFocus: undefined, liveRetry: undefined, activeRunId: undefined, loopRound: undefined,
   };
   const pending = new Set(snapshot.pendingRunIds);
   const keys = new Map<string, string>();
