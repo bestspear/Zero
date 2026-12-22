@@ -3,7 +3,9 @@ import { AlertCircle, CheckCircle2, Circle, Loader2, PauseCircle, XCircle } from
 import type { StepItem } from "../types/agent";
 
 export function activePlanStep(steps: StepItem[]) {
-  return steps.find(s => s.status === "in_progress") ?? steps.find(s => s.status === "pending");
+  return steps.find(s => s.status === "in_progress")
+    ?? steps.find(s => s.status === "failed")
+    ?? steps.find(s => s.status === "pending");
 }
 
 export function planProgress(steps: StepItem[]) {
@@ -49,32 +51,37 @@ interface PlanStepsProps {
   steps: StepItem[];
   isRunning: boolean;
   isZh: boolean;
-  pinned?: boolean;
   compact?: boolean;
 }
 
-export function PlanSteps({ steps, isRunning, isZh, pinned, compact }: PlanStepsProps) {
+export function PlanSteps({ steps, isRunning, isZh, compact }: PlanStepsProps) {
   const active = activePlanStep(steps);
   const activeRef = useRef<HTMLLIElement>(null);
   const listRef = useRef<HTMLOListElement>(null);
   useLayoutEffect(() => {
     const list = listRef.current;
     const current = activeRef.current;
-    if (!pinned || !list || !current) return;
-    // An insertion or a longer anchor can move the same active step out of
-    // view. Scroll only the dock, leaving the conversation and queue alone.
-    const bounds = list.getBoundingClientRect();
-    const row = current.getBoundingClientRect();
-    if (row.top < bounds.top || row.height > bounds.height) list.scrollTop += row.top - bounds.top;
-    else if (row.bottom > bounds.bottom) list.scrollTop += row.bottom - bounds.bottom;
-  }, [pinned, steps]);
+    if (!list || !current) return;
+    // Queue changes and window resizing can shrink the list even when the
+    // steps haven't changed. Scroll only the dock, never the conversation.
+    const revealCurrent = () => {
+      const bounds = list.getBoundingClientRect();
+      const row = current.getBoundingClientRect();
+      if (row.top < bounds.top || row.height > bounds.height) list.scrollTop += row.top - bounds.top;
+      else if (row.bottom > bounds.bottom) list.scrollTop += row.bottom - bounds.bottom;
+    };
+    revealCurrent();
+    const resize = new ResizeObserver(revealCurrent);
+    resize.observe(list);
+    return () => resize.disconnect();
+  }, [steps]);
 
   return (
     <ol
       ref={listRef}
-      className={`border-t border-[var(--border-subtle)] ${pinned
-        ? "space-y-0.5 overflow-y-auto text-[12px] " + (compact ? "max-h-32 px-2.5 py-1.5" : "max-h-36 px-3 py-2")
-        : "space-y-1 px-3.5 py-2.5 text-[12.5px]"}`}
+      className={`min-h-0 space-y-0.5 overflow-y-auto border-t border-[var(--border-subtle)] text-[12px] ${
+        compact ? "max-h-32 px-2.5 py-1.5" : "max-h-36 px-3 py-2"
+      }`}
     >
       {steps.map(step => {
         const inProgress = step.status === "in_progress";

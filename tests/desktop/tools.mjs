@@ -105,7 +105,7 @@ try {
       );
       assert.equal(readFileSync(path.join(workspace, "note.txt"), "utf8"), "second");
       assert.match(outputs(), /second/);
-      await text("1/1").last().waitFor();
+      assert.equal(await p.locator('[data-plan-dock], [data-plan-timeline], [data-tool="plan"]').count(), 0);
       assert.equal(
         (await p.evaluate(() => window.zeroDesktop.agent.listSessions()))[0].currentPlan[0].status,
         "done"

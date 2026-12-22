@@ -306,6 +306,7 @@ function isSyntheticUserMessage(content: string, synthetic?: boolean): boolean {
     content.startsWith("[SUBAGENT FAILED") ||
     content.startsWith("[TASK FAILED") ||
     content.startsWith("[Plan Gate]") ||
+    content.startsWith("[Plan Recovery]") ||
     content.startsWith("[Session Context Continued]") ||
     content.startsWith("[Continue]") ||
     content.startsWith("[异步回调到达") ||
@@ -354,6 +355,9 @@ export class AgentLoopEngine {
     steering?: AbortController;
     callbackWakeup: boolean;
     absorbedInputs: Set<string>;
+    // Survive loop re-entry and tool calls. A user steer gets a new visible run ID.
+    planRecoveryRunId?: string;
+    declinedRunId?: string;
     nextStep: number;
     partialReply?: () => string;
     batchResults?: Map<string, Extract<MiddleMessage, { role: "tool" }>>;
@@ -1807,6 +1811,7 @@ export class AgentLoopEngine {
     const currentBase = () => ({ runId: activeRunId, conversationId: session.id });
     let lastAssistantText = "";
     let consecutivePlanNudges = 0;
+    let planReviewFocus: string | undefined;
     let emptyReplyRetries = 0;
     let lastCompactionIter = -10;
     let toolRoundsThisTurn = 0;
@@ -1937,6 +1942,7 @@ export class AgentLoopEngine {
       }
 
       consecutivePlanNudges = 0;
+      planReviewFocus = undefined;
       toolRoundsThisTurn = 0;
       planReminderSent = false;
       emptyReplyRetries = 0;
@@ -2178,26 +2184,29 @@ export class AgentLoopEngine {
       // 3. Stream LLM response (recover only from explicit upstream context overflow)
       let response: Awaited<ReturnType<typeof callLlm>> | null = null;
       let overflowRecoveries = 0;
+      let textBlockId: string;
 
       while (true) {
         if (emitToUi) {
           hooks.emit({
             ...currentBase(),
             type: "focus_updated",
-            focus:
+            focus: planReviewFocus ?? (
               iter === 0 && overflowRecoveries === 0
                 ? isZh
                   ? "正在思考与规划..."
                   : "Reasoning..."
                 : isZh
                   ? `Agent Loop 第 ${iter + 1} 轮推理...`
-                  : `Agent Loop iteration ${iter + 1}...`,
+                  : `Agent Loop iteration ${iter + 1}...`
+            ),
           });
+          planReviewFocus = undefined;
         }
 
         const attemptSuffix = overflowRecoveries > 0 ? `-r${overflowRecoveries}` : "";
         const thinkBlockId = `${activeRunId}-think-${stepId}${attemptSuffix}`;
-        const textBlockId = `${activeRunId}-text-${stepId}${attemptSuffix}`;
+        textBlockId = `${activeRunId}-text-${stepId}${attemptSuffix}`;
         let thinkStart = Date.now();
         let sawThinking = false;
         let emittedAnyThinking = false;
@@ -2647,57 +2656,54 @@ export class AgentLoopEngine {
         }
         emptyReplyRetries = 0;
 
-        // Plan Completion Gate: do NOT let the model silently abandon pending/in_progress plan steps
-        // unless:
-        // - `plan` tool is unavailable to this session (e.g. a restricted subagent), OR
-        // - background tasks are actively running (yielding for async callbacks), OR
-        // - this is a fresh follow-up turn (`new_turn`) where the user sent a brief 1-turn message
-        //   (e.g. "你好" or a quick question) and the agent answered directly without launching tools, OR
-        // - it already confirmed it is blocked on user input after consecutive nudges.
-        const hasPlanTool = compiled.tools.some((t) => t.name === "plan");
-        const unfinishedSteps = session.currentPlan.filter(
-          (s) => s.status === "pending" || s.status === "in_progress"
-        );
-        const hasRunningBgTasks = this.taskManager.listRunningTasks(session.id).length > 0;
-        const isDirectFollowUpReply =
-          activePlanContinuityMode === "new_turn" &&
-          toolRoundsThisTurn === 0 &&
-          !resumeNote &&
-          response.text.trim().length > 0;
-        if (
-          hasPlanTool &&
-          unfinishedSteps.length > 0 &&
-          !hasRunningBgTasks &&
-          !isDirectFollowUpReply &&
-          consecutivePlanNudges < 2
-        ) {
-          consecutivePlanNudges += 1;
-          const remainingLines = unfinishedSteps
-            .map((s) => `- ${s.id} [${s.status}]: ${s.title}`)
-            .join("\n");
-          if (emitToUi) {
-            hooks.emit({
-              ...currentBase(),
-              type: "focus_updated",
-              focus: isZh
-                ? `还有 ${unfinishedSteps.length} 项待处理，正在核对目标与最新结果...`
-                : `Checking ${unfinishedSteps.length} open step(s) against the goal and latest results...`,
-            });
-          }
-          session.middleMessages.push({
-            role: "user",
-            content: [
-              `[Plan Gate] ${unfinishedSteps.length}/${session.currentPlan.length} step(s) in your Current Plan are still unfinished:`,
-              remainingLines,
-              "",
+        // A worker reports its failure to the parent. Only the primary
+        // session can choose a different route for the user's whole goal.
+        const failed = session.currentPlan.filter(s => s.status === "failed");
+        const pending = session.currentPlan.filter(s => s.status === "pending" || s.status === "in_progress");
+        const recovering = session.role === "primary" && failed.length > 0;
+        // A new prompt or steer may have nothing to do with the previous plan.
+        // Wait for the model to explicitly adopt/edit it, except on Resume.
+        const inherited = activePlanContinuityMode !== undefined &&
+          !(resumeNote && activePlanContinuityMode === "new_turn");
+        const shouldReview = recovering
+          ? run.planRecoveryRunId !== activeRunId
+          : pending.length > 0 && consecutivePlanNudges < 2;
+        if (shouldReview && !inherited && run.declinedRunId !== activeRunId &&
+            compiled.tools.some(t => t.name === "plan") &&
+            !this.taskManager.listRunningTasks(session.id).length) {
+          let content: string;
+          if (recovering) {
+            // One corrective pass for all failed goals. An unchanged failure
+            // must not fall through to the ordinary reminder after a tool call.
+            run.planRecoveryRunId = activeRunId;
+            planReviewFocus = isZh ? `正在复查 ${failed.length} 项失败目标，尝试其他方法…`
+              : `Reviewing ${failed.length} failed step(s) and checking alternatives…`;
+            content = [
+              "[Plan Recovery] Resolve the failed steps that still serve the current user goal:",
+              ...failed.map(s => `- ${s.id}: ${s.title}${s.anchor ? " | " + s.anchor : ""}`),
+              "Separate failed attempts from unmet requirements. Preserve verified work.",
+              "If another verified route already met the same requirement, use plan.update now to change the obsolete failed route to skipped. Keep the failure cause and replacement in anchor. Do not repeat the work.",
+              "Otherwise check the cause, revise the plan and verify a feasible alternative before marking it done. Never retry a denied action, bypass approval, or repeat an action with uncertain side effects.",
+              "If still blocked, keep the step failed, record the cause in anchor and explain what is needed.",
+              "Your previous draft is being replaced. Give one self-contained answer to the user without plan bookkeeping.",
+            ].join("\n");
+            // Retract only this provisional answer, retaining it in the model
+            // history and as interrupted text if the recovery is stopped.
+            if (emitToUi) hooks.emit({ ...currentBase(), type: "block_reset", blockId: textBlockId });
+          } else {
+            consecutivePlanNudges += 1;
+            planReviewFocus = isZh ? `还有 ${pending.length} 项待处理，正在核对目标与最新结果...`
+              : `Checking ${pending.length} open step(s) against the goal and latest results...`;
+            content = [
+              `[Plan Gate] ${pending.length}/${session.currentPlan.length} step(s) in your Current Plan are still unfinished:`,
+              ...pending.map(s => `- ${s.id} [${s.status}]: ${s.title}`),
               "Check the current user goal and latest evidence before doing more work.",
               "Use plan to record verified progress, skip obsolete steps, add relevant checks with anchors or replace the route with set.",
               "Continue only work that still advances the requested outcome. Do not mark unverified work done.",
               "If blocked, explain the constraint and what is needed. Respect any instruction to pause or stop.",
-            ].join("\n"),
-            timestamp: Date.now(),
-            synthetic: true,
-          });
+            ].join("\n");
+          }
+          session.middleMessages.push({ role: "user", content, timestamp: Date.now(), synthetic: true });
           this.sessionStore.update(session);
           continue;
         }
@@ -2835,6 +2841,7 @@ export class AgentLoopEngine {
               signal: approvalSignal,
               ...info,
             });
+            if (decision === "rejected" && !approvalSignal.aborted) run.declinedRunId = activeRunId;
             return approvalSignal.aborted ? "rejected" : decision;
           },
           onPlanUpdated: (steps: PlanStep[]) => {

@@ -1,59 +1,33 @@
-import React, { useState } from "react";
+import React from "react";
 import {
-  ArrowUpRight, CheckCircle2, ChevronDown, ChevronRight, FileText, ShieldAlert, XCircle,
+  ArrowUpRight, CheckCircle2, FileText, ShieldAlert, XCircle,
 } from "lucide-react";
 import { useAppStore, useI18n } from "../store/useAppStore";
 import type {
-  ApprovalBlock, ArtifactRefBlock, AssistantBlock, StepsBlock,
+  ApprovalBlock, ArtifactRefBlock, AssistantBlock, AssistantMessage,
 } from "../types/agent";
-import { PlanCounts, PlanSteps, planProgress } from "./PlanSteps";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { ThinkingView } from "./timeline/ThinkingView";
 import { ToolCallView } from "./timeline/ToolCallView";
 
-const StepsView: React.FC<{ block: StepsBlock; isRunning?: boolean }> = ({
-  block,
-  isRunning = false,
-}) => {
-  const t = useI18n();
-  const [collapsed, setCollapsed] = useState(false);
-  const isZh = useAppStore(s => s.locale === "zh-CN");
-  const progress = planProgress(block.steps);
-  if (!progress.total) return null;
+// Older sessions include both plan tool calls and step snapshots. Keep the
+// recorded history intact, but show the current goal only in its own dock.
+function isTimelineBlock(block: AssistantBlock) {
+  if (block.kind === "text") return Boolean(block.content.trim());
+  return block.kind !== "steps" && !(block.kind === "tool_call" && block.name === "plan");
+}
 
-  return (
-    <div data-plan-timeline className="my-2.5 min-w-0 max-w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]">
-      <button
-        type="button"
-        aria-expanded={!collapsed}
-        onClick={() => setCollapsed((v) => !v)}
-        className="flex w-full items-center justify-between px-3.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
-      >
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="text-[12px] font-semibold text-[var(--text-primary)]">
-            {t.timeline.executionPlan}
-          </span>
-          <PlanCounts progress={progress} isZh={isZh} />
-        </div>
-        <div className="flex shrink-0 items-center gap-2.5">
-          <div className="h-1.5 w-14 sm:w-20 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
-            <div
-              className="h-full rounded-full bg-[var(--text-secondary)] transition-all duration-300"
-              style={{ width: `${progress.pct}%` }}
-            />
-          </div>
-          {collapsed ? (
-            <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-          ) : (
-            <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-          )}
-        </div>
-      </button>
-
-      {!collapsed && <PlanSteps steps={block.steps} isRunning={isRunning} isZh={isZh} />}
-    </div>
-  );
-};
+// Preserve message identity for memoized turns while a newer reply streams.
+const timelineMessages = new WeakMap<AssistantMessage, AssistantMessage>();
+export function timelineMessage(message: AssistantMessage) {
+  const cached = timelineMessages.get(message);
+  if (cached) return cached;
+  const visible = message.blocks.every(isTimelineBlock)
+    ? message
+    : { ...message, blocks: message.blocks.filter(isTimelineBlock) };
+  timelineMessages.set(message, visible);
+  return visible;
+}
 
 const ApprovalView: React.FC<{
   block: ApprovalBlock;
@@ -186,11 +160,10 @@ export const AssistantBlockRenderer: React.FC<{
   conversationId: string;
   isRunning?: boolean;
 }> = React.memo(({ block, conversationId, isRunning = false }) => {
+  if (!isTimelineBlock(block)) return null;
   switch (block.kind) {
     case "thinking":
       return <ThinkingView block={block} isRunning={isRunning} />;
-    case "steps":
-      return <StepsView block={block} isRunning={isRunning} />;
     case "tool_call":
       return <ToolCallView block={block} isRunning={isRunning} />;
     case "approval":

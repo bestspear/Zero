@@ -7,7 +7,9 @@ export function ThinkingView({ block, isRunning }: { block: ThinkingBlock; isRun
   const t = useI18n();
   const detailsId = useId();
   const active = isRunning && block.streaming;
-  const [expanded, setExpanded] = useState(active);
+  // Follow the live stream until the user explicitly chooses a state.
+  const [chosenExpansion, setChosenExpansion] = useState<boolean>();
+  const expanded = chosenExpansion ?? active;
   const label = active
     ? t.timeline.thinking
     : typeof block.durationMs === "number" && block.durationMs >= 0
@@ -20,7 +22,7 @@ export function ThinkingView({ block, isRunning }: { block: ThinkingBlock; isRun
         type="button"
         aria-expanded={expanded}
         aria-controls={expanded ? detailsId : undefined}
-        onClick={() => setExpanded(value => !value)}
+        onClick={() => setChosenExpansion(!expanded)}
         className="inline-flex items-center gap-2 rounded-md py-1 pr-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-violet-500"
       >
         <Sparkles

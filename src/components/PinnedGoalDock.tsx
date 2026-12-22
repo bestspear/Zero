@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ChevronDown, ChevronUp, ListChecks, Loader2, PauseCircle } from "lucide-react";
+import { ChevronDown, ChevronUp, ListChecks, Loader2, PauseCircle, XCircle } from "lucide-react";
 import { activePlanStep, PlanCounts, PlanSteps, planProgress } from "./PlanSteps";
 import type { StepItem } from "../types/agent";
 
@@ -32,23 +32,25 @@ export const PinnedGoalDock: React.FC<PinnedGoalDockProps> = ({
   if (!activeStep) return null;
 
   const progress = planProgress(steps);
-  const isPausedMidPlan = !isRunning;
+  const isPausedMidPlan = !isRunning && (waitingApproval || activeStep.status !== "failed");
   return (
     <div
       data-plan-dock
-      className={`min-w-0 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] ${className}`}
+      className={`flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] ${className}`}
     >
       <button
         type="button"
         aria-expanded={!collapsed}
         onClick={() => setCollapsed((v) => !v)}
-        className={`flex w-full min-w-0 items-center justify-between gap-2 text-left transition hover:bg-[var(--bg-hover)] ${
+        className={`flex w-full min-w-0 shrink-0 items-center justify-between gap-2 text-left transition hover:bg-[var(--bg-hover)] ${
           compact ? "px-2.5 py-1.5" : "px-3 py-1.5"
         }`}
       >
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
           {activeStep.status === "in_progress" && isRunning ? (
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none text-[var(--text-primary)]" />
+          ) : activeStep.status === "failed" ? (
+            <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
           ) : isPausedMidPlan ? (
             <PauseCircle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
           ) : (
@@ -92,7 +94,7 @@ export const PinnedGoalDock: React.FC<PinnedGoalDockProps> = ({
       </button>
 
       {!collapsed && (
-        <PlanSteps steps={steps} isRunning={isRunning} isZh={isZh} pinned compact={compact} />
+        <PlanSteps steps={steps} isRunning={isRunning} isZh={isZh} compact={compact} />
       )}
     </div>
   );

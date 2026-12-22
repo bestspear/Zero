@@ -95,5 +95,19 @@ await withRelay(async ({ url, script, request }) => {
     assert.equal(await turn.locator(":scope > :first-child svg").count(), 0);
     await capture("plain");
     console.log("PASS long commands leave controls visible at 960px and a text reply begins directly with the answer");
+
+    script.push({ silent: true });
+    await send(page, "核对后简短答复。");
+    const live = await request(6);
+    const reasoning = "核对样本的来源。";
+    live.res.write("data: " + JSON.stringify({ choices: [{ delta: { reasoning_content: reasoning } }] }) + "\n\n");
+    await turn.getByText(reasoning).waitFor();
+    live.finish("核对完成。");
+    await turn.getByText("核对完成。", { exact: true }).waitFor();
+    await untilIdle(page);
+    assert.equal(await thinking.getAttribute("aria-expanded"), "false");
+    await thinking.click();
+    await turn.getByText(reasoning).waitFor();
+    console.log("PASS finished reasoning collapses by default and remains available on request");
   });
 });

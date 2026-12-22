@@ -1,4 +1,5 @@
 import { compactionPercent, computeCompactionTriggerTokens } from "../../shared/compaction";
+import { hasUnresolvedPlan } from "../../shared/planning";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -52,7 +53,7 @@ import { ArtifactsTab } from "./SessionFiles";
 import { isImageFilePath } from "./AttachmentThumbnail";
 import { PinnedGoalDock } from "./PinnedGoalDock";
 import { PreviewSidePane } from "./PreviewSidePane";
-import { AssistantBlockRenderer } from "./TimelineBlocks";
+import { AssistantBlockRenderer, timelineMessage } from "./TimelineBlocks";
 
 const TAB_ICONS: Record<SidePaneTab, React.FC<{ className?: string }>> = {
   preview: Eye,
@@ -152,7 +153,7 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
   }, [activeConversationId, loadSubagentsForConversation]);
 
   // Smooth auto-scroll while active subagent streams new blocks
-  const activeMsg = activeSub?.messages[0];
+  const activeMsg = activeSub?.messages[0] && timelineMessage(activeSub.messages[0]);
   const blockCount = activeMsg?.blocks.length ?? 0;
   const lastBlock = activeMsg?.blocks[blockCount - 1];
   const streamSignature =
@@ -423,7 +424,7 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
                       isRunning={activeSub.status === "running" && activeMsg.status === "streaming"}
                     />
                   ))
-                ) : activeSub.liveRetry || activeMsg?.interruptedText ? null : activeSub.status === "running" ? (
+                ) : activeSub.liveRetry || activeMsg?.interruptedText || activeSub.status === "failed" || activeSub.status === "interrupted" ? null : activeSub.status === "running" ? (
                   <div className="flex items-center gap-2 py-2 text-[12px] text-[var(--text-muted)]">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     <span>{isZh ? "子 Agent 正在启动推理..." : "Subagent starting..."}</span>
@@ -453,7 +454,7 @@ const SubagentsTab: React.FC<{ tabSubagentId?: string }> = ({ tabSubagentId }) =
             <div ref={bottomRef} />
           </div>
 
-          {activeSub.plan.length > 0 && (
+          {hasUnresolvedPlan(activeSub.plan) && (
             <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 p-2.5">
               <PinnedGoalDock
                 key={activeSub.id}

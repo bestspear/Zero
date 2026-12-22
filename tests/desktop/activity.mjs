@@ -202,9 +202,25 @@ await withRelay(async ({ url, received, request, script }) => {
     await send(p, "long-queue");
     await text("排队待发 (1)").waitFor();
     await eventually(atBottom, "queue expansion hid the latest message");
-    await history.evaluate((el) => {
+    const reflow = await history.evaluate(async (el) => {
+      const nextFrame = () => new Promise(requestAnimationFrame);
+      const maxHeight = el.style.maxHeight;
+      // Resize and drag the scrollbar after this frame's scroll events.
+      // ResizeObserver sees the new viewport before the next scroll event.
+      await nextFrame();
+      const original = el.clientHeight;
+      el.style.maxHeight = Math.floor(original * 0.75) + "px";
       el.scrollTop = 120;
+      await nextFrame();
+      const smaller = el.clientHeight;
+      const afterResize = el.scrollTop;
+      el.style.maxHeight = maxHeight;
+      await nextFrame();
+      return { original, smaller, restored: el.clientHeight, afterResize, afterRestore: el.scrollTop };
     });
+    assert.ok(reflow.smaller < reflow.original && reflow.restored > reflow.smaller, "history did not resize");
+    assert.ok(Math.abs(reflow.afterResize - 120) < 2, "resize overrode a same-frame scroll up");
+    assert.ok(Math.abs(reflow.afterRestore - 120) < 2, "restoring history height moved the reader");
     await p.getByTitle("回到底部").waitFor();
     long.delta(" end-of-delta");
     await history.getByText(/end-of-delta/).waitFor();

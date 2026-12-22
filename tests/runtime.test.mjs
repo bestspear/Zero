@@ -202,18 +202,122 @@ test("a failed route keeps its evidence available for a new approach on the user
       { id: "paper", title: "Read paper copies", anchor: "Copies archived", status: "failed" },
     ] }]),
     textReply("Copies unavailable"),
+    textReply("Blocked until a digital record is available"),
     calls(["plan", { action: "set", steps: [
       { id: "digital", title: "Use signed index", anchor: "July ledger", status: "done" },
     ] }]),
     textReply("Index checked"),
   ]);
   await run("main", "one", "Check July reports");
+  assert.match(requests[2].body.messages.at(-1).content, /\[Plan Recovery\]/);
+  assert.equal(sessionStore.get("main").currentPlan[0].status, "failed");
   await run("main", "two", "Use digital records");
-  const pinned = requests[2].body.messages.at(-1).content.split("<pinned_core_context>").at(-1);
+  const pinned = requests[3].body.messages.at(-1).content.split("<pinned_core_context>").at(-1);
   assert.match(pinned, /Copies archived/);
   assert.match(pinned, /Check July reports/);
   assert.match(pinned, /Use digital records/);
   assert.equal(sessionStore.get("main").currentPlan[0].id, "digital");
+});
+
+const failedPlan = () => calls(["plan", { action: "set", steps: [
+  { id: "ok", title: "Locate report", status: "done" },
+  { id: "a", title: "Read totals", status: "failed", anchor: "Page missing" },
+  { id: "b", title: "Read notes", status: "failed", anchor: "Empty appendix" },
+  { id: "next", title: "Reconcile records", status: "pending" },
+] }]);
+
+test("failed steps share one corrective pass, even if a tool reports the same blocker", async (t) => {
+  const { run, sessionStore, requests } = await setup(t, [
+    failedPlan(), textReply("Missing sources"),
+    calls(["plan", { action: "update", stepId: "a", anchor: "Awaiting page", status: "failed" }]),
+    textReply("Awaiting sources"),
+    calls(["fs", { action: "list", path: "." }]), textReply("Files listed"),
+  ]);
+  await run("main", "one", "Review records");
+  assert.equal(requests.length, 4);
+  const session = sessionStore.get("main");
+  const reviews = session.middleMessages.filter(m => m.synthetic && m.content.startsWith("[Plan Recovery]"));
+  assert.equal(reviews.length, 1);
+  assert.match(reviews[0].content, /a: Read totals .*Page missing/);
+  assert.match(reviews[0].content, /b: Read notes .*Empty appendix/);
+  assert.doesNotMatch(reviews[0].content, /Locate report|Reconcile records/);
+  assert.equal(session.latestUserPrompt, "Review records");
+  assert.equal(session.currentPlan[0].status, "done");
+  assert.equal(session.currentPlan[1].anchor, "Awaiting page");
+  assert.deepEqual(validateMessageProtocol(session.middleMessages), []);
+  await run("main", "two", "List files in this folder");
+  assert.equal(requests.length, 6);
+  assert.equal(sessionStore.get("main").currentPlan[1].status, "failed");
+});
+
+test("a verified alternative retires obsolete failures and only its final answer stays in chat", async (t) => {
+  const { run, sessionStore, requests, events } = await setup(t, [
+    failedPlan(),
+    calls(["plan", { action: "update", stepId: "next", status: "done", anchor: "Signed register" }]),
+    textReply("Draft answer"),
+    calls(["plan", { action: "update", updates: [
+      { stepId: "a", status: "skipped", anchor: "Missing page replaced by signed register" },
+      { stepId: "b", status: "skipped", anchor: "Empty appendix replaced by signed register" },
+    ] }]),
+    textReply("Verified answer"),
+  ]);
+  await run();
+  assert.equal(requests.length, 5);
+  const review = requests[3].body.messages.at(-1).content;
+  assert.match(review, /verified route .*skipped/);
+  const session = sessionStore.get("main");
+  assert.deepEqual(session.currentPlan.map(step => step.status), ["done", "skipped", "skipped", "done"]);
+  assert.equal(session.lastOutput, "Verified answer");
+  const draft = events.find(e => e.type === "text_delta" && e.delta === "Draft answer");
+  assert.deepEqual(events.filter(e => e.type === "block_reset").map(e => e.blockId), [draft.blockId]);
+  assert.ok(session.middleMessages.some(m => m.role === "assistant" && m.content === "Draft answer"));
+  assert.deepEqual(validateMessageProtocol(session.middleMessages), []);
+});
+
+test("Stop interrupts an automatic plan review and preserves unresolved steps", async (t) => {
+  const { run, engine, sessionStore, requests } = await setup(t, [
+    failedPlan(), textReply("Missing sources"), null,
+  ]);
+  const pending = run();
+  await until(() => requests.length === 3, "review never started");
+  assert.match(requests.at(-1).body.messages.at(-1).content, /\[Plan Recovery\]/);
+  engine.cancelSession("main");
+  await pending;
+  const session = sessionStore.get("main");
+  assert.equal(session.status, "paused");
+  assert.equal(session.currentPlan.filter(s => s.status === "failed").length, 2);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(validateMessageProtocol(session.middleMessages), []);
+});
+
+test("steering supersedes a failed plan review without restarting the abandoned work", async (t) => {
+  const { run, steer, sessionStore, requests } = await setup(t, [
+    failedPlan(), textReply("Missing sources"), null, textReply("Here is the summary"), textReply("Unexpected retry"),
+  ]);
+  const pending = run("main", "one", "Review records");
+  await until(() => requests.length === 3, "review never started");
+  steer("pause the search and summarize");
+  await pending;
+  const session = sessionStore.get("main");
+  assert.equal(requests.length, 4);
+  assert.equal(session.latestUserPrompt, "steer pause the search and summarize");
+  assert.equal(session.lastOutput, "Here is the summary");
+  assert.equal(session.currentPlan.filter(s => s.status === "failed").length, 2);
+  assert.deepEqual(validateMessageProtocol(session.middleMessages), []);
+});
+
+test("a denied write does not prompt the agent to try again during plan review", async (t) => {
+  const { run, hooks, requests, configStore, dir } = await setup(t, [
+    calls(["fs", { action: "write", path: "denied.txt", content: "X" }]),
+    failedPlan(), textReply("Declined"), textReply("Unexpected retry"),
+  ]);
+  let approvals = 0;
+  configStore.updateConfig({ autoApprove: false });
+  hooks.requestApproval = async () => { approvals++; return "rejected"; };
+  await run();
+  assert.equal(approvals, 1);
+  assert.equal(requests.length, 3);
+  assert.equal(existsSync(join(dir, "denied.txt")), false);
 });
 
 test("a rejected route change never runs its dependent action or alters the goal", async (t) => {

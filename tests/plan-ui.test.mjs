@@ -21,11 +21,15 @@ await build({
       import { PinnedGoalDock } from "./src/components/PinnedGoalDock";
       import { AssistantBlockRenderer } from "./src/components/TimelineBlocks";
       export { useAppStore as store } from "./src/store/useAppStore";
-      export function render(steps) {
+      export function render(steps, isRunning = true) {
         return [
-          renderToStaticMarkup(createElement(PinnedGoalDock, { steps, isZh: true, isRunning: true })),
+          renderToStaticMarkup(createElement(PinnedGoalDock, { steps, isZh: true, isRunning })),
           renderToStaticMarkup(createElement(AssistantBlockRenderer, {
             block: { kind: "steps", id: "test", steps }, isRunning: true, conversationId: "main",
+          })),
+          renderToStaticMarkup(createElement(AssistantBlockRenderer, {
+            block: { kind: "tool_call", id: "old", name: "plan", args: {}, status: "done" },
+            isRunning: false, conversationId: "main",
           })),
         ];
       }
@@ -42,7 +46,7 @@ const revised = [
 ];
 const reply = runId => ({
   id: runId, role: "assistant", runId, status: "streaming",
-  blocks: [{ kind: "steps", id: runId + "-plan", steps: cached }],
+  blocks: ["steered", "other"].includes(runId) ? [{ kind: "steps", id: runId + "-plan", steps: cached }] : [],
 });
 const workspace = {
   conversations: ["main", "other", "steered"].map(id => ({
@@ -55,18 +59,29 @@ global.window = {
 };
 const { store, render } = createRequire(import.meta.url)(outfile);
 
-test("the dock and timeline show escaped evidence and count only done steps as completed", () => {
-  const [dock, timeline] = render(revised);
+test("only the dock shows current steps, escaping evidence and counting verified work", () => {
+  const [dock, timeline, tool] = render(revised);
   assert.match(dock, /data-plan-dock/);
-  assert.match(timeline, /data-plan-timeline/);
-  for (const html of [dock, timeline]) {
-    assert.match(html, /Revenue &lt; costs/);
-    assert.match(html, /1 跳过/);
-    assert.match(html, /1\/3/);
-    assert.match(html, /width:33%/);
-    assert.equal(html.match(/data-plan-anchor/g).length, 1);
-  }
-  assert.deepEqual(render([]), ["", ""]);
+  assert.equal(timeline, "");
+  assert.equal(tool, "");
+  assert.match(dock, /Revenue &lt; costs/);
+  assert.match(dock, /1 跳过/);
+  assert.match(dock, /1\/3/);
+  assert.match(dock, /width:33%/);
+  assert.equal(dock.match(/data-plan-anchor/g).length, 1);
+  assert.deepEqual(render([]), ["", "", ""]);
+  assert.deepEqual(render([revised[0], revised[2]], false), ["", "", ""]);
+});
+
+test("a failed goal remains available when idle without suggesting it is complete", () => {
+  const [dock, timeline, tool] = render([{ ...cached[0], status: "failed" }], false);
+  assert.match(dock, /data-plan-dock/);
+  assert.match(dock, /1 失败/);
+  assert.match(dock, /Earlier sample/);
+  assert.match(dock, /0\/1/);
+  assert.doesNotMatch(dock, /已暂停|animate-spin/);
+  assert.equal(timeline, "");
+  assert.equal(tool, "");
 });
 
 test("reattach resolves stale cached plans for live replies and workers without altering other chats", async () => {
@@ -98,27 +113,33 @@ test("reattach resolves stale cached plans for live replies and workers without 
   } };
   const state = store.getState;
   const main = () => state().conversations[0];
-  const blocks = (chat) => chat.messages[0].blocks.filter(b => b.kind === "steps");
-  assert.deepEqual(blocks(main())[0].steps, cached);
+  const blocks = (chat) => chat.messages.flatMap(m => (m.blocks ?? []).filter(
+    b => b.kind === "steps" || (b.kind === "tool_call" && b.name === "plan")
+  ));
+  assert.deepEqual(blocks(main()), []);
   const dispose = await state().initAgent();
   try {
     const steered = state().conversations[2];
     assert.deepEqual(blocks(steered)[0].steps, cached);
-    assert.deepEqual(steered.messages.at(-1).blocks[0].steps, revised);
+    assert.deepEqual(steered.messages.at(-1).blocks, []);
     assert.deepEqual(steered.currentPlan, revised);
     const worker = () => state().subagentsById.worker;
     assert.deepEqual(main().currentPlan, revised);
-    assert.deepEqual(blocks(main())[0].steps, revised);
+    assert.deepEqual(blocks(main()), []);
     assert.deepEqual(worker().plan, childSteps);
-    assert.deepEqual(blocks(worker())[0].steps, childSteps);
+    assert.deepEqual(blocks(worker()), []);
     const update = (steps, fields) => state().applyAgentEvent({
       type: "steps_updated", steps, timestamp: 5, runId: "main", conversationId: "main", blockId: "new", ...fields,
+    });
+    state().applyAgentEvent({
+      type: "tool_started", name: "plan", toolCallId: "plan-call", args: { action: "update" },
+      timestamp: 4, runId: "main", conversationId: "main",
     });
     update([revised[1], revised[0]]);
     update([], { runId: "old" });
     update([], { isSubagentEvent: true, runId: "worker", conversationId: "worker", parentConversationId: "main" });
-    assert.equal(blocks(main()).length, 1);
-    assert.deepEqual(blocks(main())[0].steps, [revised[1], revised[0]]);
+    assert.deepEqual(blocks(main()), []);
+    assert.deepEqual(main().currentPlan, [revised[1], revised[0]]);
     assert.deepEqual(blocks(worker()), []);
     assert.deepEqual(worker().plan, []);
     update([]);

@@ -27,9 +27,8 @@ import {
   searchWorkspaceFiles,
 } from "../services/desktopBridge";
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
-import type { AgentMode, FileEntry, StepItem, ThinkingEffort } from "../types/agent";
+import type { AgentMode, FileEntry, ThinkingEffort } from "../types/agent";
 import { composerFor } from "../store/conversationInput";
-import { resolveRootConversationId } from "../store/conversationActivity";
 import {
   AttachmentImageThumb,
   guessImageMimeFromPath,
@@ -82,8 +81,6 @@ export const Composer: React.FC = () => {
   const dispatchNextQueuedPrompt = useAppStore((s) => s.dispatchNextQueuedPrompt);
   const cancelActiveRun = useAppStore((s) => s.cancelActiveRun);
   const resumeActiveSession = useAppStore((s) => s.resumeActiveSession);
-  const subagents = useAppStore((s) => s.subagentsById);
-  const runningTasks = useAppStore((s) => s.runningTasks);
   const resumableSessions = useAppStore((s) => s.resumableSessions);
   const queuedMessagesByConversation = useAppStore((s) => s.queuedMessagesByConversation);
   const pendingInterjectionsByConversation = useAppStore(
@@ -105,30 +102,8 @@ export const Composer: React.FC = () => {
   const resumableInfo = activeConversationId
     ? resumableSessions[activeConversationId]
     : undefined;
-  const sessionTasks = useMemo(
-    () =>
-      runningTasks.filter(
-        (task) => resolveRootConversationId(task.callbackSessionId, subagents) === activeConversationId && task.status === "running"
-      ),
-    [runningTasks, activeConversationId, subagents]
-  );
-  const activePlan = useMemo<StepItem[]>(() => {
-    if (!activeConv) return [];
-    if (activeConv.currentPlan !== undefined) return activeConv.currentPlan;
-    // Fallback for historical conversations persisted prior to top-level `currentPlan`
-    for (let i = activeConv.messages.length - 1; i >= 0; i--) {
-      const m = activeConv.messages[i];
-      if (m.role !== "assistant") continue;
-      for (let j = m.blocks.length - 1; j >= 0; j--) {
-        const b = m.blocks[j];
-        if (b.kind === "steps") return b.steps;
-      }
-    }
-    return [];
-  }, [activeConv]);
-  const hasActiveGoalDock =
-    activePlan.some((s) => s.status === "pending" || s.status === "in_progress") &&
-    (isBusy || sessionTasks.length > 0 || Boolean(resumableInfo));
+  const activePlan = activeConv?.currentPlan;
+  const hasQueuedInput = pendingInterjections.length > 0 || queuedItems.length > 0;
   const isZh = locale === "zh-CN";
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -517,15 +492,10 @@ export const Composer: React.FC = () => {
   return (
     <div className="@container w-full min-w-0 shrink-0 px-[clamp(8px,4%,32px)] pb-4">
       <div className="relative mx-auto w-full max-w-[760px]">
-      <div className="max-h-[33vh] overflow-y-auto">
-      {/* Pinned Current Goal / Plan Dock (shown only while unfinished goals are active or paused) */}
-      {hasActiveGoalDock && (
-        <PinnedGoalDock key={activeConversationId} steps={activePlan} isZh={isZh} isRunning={isActivelyRunning} waitingApproval={activeConv?.status === "waiting_approval"} className="mb-2" />
-      )}
-
+      <div className="flex max-h-[33vh] flex-col">
       {/* Pending Mid-Run Interjection & Queued Prompts Tray */}
-      {(pendingInterjections.length > 0 || queuedItems.length > 0) && activeConversationId && (
-        <div className="mb-2 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      {hasQueuedInput && activeConversationId && (
+        <div className="mb-2 min-h-0 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
           {pendingInterjections.length > 0 && (
             <div className="space-y-1 border-b border-[var(--border-subtle)] bg-amber-500/[0.06] px-3 py-1.5 last:border-b-0">
               {pendingInterjections.map((item) => (
@@ -684,6 +654,16 @@ export const Composer: React.FC = () => {
         </div>
       )}
 
+      {activePlan && (
+        <PinnedGoalDock
+          key={activeConversationId}
+          steps={activePlan}
+          isZh={isZh}
+          isRunning={isActivelyRunning}
+          waitingApproval={activeConv?.status === "waiting_approval"}
+          className={hasQueuedInput ? "mb-2 max-h-[20vh] shrink-0" : "mb-2"}
+        />
+      )}
       </div>
       <div className="relative">
       {/* Slash Command Menu */}

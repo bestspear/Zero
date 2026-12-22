@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowRight, Folder, Server } from "lucide-react";
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
 import { HistoryFileChecks, useCurrentSessionFiles } from "../store/useSessionFiles";
+import { timelineMessage } from "./TimelineBlocks";
 import { Composer } from "./Composer";
 import { RightActivityCard } from "./RightActivityCard";
 import { AssistantTurn, UserTurn } from "./timeline/MessageTurns";
@@ -24,7 +25,14 @@ export const ChatStage: React.FC = () => {
   const [showJumpDown, setShowJumpDown] = useState(false);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
 
-  const messages = activeConv?.messages ?? [];
+  // Drop completed plan-only turns, but keep live status, retries,
+  // cancellations and errors even when there are no visible blocks yet.
+  const messages = useMemo(
+    () => (activeConv?.messages ?? [])
+      .map(msg => msg.role === "assistant" ? timelineMessage(msg) : msg)
+      .filter(msg => msg.role === "user" || msg.status !== "done" || msg.blocks.length > 0),
+    [activeConv?.messages]
+  );
   const isEmpty = messages.length === 0;
   const isZh = locale === "zh-CN";
 
@@ -36,10 +44,7 @@ export const ChatStage: React.FC = () => {
   }, [messages]);
 
   const isPinnedToBottomRef = useRef(true);
-  const programmaticScrollUntilRef = useRef(0);
   const prevScrollTopRef = useRef(0);
-  const prevConvIdRef = useRef(activeConversationId);
-  const prevLatestUserMsgRef = useRef<string | null>(latestUserMessageId);
 
   const turns = useMemo(() => buildTurnNavItems(messages, isZh), [messages, isZh]);
   const turnsRef = useRef(turns);
@@ -73,7 +78,6 @@ export const ChatStage: React.FC = () => {
     const node = messageNodeRefs.current[anchorMessageId];
     if (!node) return;
     // Explicitly unpin from bottom so live streaming doesn't yank user back down
-    programmaticScrollUntilRef.current = 0;
     isPinnedToBottomRef.current = false;
     setActiveTurnId(anchorMessageId);
     node.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -81,147 +85,59 @@ export const ChatStage: React.FC = () => {
 
   const hasConfiguredModel = Boolean(resolveConversationModel(activeConv, agentConfig));
 
-  const forceScrollToBottom = useCallback((smooth = false) => {
-    const el = scrollRef.current;
-    if (!el) return;
-    isPinnedToBottomRef.current = true;
-    programmaticScrollUntilRef.current = Date.now() + (smooth ? 450 : 120);
-    setShowJumpDown(false);
-    if (smooth) {
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-    } else {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, []);
-
-  // Always jump straight to the very bottom whenever opening or switching a conversation
+  // Pin once on navigation or a real send. Queuing a draft doesn't change
+  // the latest user message, and must not override a reader's position.
   useLayoutEffect(() => {
     const el = scrollRef.current;
     isPinnedToBottomRef.current = true;
-    programmaticScrollUntilRef.current = Date.now() + 150;
-    if (!el || isEmpty) return;
+    setShowJumpDown(false);
+    if (!el) return;
     el.scrollTop = el.scrollHeight;
     prevScrollTopRef.current = el.scrollTop;
-    setShowJumpDown(false);
-    if (turns.length > 0) {
-      setActiveTurnId(turns[turns.length - 1].id);
-    }
-    const raf1 = requestAnimationFrame(() => {
-      if (scrollRef.current && isPinnedToBottomRef.current) {
-        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-      }
-    });
-    const raf2 = setTimeout(() => {
-      if (scrollRef.current && isPinnedToBottomRef.current) {
-        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-      }
-    }, 60);
-    return () => {
-      cancelAnimationFrame(raf1);
-      clearTimeout(raf2);
-    };
-  }, [activeConversationId, isEmpty]);
+    setActiveTurnId(turnsRef.current.at(-1)?.id ?? null);
+  }, [activeConversationId, latestUserMessageId, isEmpty]);
 
-  // The queue, editor, and side panels can resize the viewport without new tokens.
-  // Keep the latest output in view unless the reader has scrolled back.
-  useLayoutEffect(() => {
+  const syncScroll = useCallback((resized: boolean) => {
     const el = scrollRef.current;
     if (!el) return;
-    const resize = new ResizeObserver(() => {
-      if (isPinnedToBottomRef.current) {
-        el.scrollTop = el.scrollHeight;
-        prevScrollTopRef.current = el.scrollTop;
-      }
-      setShowJumpDown(el.scrollHeight - el.scrollTop - el.clientHeight > 180);
-      updateActiveTurnFromScroll();
-    });
-    resize.observe(el);
-    return () => resize.disconnect();
-  }, [isEmpty, updateActiveTurnFromScroll]);
-
-  // Immediately scroll all the way to the bottom whenever the user sends a new message
-  useLayoutEffect(() => {
-    const sameConv = prevConvIdRef.current === activeConversationId;
-    const isNewUserMessage =
-      sameConv &&
-      latestUserMessageId !== null &&
-      latestUserMessageId !== prevLatestUserMsgRef.current;
-
-    prevConvIdRef.current = activeConversationId;
-    prevLatestUserMsgRef.current = latestUserMessageId;
-
-    if (!isNewUserMessage) return;
-
-    isPinnedToBottomRef.current = true;
-    programmaticScrollUntilRef.current = Date.now() + 450;
-    setShowJumpDown(false);
-    const list = turnsRef.current;
-    if (list.length > 0) {
-      setActiveTurnId(list[list.length - 1].id);
-    }
-
-    const raf1 = requestAnimationFrame(() => {
-      const el = scrollRef.current;
-      if (!el) return;
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-    });
-    const t1 = setTimeout(() => {
-      if (scrollRef.current && isPinnedToBottomRef.current) {
-        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-      }
-    }, 120);
-    return () => {
-      cancelAnimationFrame(raf1);
-      clearTimeout(t1);
-    };
-  }, [activeConversationId, latestUserMessageId]);
-
-  // Stick to bottom during live streaming unless user intentionally scrolled up
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || !isPinnedToBottomRef.current) return;
-    if (Date.now() < programmaticScrollUntilRef.current) {
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-    } else {
-      el.scrollTop = el.scrollHeight;
-      prevScrollTopRef.current = el.scrollTop;
-    }
-  }, [messages, activeConv?.liveFocus, activeConv?.currentPlan]);
-
-  const handleScroll = () => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const curTop = el.scrollTop;
-    const scrolledUp = curTop < prevScrollTopRef.current - 2;
-    prevScrollTopRef.current = curTop;
-
-    const dist = el.scrollHeight - curTop - el.clientHeight;
-    if (dist <= 2) {
-      // A shrinking queue can clamp scrollTop upward even while pinned.
+    const distance = el.scrollHeight - el.clientHeight - el.scrollTop;
+    const movement = el.scrollTop - prevScrollTopRef.current;
+    // ResizeObserver may run before the scroll event for a thumb drag
+    // or PageUp. Check the actual position before moving the viewport.
+    if (distance <= 2) {
       isPinnedToBottomRef.current = true;
-    } else if (scrolledUp) {
-      // Any upward scroll (wheel, scrollbar thumb drag, trackpad, PageUp) immediately disengages auto-pin
-      programmaticScrollUntilRef.current = 0;
+    } else if (movement < -2) {
       isPinnedToBottomRef.current = false;
-    } else if (Date.now() >= programmaticScrollUntilRef.current) {
-      isPinnedToBottomRef.current = dist < 120;
-    } else if (dist < 24) {
+    } else if (movement > 0 && distance < 24) {
       isPinnedToBottomRef.current = true;
     }
-    setShowJumpDown(dist > 180);
+    if (resized && isPinnedToBottomRef.current) el.scrollTop = el.scrollHeight;
+    prevScrollTopRef.current = el.scrollTop;
+    setShowJumpDown(el.scrollHeight - el.scrollTop - el.clientHeight > 180);
     updateActiveTurnFromScroll();
-  };
+  }, [updateActiveTurnFromScroll]);
+
+  // Follow actual size changes in both the viewport (queue, goals, editor)
+  // and the content (streaming text, collapsed reasoning, loaded images).
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const resize = new ResizeObserver(() => syncScroll(true));
+    resize.observe(el);
+    if (el.firstElementChild) resize.observe(el.firstElementChild);
+    return () => resize.disconnect();
+  }, [isEmpty, syncScroll]);
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    // Immediate disengagement if the user intentionally scrolls upward
-    if (e.deltaY < 0 && e.currentTarget.scrollTop > 0) {
-      programmaticScrollUntilRef.current = 0;
-      isPinnedToBottomRef.current = false;
-    }
+    if (e.deltaY < 0 && e.currentTarget.scrollTop > 0) isPinnedToBottomRef.current = false;
   };
 
   const scrollToBottom = () => {
-    forceScrollToBottom(true);
+    const el = scrollRef.current;
+    if (!el) return;
+    isPinnedToBottomRef.current = true;
+    setShowJumpDown(false);
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   };
 
   return (
@@ -274,7 +190,7 @@ export const ChatStage: React.FC = () => {
             ref={scrollRef}
             role="region"
             aria-label={isZh ? "对话记录" : "Conversation history"}
-            onScroll={handleScroll}
+            onScroll={() => syncScroll(false)}
             onWheel={handleWheel}
             className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-6 py-6 sm:px-8"
           >
