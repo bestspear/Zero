@@ -28,7 +28,7 @@ await withRelay(async ({ url, script, request }) => {
     frame({ reasoning_content: "正在核对项目目录和文件状态。" });
     const thinking = turn.getByRole("button", { name: /思考/ });
     await thinking.waitFor();
-    await thinking.locator("svg.lucide-sparkles").waitFor();
+    assert.equal(await thinking.locator("svg, img").count(), 0);
     assert.equal(await thinking.getAttribute("aria-expanded"), "true");
     await capture("thinking");
     await thinking.press("Enter");
@@ -61,6 +61,7 @@ await withRelay(async ({ url, script, request }) => {
     assert.equal(await header.locator("code").textContent(), command);
     assert.equal(await thinking.getAttribute("aria-expanded"), "false");
     assert.equal(await turn.locator(":scope > :first-child").getByRole("button", { name: /已思考/ }).count(), 1);
+    assert.equal(await thinking.locator("svg, img").count(), 0);
     assert.doesNotMatch(await thinking.innerText(), /已思考 0\.0 秒/);
     await capture("dark");
     await header.press("Space");
