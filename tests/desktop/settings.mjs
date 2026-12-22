@@ -162,15 +162,35 @@ await withRelay(async ({ url, script, received, request }) => {
     console.log("PASS explicit rules reach the model and an intentionally cleared list survives restart");
 
     await click("MCP 服务");
-    const json = () => dialog().locator("textarea");
-    await json().fill("{}");
-    await click("导入并连接");
-    await dialog().getByText(/No valid MCP server/).waitFor();
-    assert.equal(await json().inputValue(), "{}");
-    await json().fill(JSON.stringify({ mcpServers: { dormant: { url: url + "/mcp", disabled: true } } }));
-    await click("导入并连接");
-    await p.getByText(/已导入 1 个 MCP 服务，已连接 0 个/).waitFor();
+    await click("去对话添加 MCP (/mcp)");
+    await dialog().waitFor({ state: "hidden" });
+    assert.equal(await draft(p).inputValue(), "/mcp ");
     assert.equal(received.length, 4);
+    script.push(
+      tools([
+        "mcp",
+        {
+          action: "import_json",
+          configJson: JSON.stringify({
+            mcpServers: {
+              dormant: {
+                url: url + "/mcp",
+                domain: "testing",
+                description: "Disabled test MCP server",
+                disabled: true,
+              },
+            },
+          }),
+        },
+      ]),
+      "mcp-imported"
+    );
+    await send(p, "/mcp 导入一个测试服务");
+    await reply("mcp-imported");
+    await open();
+    await click("MCP 服务");
+    await dialog().getByText("L1: testing", { exact: true }).waitFor();
+    await dialog().getByText("Disabled test MCP server", { exact: true }).waitFor();
     const mcpLock = join(dirname(lock), "mcp-servers.json.tmp." + app.process().pid);
     mkdirSync(mcpLock);
     try {
@@ -181,9 +201,9 @@ await withRelay(async ({ url, script, received, request }) => {
       rmdirSync(mcpLock);
     }
     await dialog().getByTitle("移除", { exact: true }).click();
-    await dialog().getByText(/尚未配置任何 MCP/).waitFor();
+    await dialog().getByText(/尚未接入任何 MCP/).waitFor();
     await close();
-    console.log("PASS invalid MCP import preserves input and disabled servers are reported as disconnected");
+    console.log("PASS agent-driven MCP onboarding displays L1/L2 metadata and failed removal allows retry");
 
     script.push(
       tools(["skill", { action: "save", id: "settings-skill", domain: "tests", summary: "settings-check", content: "BODY_FROM_DISK" }]),

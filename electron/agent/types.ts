@@ -211,6 +211,7 @@ export interface AgentSessionRecord {
   pendingCallbacks: CallbackEnvelope[];
   pendingInterjections?: PendingInterjection[];
   skillAuthoringActive: boolean;
+  mcpAuthoringActive?: boolean;
   lastOutput?: string;
   errorMessage?: string;
   status?: "idle" | "running" | "paused" | "interrupted" | "completed" | "failed" | "cancelled";
@@ -229,6 +230,7 @@ export interface ContextBreakdown {
   skillsTokens: number;
   mcpTokens: number;
   skillAuthoringTokens: number;
+  mcpAuthoringTokens?: number;
   compactedSummaryTokens: number;
   middleHistoryTokens: number;
   /** Raw local estimate before API promptTokens calibration */
@@ -249,6 +251,8 @@ export interface ContextBreakdown {
   skillDisclosureLayer: 1 | 2;
   skillAuthoringActive: boolean;
   mcpCount: number;
+  mcpDisclosureLayer?: 1 | 2;
+  mcpAuthoringActive?: boolean;
   compactionCount: number;
 }
 

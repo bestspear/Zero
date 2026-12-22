@@ -403,6 +403,7 @@ export const agentDesktopBridge = {
   upsertMcpServer: async (server: {
     id?: string;
     name: string;
+    domain?: string;
     description?: string;
     transport?: McpTransport;
     url?: string;

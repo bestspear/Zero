@@ -21,10 +21,50 @@ class McpRpcError extends Error {
 
 export type McpTransport = "http" | "sse" | "stdio";
 
+/**
+ * Progressive 3-layer MCP disclosure threshold (mirrors `SKILL_LAYER1_THRESHOLD`):
+ * - <= 12 registered MCP servers -> pinned context shows Layer 1 domain + Layer 2 server summary
+ * - >  12 registered MCP servers -> pinned context shows Layer 1 domain counts only
+ * - Layer 2 tool summaries (`mcp.list_tools`) & Layer 3 tool schemas (`mcp.describe_tool`)
+ *   are ALWAYS loaded on demand — never dumped statically at Token 0.
+ */
+export const MCP_LAYER1_THRESHOLD = 12;
+
+/**
+ * On-demand MCP Registration Protocol.
+ * ONLY injected into `<pinned_core_context>` when an MCP addition/onboarding intent is active
+ * in the current session. Never loaded in normal conversations.
+ */
+export const MCP_AUTHORING_GUIDE = [
+  "## MCP Registration Protocol (Active Only For This Session)",
+  "You are registering and connecting a 3-layer progressive MCP server from the user's request:",
+  "- Layer 1 (`domain`): concise capability domain tag (e.g. `reverse-engineering`, `database`, `browser`, `docs`, `devops`, `search`, `general`).",
+  "- Layer 2 (`description`): ultra-short 1-sentence summary (<= 80 chars) describing what this MCP server does & when to use it.",
+  "- Layer 3 (runtime tools & schemas): discovered automatically on connect and loaded on demand via `mcp(action=\"list_tools\")` -> `mcp(action=\"describe_tool\")` -> `mcp(action=\"call\")`.",
+  "Workflow:",
+  "1. Parse the user's natural-language instructions, URL/headers, stdio command/args, or `{ \"mcpServers\": { ... } }` JSON.",
+  "2. Distill a clean Layer 1 `domain` and Layer 2 `description` for each server.",
+  "3. Call `mcp(action=\"add\", name, domain, description, transport, url/headers or command/args)` or `mcp(action=\"import_json\", configJson, domain?, description?)`.",
+  "4. Inspect the discovered tool count & sample tool summaries; if `domain` or `description` can be made more accurate, refine them via `mcp(action=\"update_meta\", server, domain, description)`.",
+  "5. Confirm the registered server's Layer 1 domain, Layer 2 summary, transport, connection status, and tool count concisely to the user.",
+].join("\n");
+
+export interface McpDomainCount {
+  domain: string;
+  count: number;
+}
+
+export interface McpToolSummary {
+  name: string;
+  summary: string;
+}
+
 export interface McpServerRecord {
   id: string;
   name: string;
-  /** Short 1-line summary shown in the pinned never-compressed Core Context */
+  /** Layer 1: Capability domain tag (e.g. "reverse-engineering", "devops", "general") */
+  domain?: string;
+  /** Layer 2: Short 1-line summary shown in the pinned never-compressed Core Context */
   description?: string;
   transport: McpTransport;
   /** For http / sse transports */
@@ -46,6 +86,7 @@ export interface McpToolSpec {
 export interface McpServerStatus {
   id: string;
   name: string;
+  domain?: string;
   description?: string;
   transport: McpTransport;
   url?: string;
@@ -117,6 +158,24 @@ function extractInitDescription(initResult: unknown): string | undefined {
     "";
   const cleaned = candidate.replace(/\s+/g, " ").trim();
   return cleaned ? cleaned.slice(0, 80) : undefined;
+}
+
+function normalizeMcpDomain(raw?: string): string {
+  const cleaned = (raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 36);
+  return cleaned || "general";
+}
+
+function summarizeToolBriefly(tool: McpToolSpec): string {
+  const raw = (tool.description || "").replace(/\s+/g, " ").trim();
+  if (!raw) return tool.name;
+  const firstSentence = raw.split(/(?<=[.!?。！？])\s+/)[0] || raw;
+  const best = firstSentence.length <= 110 ? firstSentence : raw;
+  return best.length > 110 ? `${best.slice(0, 107)}...` : best;
 }
 
 function summarizeServerBriefly(
@@ -1321,6 +1380,7 @@ export class McpManager {
           if (s?.id && s?.name && (s.transport === "http" || s.transport === "sse" || s.transport === "stdio")) {
             this.servers.set(s.id, {
               ...s,
+              domain: normalizeMcpDomain(s.domain),
               enabled: s.enabled !== false,
               args: Array.isArray(s.args) ? s.args.map(String) : undefined,
               headers: s.headers && typeof s.headers === "object" ? s.headers : undefined,
@@ -1388,12 +1448,19 @@ export class McpManager {
 
   upsertServer(input: Partial<McpServerRecord> & { name: string }): McpServerRecord {
     const id = input.id?.trim() ? sanitizeId(input.id) : sanitizeId(input.name);
+    const prev = this.servers.get(id);
     const transport: McpTransport =
       input.transport ||
       (input.command ? "stdio" : input.url?.includes("/sse") ? "sse" : "http");
+    const domain = input.domain?.trim()
+      ? normalizeMcpDomain(input.domain)
+      : prev?.domain
+        ? normalizeMcpDomain(prev.domain)
+        : "general";
     const record: McpServerRecord = {
       id,
       name: input.name.trim() || id,
+      domain,
       description: input.description?.replace(/\s+/g, " ").trim().slice(0, 80) || undefined,
       transport,
       url: input.url?.trim() || undefined,
@@ -1420,10 +1487,38 @@ export class McpManager {
   }
 
   /**
+   * Updates Layer 1 (`domain`) and/or Layer 2 (`description`) metadata in-place
+   * WITHOUT tearing down an active live MCP connection.
+   */
+  updateServerMeta(
+    idOrName: string,
+    patch: { domain?: string; description?: string }
+  ): McpServerRecord | null {
+    const existing = this.findServer(idOrName);
+    if (!existing) return null;
+    const nextRecord: McpServerRecord = {
+      ...existing,
+      ...(patch.domain !== undefined ? { domain: normalizeMcpDomain(patch.domain) } : {}),
+      ...(patch.description !== undefined
+        ? {
+            description:
+              patch.description.replace(/\s+/g, " ").trim().slice(0, 80) || existing.description,
+          }
+        : {}),
+    };
+    this.persist(new Map(this.servers).set(existing.id, nextRecord));
+    this.notify();
+    return nextRecord;
+  }
+
+  /**
    * Imports standard `{ "mcpServers": { "<name>": { url/command/headers/args/env } } }` JSON
    * (also accepts unwrapped `{ "<name>": { ... } }`).
    */
-  importConfigJson(rawJson: string, options?: { disableStdio?: boolean }): McpServerRecord[] {
+  importConfigJson(
+    rawJson: string,
+    options?: { disableStdio?: boolean; defaultDomain?: string; defaultDescription?: string }
+  ): McpServerRecord[] {
     const parsed = JSON.parse(rawJson) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object") {
       throw new Error("Invalid MCP JSON config");
@@ -1477,10 +1572,16 @@ export class McpManager {
       }
 
       const args = Array.isArray(cfg.args) ? cfg.args.map(String) : undefined;
+      const domain =
+        typeof cfg.domain === "string" && cfg.domain.trim()
+          ? normalizeMcpDomain(cfg.domain)
+          : options?.defaultDomain?.trim()
+            ? normalizeMcpDomain(options.defaultDomain)
+            : undefined;
       const description =
         typeof cfg.description === "string" && cfg.description.trim()
           ? cfg.description.trim()
-          : undefined;
+          : options?.defaultDescription?.trim() || undefined;
 
       let id = sanitizeId(name);
       if (batchIds.has(id)) {
@@ -1494,6 +1595,7 @@ export class McpManager {
         this.upsertServer({
           id,
           name,
+          domain,
           description,
           transport,
           url,
@@ -1827,11 +1929,231 @@ export class McpManager {
     }
   }
 
+  /** Layer 1: Capability domain counts for progressive disclosure */
+  listDomains(scopeFilter?: string[]): McpDomainCount[] {
+    const filterSet =
+      scopeFilter && scopeFilter.length > 0
+        ? new Set(scopeFilter.map((x) => x.trim().toLowerCase()).filter(Boolean))
+        : null;
+    const counts = new Map<string, number>();
+    for (const s of this.servers.values()) {
+      if (!s.enabled && !this.connections.has(s.id)) continue;
+      if (filterSet && !filterSet.has(s.id.toLowerCase()) && !filterSet.has(s.name.toLowerCase())) {
+        continue;
+      }
+      const dom = normalizeMcpDomain(s.domain);
+      counts.set(dom, (counts.get(dom) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([domain, count]) => ({ domain, count }))
+      .sort((a, b) => b.count - a.count || a.domain.localeCompare(b.domain));
+  }
+
   /**
-   * Builds the ultra-lean pinned MCP module for the never-compressed Core Context:
-   * ONLY displays each MCP module's name + brief 1-line description.
+   * Layer 2: Compact tool summary catalog (`{ name, summary }`, strictly NO `inputSchema`).
+   * Supports keyword filtering (`query`) and bounded page size (`limit`) so even 80+ tool
+   * servers cost only a few hundred tokens on demand.
    */
-  buildContextSection(scopeFilter?: string[]): { text: string; count: number } {
+  async listToolSummaries(params: {
+    server?: string;
+    domain?: string;
+    query?: string;
+    limit?: number;
+    scopeFilter?: string[];
+    signal?: AbortSignal;
+  }): Promise<
+    Array<{
+      server: string;
+      domain: string;
+      totalTools: number;
+      matchedTools: number;
+      truncated: boolean;
+      tools: McpToolSummary[];
+      error?: string;
+    }>
+  > {
+    const filterSet =
+      params.scopeFilter && params.scopeFilter.length > 0
+        ? new Set(params.scopeFilter.map((x) => x.trim().toLowerCase()).filter(Boolean))
+        : null;
+    const domainFilter = params.domain?.trim().toLowerCase();
+    const tokens = (params.query || "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    const limit = Math.min(100, Math.max(1, Math.floor(params.limit ?? 40)));
+
+    const targets: McpServerRecord[] = [];
+    if (params.server?.trim()) {
+      const s = this.findServer(params.server);
+      if (!s) throw new Error(`MCP server "${params.server}" not found`);
+      if (filterSet && !filterSet.has(s.id.toLowerCase()) && !filterSet.has(s.name.toLowerCase())) {
+        throw new Error(`MCP server "${s.name}" is outside this session's allowed mcpServers scope`);
+      }
+      targets.push(s);
+    } else {
+      for (const s of this.servers.values()) {
+        if (!s.enabled && !this.connections.has(s.id)) continue;
+        if (filterSet && !filterSet.has(s.id.toLowerCase()) && !filterSet.has(s.name.toLowerCase())) {
+          continue;
+        }
+        const dom = normalizeMcpDomain(s.domain);
+        if (domainFilter && dom !== domainFilter && !dom.includes(domainFilter)) continue;
+        targets.push(s);
+      }
+    }
+
+    const results: Array<{
+      server: string;
+      domain: string;
+      totalTools: number;
+      matchedTools: number;
+      truncated: boolean;
+      tools: McpToolSummary[];
+      error?: string;
+    }> = [];
+
+    for (const s of targets) {
+      const dom = normalizeMcpDomain(s.domain);
+      try {
+        const conn = await this.ensureConnected(s.id, params.signal);
+        const matched =
+          tokens.length === 0
+            ? conn.tools
+            : conn.tools.filter((t) => {
+                const hay = `${t.name} ${t.description}`.toLowerCase();
+                return tokens.every((tok) => hay.includes(tok));
+              });
+        const sliced = matched.slice(0, limit).map((t) => ({
+          name: t.name,
+          summary: summarizeToolBriefly(t),
+        }));
+        results.push({
+          server: s.name,
+          domain: dom,
+          totalTools: conn.tools.length,
+          matchedTools: matched.length,
+          truncated: matched.length > sliced.length,
+          tools: sliced,
+        });
+      } catch (err) {
+        results.push({
+          server: s.name,
+          domain: dom,
+          totalTools: 0,
+          matchedTools: 0,
+          truncated: false,
+          tools: [],
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    return results;
+  }
+
+  /**
+   * Layer 3 (sync helper for already-connected servers): returns sanitized compact
+   * parameter schemas for specifically requested tool names.
+   */
+  describeConnectedTools(
+    serverIdOrName: string,
+    toolNames: string[]
+  ): {
+    server: string;
+    tools: Array<{ name: string; description: string; parameters: Record<string, unknown> }>;
+    notFound: string[];
+    suggestions?: string[];
+  } {
+    const s = this.findServer(serverIdOrName);
+    if (!s) return { server: serverIdOrName, tools: [], notFound: toolNames };
+    const conn = this.connections.get(s.id);
+    if (!conn) return { server: s.name, tools: [], notFound: toolNames };
+
+    const byLower = new Map<string, McpToolSpec>();
+    for (const t of conn.tools) byLower.set(t.name.toLowerCase(), t);
+
+    const found: Array<{ name: string; description: string; parameters: Record<string, unknown> }> = [];
+    const notFound: string[] = [];
+    const seen = new Set<string>();
+    for (const rawName of toolNames.slice(0, 10)) {
+      const clean = rawName.trim();
+      if (!clean) continue;
+      // Also allow callers passing `mcp__<server>__<tool>` form
+      const stripped = clean.startsWith("mcp__")
+        ? clean.replace(/^mcp__[^_]+(?:_[^_]+)*__/, "")
+        : clean;
+      const spec = byLower.get(clean.toLowerCase()) ?? byLower.get(stripped.toLowerCase());
+      if (spec) {
+        if (!seen.has(spec.name)) {
+          seen.add(spec.name);
+          found.push({
+            name: spec.name,
+            description: (spec.description || spec.name).replace(/\s+/g, " ").trim().slice(0, 220),
+            parameters: sanitizeMcpInputSchema(spec.inputSchema),
+          });
+        }
+      } else {
+        notFound.push(clean);
+      }
+    }
+
+    let suggestions: string[] | undefined;
+    if (notFound.length > 0 && conn.tools.length > 0) {
+      const needles = notFound.map((n) => n.toLowerCase());
+      const matches = conn.tools
+        .filter((t) => {
+          const tl = t.name.toLowerCase();
+          return needles.some((n) => tl.includes(n) || n.includes(tl));
+        })
+        .slice(0, 8)
+        .map((t) => t.name);
+      if (matches.length > 0) suggestions = matches;
+    }
+
+    return { server: s.name, tools: found, notFound, ...(suggestions ? { suggestions } : {}) };
+  }
+
+  /**
+   * Layer 3 (async): ensures the server is connected, then returns sanitized full
+   * parameter schemas ONLY for the requested tool name(s) (1-10 tools).
+   */
+  async describeTools(params: {
+    server: string;
+    tools: string[];
+    scopeFilter?: string[];
+    signal?: AbortSignal;
+  }): Promise<{
+    server: string;
+    tools: Array<{ name: string; description: string; parameters: Record<string, unknown> }>;
+    notFound: string[];
+    suggestions?: string[];
+  }> {
+    const filterSet =
+      params.scopeFilter && params.scopeFilter.length > 0
+        ? new Set(params.scopeFilter.map((x) => x.trim().toLowerCase()).filter(Boolean))
+        : null;
+    const s = this.findServer(params.server);
+    if (!s) throw new Error(`MCP server "${params.server}" not found`);
+    if (filterSet && !filterSet.has(s.id.toLowerCase()) && !filterSet.has(s.name.toLowerCase())) {
+      throw new Error(`MCP server "${s.name}" is outside this session's allowed mcpServers scope`);
+    }
+    await this.ensureConnected(s.id, params.signal);
+    return this.describeConnectedTools(s.id, params.tools);
+  }
+
+  /**
+   * Builds the progressive 3-layer pinned MCP module for `<pinned_core_context>`:
+   * - Never dumps full tool JSON schemas at Token 0 (eliminates 30K-40K baseline bloat & preserves ~99% KV cache).
+   * - <= 12 servers: Layer 1 domain + Layer 2 concise 1-line summary per server.
+   * - >  12 servers: Layer 1 domain counts only.
+   */
+  buildContextSection(scopeFilter?: string[]): {
+    text: string;
+    count: number;
+    layer: 1 | 2;
+    domains: McpDomainCount[];
+  } {
     const filterSet =
       scopeFilter && scopeFilter.length > 0
         ? new Set(scopeFilter.map((x) => x.trim().toLowerCase()).filter(Boolean))
@@ -1846,19 +2168,53 @@ export class McpManager {
     if (scoped.length === 0) {
       return {
         count: 0,
-        text: "None registered. To connect an MCP server from user JSON, call `mcp(action=\"import_json\", configJson=...)`.",
+        layer: 2,
+        domains: [],
+        text: filterSet
+          ? `No MCP servers in scoped list (${Array.from(filterSet).join(", ")}).`
+          : "None registered. To add an MCP server from user instructions or JSON, call `mcp(action=\"begin_add\")` or `mcp(action=\"add\" / \"import_json\")`.",
+      };
+    }
+
+    const domainCounts = new Map<string, number>();
+    for (const s of scoped) {
+      const dom = normalizeMcpDomain(s.domain);
+      domainCounts.set(dom, (domainCounts.get(dom) ?? 0) + 1);
+    }
+    const domains: McpDomainCount[] = Array.from(domainCounts.entries())
+      .map(([domain, count]) => ({ domain, count }))
+      .sort((a, b) => b.count - a.count || a.domain.localeCompare(b.domain));
+
+    if (scoped.length > MCP_LAYER1_THRESHOLD) {
+      const domainList = domains.map((d) => `${d.domain}(${d.count})`).join(", ");
+      return {
+        count: scoped.length,
+        layer: 1,
+        domains,
+        text: [
+          `Domains [${scoped.length} servers]: ${domainList}`,
+          `Progressive 3-layer usage: \`mcp(action="servers", domain="<domain>")\` -> \`mcp(action="list_tools", server="<name>", query="<kw>")\` (L2 summaries) -> \`mcp(action="describe_tool", server="<name>", tools=[...])\` (L3 schemas) -> \`mcp(action="call", server="<name>", tool="<tool>", arguments={...})\`.`,
+        ].join("\n"),
       };
     }
 
     const lines = scoped.map((s) => {
       const conn = this.connections.get(s.id);
+      const dom = normalizeMcpDomain(s.domain);
       const brief = summarizeServerBriefly(s, conn?.serverDescription, conn?.tools || []);
-      return `- ${s.name}: ${brief}`;
+      const stateTag = conn
+        ? `${conn.tools.length} tools`
+        : this.connecting.has(s.id)
+          ? "connecting"
+          : "disconnected";
+      return `- [${dom}] ${s.name} (${stateTag}): ${brief}`;
     });
 
     return {
       count: scoped.length,
-      text: `${lines.join("\n")}\nConnected MCP tools are mounted natively as \`mcp__<server>__<tool>\`; call \`mcp(action="connect", server="<name>")\` if a server is not yet connected.`,
+      layer: 2,
+      domains,
+      text: `${lines.join("\n")}\nProgressive MCP tools: call \`mcp(action="list_tools", server="<name>", query="<kw>")\` for L2 summaries, \`mcp(action="describe_tool", server="<name>", tools=[...])\` for L3 parameter schemas, then \`mcp(action="call", server="<name>", tool="<tool>", arguments={...})\`.`,
     };
   }
 

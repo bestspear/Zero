@@ -114,6 +114,7 @@ export interface ZeroDesktopAPI {
     upsertMcpServer: (server: {
       id?: string;
       name: string;
+      domain?: string;
       description?: string;
       transport?: McpTransport;
       url?: string;

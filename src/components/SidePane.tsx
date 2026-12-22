@@ -1125,7 +1125,8 @@ const TraceTab: React.FC = () => {
               {contextBreakdown.skillsTokens}
             </span>
             <span>
-              MCP ({contextBreakdown.mcpCount ?? 0}): {contextBreakdown.mcpTokens ?? 0}
+              MCP (L{contextBreakdown.mcpDisclosureLayer ?? 2}·{contextBreakdown.mcpCount ?? 0}):{" "}
+              {contextBreakdown.mcpTokens ?? 0}
             </span>
             <span>
               {isZh ? "中间历史" : "Middle"}: {contextBreakdown.middleHistoryTokens}

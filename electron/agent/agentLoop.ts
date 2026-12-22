@@ -150,42 +150,14 @@ export function detectSkillCreationIntent(prompt: string): boolean {
   );
 }
 
-/**
- * Extracts balanced JSON objects containing `"mcpServers"` pasted directly in a user prompt
- * so Zero can automatically import & connect native MCP servers on Turn 1.
- */
-function extractMcpJsonCandidate(prompt: string): string | null {
-  const keyIdx = prompt.indexOf('"mcpServers"');
-  if (keyIdx === -1) return null;
-  const start = prompt.lastIndexOf("{", keyIdx);
-  if (start === -1) return null;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < prompt.length; i++) {
-    const ch = prompt[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-    } else if (ch === "{") {
-      depth++;
-    } else if (ch === "}") {
-      depth--;
-      if (depth === 0) {
-        return prompt.slice(start, i + 1);
-      }
-    }
-  }
-  return null;
+export function detectMcpCreationIntent(prompt: string): boolean {
+  const p = prompt.trim();
+  if (/^\/mcp\b/i.test(p)) return true;
+  if (p.includes('"mcpServers"')) return true;
+  return (
+    /(添加|新增|接入|配置|导入|安装|注册|挂载|连接)\s*(一个|个)?\s*(新的|新)?\s*mcp/i.test(p) ||
+    /\b(add|install|register|import|configure|setup|connect)\s+(a\s+)?(new\s+)?mcp\b/i.test(p)
+  );
 }
 
 export function formatCallbacksForContext(callbacks: CallbackEnvelope[]): string {
@@ -799,21 +771,6 @@ export class AgentLoopEngine {
     }
   }
 
-  private async importPromptServers(json: string, autoApprove: boolean, signal: AbortSignal) {
-    const manager = this.mcpManager;
-    if (!manager) return;
-    try {
-      // A pasted local command still requires approval after an app restart.
-      const servers = manager.importConfigJson(json, { disableStdio: !autoApprove });
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-      await Promise.allSettled(
-        servers.filter((s) => s.enabled).map((s) => manager.connectServer(s.id, deadline))
-      );
-    } catch {
-      // Invalid metadata is still available in the prompt for model feedback.
-    }
-  }
-
   async run(input: AgentLoopRunInput, hooks: AgentLoopHooks): Promise<void> {
     if (this.shuttingDown) return;
     const isZh = (input.locale ?? "zh-CN") === "zh-CN";
@@ -955,6 +912,9 @@ export class AgentLoopEngine {
       if (!input.isCallbackWakeup && detectSkillCreationIntent(input.prompt)) {
         session.skillAuthoringActive = true;
       }
+      if (!input.isCallbackWakeup && detectMcpCreationIntent(input.prompt)) {
+        session.mcpAuthoringActive = true;
+      }
 
       // Clear any already-finished plan from the previous turn so the new turn never inherits
       // or displays stale completed goals. Preserve ONLY plans that still have unfinished steps
@@ -987,35 +947,8 @@ export class AgentLoopEngine {
         this.sessionStore.update(session);
       }
 
-      // Auto-import & connect `{ "mcpServers": { ... } }` if pasted directly in the user prompt.
-      // When manual approval (`!autoApprove`) is enabled, never auto-spawn arbitrary local `stdio` commands from chat text.
-      if (!input.isCallbackWakeup && this.mcpManager) {
-        const mcpCandidate = extractMcpJsonCandidate(input.prompt);
-        if (mcpCandidate) {
-          await this.importPromptServers(mcpCandidate, effectiveConfig.autoApprove, ctrl.signal);
-          if (
-            ctrl.signal.aborted ||
-            !this.isLatestRunForSession(input.conversationId, ctrl) ||
-            !this.sessionStore.get(session.id)
-          ) {
-            if (
-              ctrl.signal.aborted &&
-              !this.shuttingDown &&
-              this.isLatestRunForSession(input.conversationId, ctrl) &&
-              this.sessionStore.get(session.id)
-            ) {
-              session.status = "paused";
-              session.stopReason = "user_paused";
-              this.sessionStore.update(session);
-              this.sessionStore.flushSync();
-              hooks.onSessionStateChanged?.();
-              hooks.emit({ ...base, type: "run_cancelled" });
-            }
-            return;
-          }
-        }
-      }
-
+      // MCP servers are added & summarized into 3 layers by the Agent itself via `mcp(action="add"|"import_json")`
+      // (with `MCP_AUTHORING_GUIDE` injected on-demand when `session.mcpAuthoringActive` is true).
       hooks.emit({
         ...baseFor(),
         type: "steps_updated",
@@ -1286,24 +1219,6 @@ export class AgentLoopEngine {
         blockId: `${input.runId}-plan`,
         steps: session.currentPlan,
       });
-
-      // If resuming an older session whose original prompt contained `mcpServers` JSON, ensure it's mounted natively
-      if (this.mcpManager && this.mcpManager.listServers().length === 0) {
-        const mcpCandidate = extractMcpJsonCandidate(session.originalUserRequest || "");
-        if (mcpCandidate) {
-          await this.importPromptServers(mcpCandidate, effectiveConfig.autoApprove, ctrl.signal);
-          if (
-            ctrl.signal.aborted ||
-            !this.isLatestRunForSession(session.id, ctrl) ||
-            !this.sessionStore.get(session.id)
-          ) {
-            if (ctrl.signal.aborted && this.isLatestRunForSession(session.id, ctrl)) {
-              hooks.emit({ ...base, type: "run_cancelled" });
-            }
-            return;
-          }
-        }
-      }
 
       const resumeNote =
         input.reason === "auto_restart"
@@ -1903,6 +1818,9 @@ export class AgentLoopEngine {
         for (const image of intjImages) pendingImages.add(image.path);
         if (detectSkillCreationIntent(item.prompt)) {
           session.skillAuthoringActive = true;
+        }
+        if (detectMcpCreationIntent(item.prompt)) {
+          session.mcpAuthoringActive = true;
         }
         if (session.lastRunConfig) {
           session.lastRunConfig.mode = turnMode(item.prompt, item.mode ?? session.lastRunConfig.mode);

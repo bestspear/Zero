@@ -28,7 +28,6 @@ import type {
   ConfiguredModel,
   FetchModelsResult,
   LlmProvider,
-  McpTransport,
   ProviderConfig,
   SettingsTab,
 } from "../types/agent";
@@ -169,27 +168,19 @@ export const SettingsModal: React.FC = () => {
   const deleteSkill = useAppStore((s) => s.deleteSkill);
   const coreTools = useAppStore((s) => s.coreTools);
   const mcpServers = useAppStore((s) => s.mcpServers);
-  const importMcpJson = useAppStore((s) => s.importMcpJson);
-  const upsertMcpServer = useAppStore((s) => s.upsertMcpServer);
   const connectMcpServer = useAppStore((s) => s.connectMcpServer);
   const disconnectMcpServer = useAppStore((s) => s.disconnectMcpServer);
   const removeMcpServer = useAppStore((s) => s.removeMcpServer);
+  const setComposerDraft = useAppStore((s) => s.setComposerDraft);
 
   const tab = useAppStore((s) => s.settingsTab);
   const setTab = useAppStore((s) => s.setSettingsTab);
 
-  // MCP editor state
-  const [mcpJsonInput, setMcpJsonInput] = useState("");
+  // MCP viewer state (registration is handled through the Agent in chat, mirroring Skills)
   const [mcpBusy, setMcpBusy] = useState<string | null>(null);
   const [mcpStatusMsg, setMcpStatusMsg] = useState<{ ok: boolean; msg: string } | null>(null);
-  const [mcpManualName, setMcpManualName] = useState("");
-  const [mcpManualDesc, setMcpManualDesc] = useState("");
-  const [mcpManualTransport, setMcpManualTransport] = useState<McpTransport>("http");
-  const [mcpManualUrl, setMcpManualUrl] = useState("");
-  const [mcpManualAuth, setMcpManualAuth] = useState("");
-  const [mcpManualCmd, setMcpManualCmd] = useState("");
-  const [mcpManualArgs, setMcpManualArgs] = useState("");
   const [expandedMcpId, setExpandedMcpId] = useState<string | null>(null);
+  const [expandedMcpToolKey, setExpandedMcpToolKey] = useState<string | null>(null);
 
   // Provider editor state
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
@@ -536,109 +527,9 @@ export const SettingsModal: React.FC = () => {
     void context.save({ hardConstraints });
   };
 
-  const handleImportMcpJson = async () => {
-    if (!mcpJsonInput.trim()) return;
-    setMcpBusy("import");
-    setMcpStatusMsg(null);
-    try {
-      const res = await importMcpJson(mcpJsonInput.trim());
-      setMcpJsonInput("");
-      const connected = res.servers.filter((s) => res.imported.includes(s.name) && s.status === "connected").length;
-      if (res.errors.length > 0) {
-        setMcpStatusMsg({
-          ok: false,
-          msg: isZh
-            ? `已导入 ${res.imported.join(", ")}，但连接报错：${res.errors.map((e) => `${e.id}: ${e.error}`).join("; ")}`
-            : `Imported ${res.imported.join(", ")} with errors: ${res.errors.map((e) => `${e.id}: ${e.error}`).join("; ")}`,
-        });
-      } else {
-        setMcpStatusMsg({
-          ok: true,
-          msg: isZh
-            ? `已导入 ${res.imported.length} 个 MCP 服务，已连接 ${connected} 个`
-            : `Imported ${res.imported.length} MCP server(s), connected ${connected}`,
-        });
-      }
-    } catch (err) {
-      setMcpStatusMsg({
-        ok: false,
-        msg: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setMcpBusy(null);
-    }
-  };
-
-  const handleAddManualMcp = async () => {
-    const name = mcpManualName.trim();
-    if (!name) return;
-    if (!inDesktop) {
-      setMcpStatusMsg({
-        ok: false,
-        msg: isZh ? "请在桌面端运行环境下配置 MCP 服务。" : "MCP servers require the desktop app runtime.",
-      });
-      return;
-    }
-    if (mcpManualTransport !== "stdio" && !mcpManualUrl.trim()) {
-      setMcpStatusMsg({
-        ok: false,
-        msg: isZh ? "请填写 MCP 服务 URL。" : "Please enter the MCP server URL.",
-      });
-      return;
-    }
-    if (mcpManualTransport === "stdio" && !mcpManualCmd.trim()) {
-      setMcpStatusMsg({
-        ok: false,
-        msg: isZh ? "请填写 Stdio 启动命令。" : "Please enter the stdio command.",
-      });
-      return;
-    }
-    setMcpBusy("add");
-    setMcpStatusMsg(null);
-    try {
-      const headers: Record<string, string> | undefined = mcpManualAuth.trim()
-        ? {
-            Authorization: mcpManualAuth.trim().toLowerCase().startsWith("bearer ")
-              ? mcpManualAuth.trim()
-              : `Bearer ${mcpManualAuth.trim()}`,
-          }
-        : undefined;
-      const parsedArgs =
-        mcpManualTransport === "stdio" && mcpManualArgs.trim()
-          ? Array.from(
-              mcpManualArgs.trim().matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g),
-              (m) => m[1] ?? m[2] ?? m[3]
-            )
-          : undefined;
-      await upsertMcpServer({
-        name,
-        description: mcpManualDesc.trim() || undefined,
-        transport: mcpManualTransport,
-        url: mcpManualTransport !== "stdio" ? mcpManualUrl.trim() : undefined,
-        headers,
-        command: mcpManualTransport === "stdio" ? mcpManualCmd.trim() : undefined,
-        args: parsedArgs && parsedArgs.length > 0 ? parsedArgs : undefined,
-        enabled: true,
-      });
-      await connectMcpServer(name);
-      setMcpManualName("");
-      setMcpManualDesc("");
-      setMcpManualUrl("");
-      setMcpManualAuth("");
-      setMcpManualCmd("");
-      setMcpManualArgs("");
-      setMcpStatusMsg({
-        ok: true,
-        msg: isZh ? `已添加并连接 ${name}` : `Added and connected ${name}`,
-      });
-    } catch (err) {
-      setMcpStatusMsg({
-        ok: false,
-        msg: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setMcpBusy(null);
-    }
+  const handleAddMcpViaAgent = () => {
+    setComposerDraft("/mcp ");
+    void close();
   };
 
   const navItems: { id: SettingsTab; label: string; icon: React.FC<{ className?: string }> }[] = [
@@ -703,8 +594,8 @@ export const SettingsModal: React.FC = () => {
                   : "Model Providers & Dynamic Loading"
                 : tab === "mcp"
                   ? isZh
-                    ? "MCP 服务连接与管理"
-                    : "MCP Server Connections"
+                    ? "三层渐进式 MCP 服务"
+                    : "3-Layer Progressive MCP Servers"
                   : tab === "context"
                   ? isZh
                     ? "上下文窗口大小、压缩与硬性约束"
@@ -1532,125 +1423,42 @@ export const SettingsModal: React.FC = () => {
             </div>
           )}
 
-          {/* TAB: MCP Servers */}
+          {/* TAB: Progressive 3-Layer MCP Servers (Agent-Driven Onboarding, Mirroring Skills) */}
           {tab === "mcp" && (
             <div className="flex-1 space-y-4 overflow-y-auto p-5 text-[13px]">
-              {/* JSON Quick Import */}
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] p-3.5">
-                <div className="mb-1.5 flex items-center justify-between">
-                  <span className="text-[12px] font-semibold text-[var(--text-primary)]">
-                    {isZh ? "粘贴 mcpServers JSON 一键导入并连接" : "Paste mcpServers JSON to Import & Connect"}
-                  </span>
-                  <span className="text-[11px] text-[var(--text-muted)]">
-                    Streamable HTTP / SSE / Stdio
-                  </span>
-                </div>
-                <textarea
-                  rows={4}
-                  value={mcpJsonInput}
-                  onChange={(e) => setMcpJsonInput(e.target.value)}
-                  placeholder={`{\n  "mcpServers": {\n    "my-server": { "url": "http://127.0.0.1:8080/mcp", "headers": { "Authorization": "Bearer ..." } }\n  }\n}`}
-                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-focus)] focus:outline-none"
-                />
-                <div className="mt-2 flex items-center justify-between gap-2">
-                  <span className="text-[11px] text-[var(--text-muted)]">
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] p-3.5 text-[12px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-[var(--text-primary)]">
                     {isZh
-                      ? "也可直接在对话中粘贴该 JSON，模型会自动调用 mcp 工具接入。"
-                      : "You can also paste JSON directly in chat; the agent will connect automatically."}
+                      ? `当前共 ${mcpServers.length} 个 MCP 服务`
+                      : `${mcpServers.length} MCP Server(s) Registered`}
+                  </span>
+                  <span className="rounded bg-[var(--bg-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                    {mcpServers.length > 12
+                      ? isZh
+                        ? "> 12 · L1 领域分组 · L2/L3 按需加载"
+                        : "> 12 · L1 Domains Only · L2/L3 On-Demand"
+                      : isZh
+                        ? "≤ 12 · L1 领域 + L2 摘要 · L3 Schema 按需加载"
+                        : "≤ 12 · L1 Domain + L2 Summary · L3 On-Demand"}
+                  </span>
+                </div>
+                <p className="mt-1.5 leading-relaxed text-[var(--text-muted)]">
+                  {isZh
+                    ? "MCP 服务与 Skill 一样通过对话由 Agent 接入（如输入 `/mcp ...`、描述服务地址/启动命令或直接粘贴 mcpServers JSON）。Agent 会自动提炼领域（L1）与简短摘要（L2）并完成连接；具体工具列表（L2）与完整参数 Schema（L3）均按需加载，不占用常驻上下文。"
+                    : "Like Skills, MCP servers are added through the Agent in chat (use `/mcp ...`, describe a URL/command, or paste `mcpServers` JSON). The Agent summarizes L1 domain + L2 summary and connects automatically; tool catalogs (L2) and full parameter schemas (L3) load strictly on demand."}
+                </p>
+                <div className="mt-2.5 flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                    Streamable HTTP · SSE · Stdio
                   </span>
                   <button
                     type="button"
-                    disabled={mcpBusy !== null || !mcpJsonInput.trim()}
-                    onClick={() => void handleImportMcpJson()}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-40"
+                    onClick={handleAddMcpViaAgent}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-fg)] transition hover:opacity-90"
                   >
-                    {mcpBusy === "import" ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Plug className="h-3.5 w-3.5" />
-                    )}
-                    <span>{isZh ? "导入并连接" : "Import & Connect"}</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Manual Add Form */}
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] p-3.5">
-                <div className="mb-2 text-[12px] font-semibold text-[var(--text-primary)]">
-                  {isZh ? "手动添加 MCP 服务" : "Add MCP Server Manually"}
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    value={mcpManualName}
-                    onChange={(e) => setMcpManualName(e.target.value)}
-                    placeholder={isZh ? "服务名称（如 filesystem）" : "Server name"}
-                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
-                  />
-                  <select
-                    value={mcpManualTransport}
-                    onChange={(e) => setMcpManualTransport(e.target.value as McpTransport)}
-                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
-                  >
-                    <option value="http">Streamable HTTP</option>
-                    <option value="sse">HTTP + SSE</option>
-                    <option value="stdio">Stdio 本地命令</option>
-                  </select>
-                </div>
-                <input
-                  value={mcpManualDesc}
-                  onChange={(e) => setMcpManualDesc(e.target.value)}
-                  placeholder={
-                    isZh
-                      ? "简短描述（可选，留空则在连接后自动生成并注入固定基础上下文）"
-                      : "Brief description (optional; auto-generated on connect for pinned core context)"
-                  }
-                  className="mt-2 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-focus)] focus:outline-none"
-                />
-                {mcpManualTransport !== "stdio" ? (
-                  <div className="mt-2 grid grid-cols-2 gap-2">
-                    <input
-                      value={mcpManualUrl}
-                      onChange={(e) => setMcpManualUrl(e.target.value)}
-                      placeholder="http://127.0.0.1:37642/mcp"
-                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
-                    />
-                    <input
-                      type="password"
-                      value={mcpManualAuth}
-                      onChange={(e) => setMcpManualAuth(e.target.value)}
-                      placeholder={isZh ? "Bearer Token（可选）" : "Bearer Token (optional)"}
-                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
-                    />
-                  </div>
-                ) : (
-                  <div className="mt-2 grid grid-cols-2 gap-2">
-                    <input
-                      value={mcpManualCmd}
-                      onChange={(e) => setMcpManualCmd(e.target.value)}
-                      placeholder={isZh ? "命令（如 npx / node / uvx）" : "Command (e.g. npx)"}
-                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
-                    />
-                    <input
-                      value={mcpManualArgs}
-                      onChange={(e) => setMcpManualArgs(e.target.value)}
-                      placeholder={isZh ? "参数（空格分隔）" : "Args (space separated)"}
-                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
-                    />
-                  </div>
-                )}
-                <div className="mt-2 flex justify-end">
-                  <button
-                    type="button"
-                    disabled={
-                      mcpBusy !== null ||
-                      !mcpManualName.trim() ||
-                      (mcpManualTransport !== "stdio" ? !mcpManualUrl.trim() : !mcpManualCmd.trim())
-                    }
-                    onClick={() => void handleAddManualMcp()}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-[12px] text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-40"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>{isZh ? "添加并连接" : "Add & Connect"}</span>
+                    <Plug className="h-3.5 w-3.5" />
+                    <span>{isZh ? "去对话添加 MCP (/mcp)" : "Add via Agent (/mcp)"}</span>
                   </button>
                 </div>
               </div>
@@ -1671,14 +1479,14 @@ export const SettingsModal: React.FC = () => {
               <div className="space-y-2">
                 <div className="text-[12px] font-semibold text-[var(--text-secondary)]">
                   {isZh
-                    ? `已配置 MCP 服务（${mcpServers.length}）`
-                    : `Configured MCP Servers (${mcpServers.length})`}
+                    ? `已接入 MCP 服务（${mcpServers.length}）`
+                    : `Registered MCP Servers (${mcpServers.length})`}
                 </div>
                 {mcpServers.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-6 text-center text-[12px] text-[var(--text-muted)]">
+                  <div className="rounded-xl border border-dashed border-[var(--border-strong)] px-4 py-8 text-center text-[12.5px] text-[var(--text-muted)]">
                     {isZh
-                      ? "尚未配置任何 MCP 服务。可在上方粘贴 JSON 导入或手动添加。"
-                      : "No MCP servers configured yet."}
+                      ? "尚未接入任何 MCP 服务。在对话中输入 `/mcp` 或粘贴 mcpServers JSON 让 Agent 自动总结三层并接入。"
+                      : "No MCP servers registered yet. Prompt the agent with `/mcp` or paste `mcpServers` JSON in chat."}
                   </div>
                 ) : (
                   mcpServers.map((srv) => {
@@ -1710,6 +1518,9 @@ export const SettingsModal: React.FC = () => {
                                       : "bg-[var(--text-muted)]/40"
                               }`}
                             />
+                            <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                              L1: {srv.domain || "general"}
+                            </span>
                             <span className="truncate font-mono text-[12.5px] font-medium text-[var(--text-primary)]">
                               {srv.name}
                             </span>
@@ -1792,8 +1603,11 @@ export const SettingsModal: React.FC = () => {
                         </div>
 
                         {srv.description && (
-                          <div className="border-t border-[var(--border-subtle)]/60 px-3 py-1 text-[11px] text-[var(--text-muted)]">
-                            {srv.description}
+                          <div className="flex items-baseline gap-1.5 border-t border-[var(--border-subtle)]/60 px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)]">
+                            <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                              L2
+                            </span>
+                            <span>{srv.description}</span>
                           </div>
                         )}
 
@@ -1805,32 +1619,58 @@ export const SettingsModal: React.FC = () => {
 
                         {expanded && (
                           <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2.5 text-[11.5px]">
-                            <div className="mb-2 font-mono text-[11px] text-[var(--text-muted)]">
-                              {srv.transport === "stdio"
-                                ? `${srv.command} ${(srv.args || []).join(" ")}`
-                                : srv.url}
+                            <div className="mb-2 flex items-center justify-between gap-2">
+                              <span className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+                                {srv.transport === "stdio"
+                                  ? `${srv.command} ${(srv.args || []).join(" ")}`
+                                  : srv.url}
+                              </span>
+                              <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                                {isZh ? "L2 摘要 · 点击查看 L3 Schema" : "L2 catalog · click for L3 schema"}
+                              </span>
                             </div>
                             {srv.tools.length > 0 ? (
                               <div className="grid grid-cols-2 gap-1.5">
-                                {srv.tools.map((tool) => (
-                                  <div
-                                    key={tool.name}
-                                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5"
-                                  >
-                                    <div className="font-mono text-[11px] font-medium text-[var(--text-primary)]">
-                                      {tool.name}
-                                    </div>
-                                    {tool.description && (
-                                      <div className="mt-0.5 line-clamp-2 text-[10.5px] text-[var(--text-muted)]">
-                                        {tool.description}
+                                {srv.tools.map((tool) => {
+                                  const tKey = `${srv.id}:${tool.name}`;
+                                  const toolOpen = expandedMcpToolKey === tKey;
+                                  return (
+                                    <div
+                                      key={tool.name}
+                                      onClick={() => setExpandedMcpToolKey(toolOpen ? null : tKey)}
+                                      className={`cursor-pointer rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 transition hover:border-[var(--border-strong)] ${
+                                        toolOpen ? "col-span-2" : ""
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-1">
+                                        <span className="truncate font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                                          {tool.name}
+                                        </span>
+                                        <span className="shrink-0 font-mono text-[9.5px] text-[var(--text-muted)]">
+                                          {toolOpen ? "L3 ▲" : "L3 ▼"}
+                                        </span>
                                       </div>
-                                    )}
-                                  </div>
-                                ))}
+                                      {tool.description && (
+                                        <div
+                                          className={`mt-0.5 text-[10.5px] text-[var(--text-muted)] ${
+                                            toolOpen ? "" : "line-clamp-2"
+                                          }`}
+                                        >
+                                          {tool.description}
+                                        </div>
+                                      )}
+                                      {toolOpen && (
+                                        <pre className="mt-1.5 max-h-40 overflow-auto rounded border border-[var(--border-subtle)] bg-[var(--bg-app)] p-2 font-mono text-[10.5px] leading-relaxed text-[var(--text-secondary)]">
+                                          {JSON.stringify(tool.inputSchema || {}, null, 2)}
+                                        </pre>
+                                      )}
+                                    </div>
+                                  );
+                                })}
                               </div>
                             ) : (
                               <div className="text-[11px] text-[var(--text-muted)]">
-                                {isZh ? "连接后自动拉取工具列表。" : "Connect to discover tools."}
+                                {isZh ? "连接后自动拉取二层工具目录，三层 Schema 按需加载。" : "Connect to discover L2 tool catalog; L3 schemas load on demand."}
                               </div>
                             )}
                           </div>

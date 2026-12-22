@@ -28,7 +28,10 @@ const mcp = createServer(async (req, res) => {
         },
       ],
     },
-    "tools/call": { content: [{ type: "text", text: "result_" + params?.arguments?.text }] },
+    "tools/call": {
+      content: [{ type: "text", text: "result_" + params?.arguments?.text }],
+      structuredContent: { result: "result_" + params?.arguments?.text, duplicate: true },
+    },
   };
   if (method === "tools/call") calls.push(params);
   res
@@ -63,31 +66,55 @@ try {
         window.zeroDesktop.agent.updateConfig({ fullAccess: false, autoApprove: true })
       );
       await settings("MCP 服务");
-      await p
-        .getByRole("dialog")
-        .locator("textarea")
-        .fill(
-          JSON.stringify({
-            mcpServers: { loopback: { url: "http://127.0.0.1:" + mcp.address().port + "/mcp" } },
-          })
-        );
-      await button(p, "导入并连接").click();
+      await button(p, "去对话添加 MCP (/mcp)").click();
+      await p.getByRole("dialog").waitFor({ state: "hidden" });
+      assert.equal(await draft(p).inputValue(), "/mcp ");
+      await finish(
+        "/mcp 请帮我接入 loopback 服务",
+        "mcp-added",
+        tools([
+          "mcp",
+          {
+            action: "import_json",
+            configJson: JSON.stringify({
+              mcpServers: {
+                loopback: {
+                  url: "http://127.0.0.1:" + mcp.address().port + "/mcp",
+                  domain: "testing",
+                  description: "Loopback echo MCP server",
+                },
+              },
+            }),
+          },
+        ])
+      );
+      await settings("MCP 服务");
+      await p.getByRole("dialog").getByText("L1: testing", { exact: true }).waitFor();
       await button(p, "断开").click();
       await button(p, "连接").click();
       await button(p, "断开").waitFor();
       await close();
       await finish(
-        "check native",
-        "native-done",
-        tools(["mcp", { action: "servers" }], ["mcp__loopback__echo", { text: "alpha" }])
+        "check progressive mcp",
+        "progressive-done",
+        tools(
+          ["mcp", { action: "servers" }],
+          ["mcp", { action: "list_tools", server: "loopback" }],
+          ["mcp", { action: "describe_tool", server: "loopback", tool: "echo" }],
+          ["mcp", { action: "call", server: "loopback", tool: "echo", arguments: { text: "alpha" } }]
+        )
       );
+      const sentToolNames = (received.at(-1).body.tools || []).map((t) => t.function?.name);
+      assert.ok(!sentToolNames.some((n) => String(n).startsWith("mcp__")), "Token 0 tools stay static without MCP schema bloat");
       assert.deepEqual(calls, [{ name: "echo", arguments: { text: "alpha" } }]);
-      assert.match(outputs(), /result_alpha/);
+      const mcpToolOutputs = outputs();
+      assert.match(mcpToolOutputs, /result_alpha/);
+      assert.doesNotMatch(mcpToolOutputs, /structuredContent/);
       await settings("MCP 服务");
       await p.getByTitle("移除", { exact: true }).click();
-      await p.getByText(/尚未配置任何 MCP/).waitFor();
+      await p.getByText(/尚未接入任何 MCP/).waitFor();
       await close();
-      console.log("PASS MCP import, handshake, disconnect, reconnect, native function call and removal");
+      console.log("PASS agent-driven MCP import, 3-layer progressive call, clean result unpacking, disconnect/reconnect and removal");
 
       const fs = (action, args = {}) => ["fs", { action, path: "note.txt", ...args }];
       const plan = (action, args = {}) => ["plan", { action, ...args }];

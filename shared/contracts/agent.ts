@@ -614,6 +614,7 @@ export interface ContextBreakdown {
   skillsTokens: number;
   mcpTokens?: number;
   skillAuthoringTokens: number;
+  mcpAuthoringTokens?: number;
   compactedSummaryTokens: number;
   middleHistoryTokens: number;
   estimatedTotalTokens?: number;
@@ -629,6 +630,8 @@ export interface ContextBreakdown {
   skillDisclosureLayer: 1 | 2;
   skillAuthoringActive: boolean;
   mcpCount?: number;
+  mcpDisclosureLayer?: 1 | 2;
+  mcpAuthoringActive?: boolean;
   compactionCount: number;
 }
 
@@ -694,6 +697,7 @@ export interface McpToolSpec {
 export interface McpServerStatus {
   id: string;
   name: string;
+  domain?: string;
   description?: string;
   transport: McpTransport;
   url?: string;

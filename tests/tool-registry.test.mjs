@@ -18,9 +18,9 @@ test("the serialized built-in tools retain their order and reviewed schema and d
     "browser", "fs", "computer", "skill", "exec", "session",
     "artifact", "plan", "subagent", "wait", "mcp",
   ]);
-  // Includes adaptive plan edits and anchors on initial worker plans. Even descriptions and field order affect the model input.
+  // Includes adaptive plan edits, anchors on initial worker plans, and 3-layer progressive MCP actions (describe_tool, begin_add, update_meta).
   const digest = createHash("sha256").update(JSON.stringify(CORE_TOOL_SCHEMAS)).digest("hex");
-  assert.equal(digest, "e7f7496deb4c671c4c447b597de64026a6f354e30550f0465ee5ba84c143c7c7");
+  assert.equal(digest, "02e60fb2d9a43895f63746b74cad96fd6ed3d34467b7b57be26d791f8712775d");
 });
 
 function context() {

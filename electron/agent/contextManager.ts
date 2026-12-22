@@ -1,7 +1,7 @@
 import { hasUnresolvedPlan } from "../../shared/planning";
 import { MAX_VISION_IMAGES_PER_REQUEST } from "../../shared/modelInput";
 import { computeCompactionTriggerTokens } from "./configStore";
-import type { McpManager } from "./mcpManager";
+import { MCP_AUTHORING_GUIDE, type McpManager } from "./mcpManager";
 import { sanitizeMiddleMessages } from "./messageSanitizer";
 import { SKILL_AUTHORING_GUIDE, type SkillStore } from "./skillStore";
 import type {
@@ -338,17 +338,16 @@ export class ContextManager {
       ? coreTools.filter((t) => allowedSet.has(t.name))
       : coreTools;
 
-    // Mount connected MCP tools natively as first-class function calls (`mcp__<server>__<tool>`)
-    const allowMcpNative =
+    // Progressive 3-layer MCP disclosure:
+    // NEVER dump all connected MCP tool JSON schemas at Token 0 (prevents 30K-40K baseline bloat
+    // and keeps Token 0 static for ~99% KV/prefix cache reuse). Models discover MCP tools on demand
+    // via `mcp(action="list_tools")` (L2 summaries) -> `mcp(action="describe_tool")` (L3 schemas)
+    // -> `mcp(action="call")`.
+    const allowMcpAccess =
       !allowedSet ||
       allowedSet.has("mcp") ||
       Boolean(session.pinnedOverrides?.mcpServers?.length);
-    const nativeMcpTools =
-      allowMcpNative && this.mcpManager
-        ? this.mcpManager.getNativeToolSchemas(session.pinnedOverrides?.mcpServers)
-        : [];
-    const effectiveTools =
-      nativeMcpTools.length > 0 ? [...baseTools, ...nativeMcpTools] : baseTools;
+    const effectiveTools = baseTools;
 
     const permissionRule =
       config.fullAccess && config.autoApprove
@@ -397,9 +396,9 @@ export class ContextManager {
     const skillsSection = ["## Skills", skillView.text].join("\n");
 
     const mcpView =
-      allowMcpNative && this.mcpManager
+      allowMcpAccess && this.mcpManager
         ? this.mcpManager.buildContextSection(session.pinnedOverrides?.mcpServers)
-        : { count: 0, text: "None registered." };
+        : { count: 0, layer: 2 as const, domains: [], text: "None registered." };
     const mcpSection = ["## MCP Servers", mcpView.text].join("\n");
 
     const orchestrationSection = buildOrchestrationSection(
@@ -409,6 +408,7 @@ export class ContextManager {
     );
 
     const authoringSection = session.skillAuthoringActive ? SKILL_AUTHORING_GUIDE : "";
+    const mcpAuthoringSection = session.mcpAuthoringActive ? MCP_AUTHORING_GUIDE : "";
 
     const identityLine =
       session.role === "subagent"
@@ -430,6 +430,9 @@ export class ContextManager {
     }
     if (authoringSection) {
       pinnedParts.push(authoringSection);
+    }
+    if (mcpAuthoringSection) {
+      pinnedParts.push(mcpAuthoringSection);
     }
     const pinnedCoreBlock = `<pinned_core_context>\n${pinnedParts.join("\n\n")}\n</pinned_core_context>`;
     const loopPromptText = options?.loopPrompt?.trim() || "";
@@ -503,6 +506,7 @@ export class ContextManager {
     const skillsTokens = estimateTokens(skillsSection);
     const mcpTokens = estimateTokens(mcpSection);
     const skillAuthoringTokens = authoringSection ? estimateTokens(authoringSection) : 0;
+    const mcpAuthoringTokens = mcpAuthoringSection ? estimateTokens(mcpAuthoringSection) : 0;
     const loopPromptTokens = loopPromptText ? estimateTokens(loopPromptText) : 0;
 
     const estimatedTotalTokens =
@@ -515,6 +519,7 @@ export class ContextManager {
       skillsTokens +
       mcpTokens +
       skillAuthoringTokens +
+      mcpAuthoringTokens +
       loopPromptTokens +
       compactedSummaryTokens +
       middleHistoryTokens +
@@ -560,6 +565,7 @@ export class ContextManager {
       skillsTokens,
       mcpTokens,
       skillAuthoringTokens,
+      mcpAuthoringTokens,
       compactedSummaryTokens,
       middleHistoryTokens,
       estimatedTotalTokens,
@@ -574,6 +580,8 @@ export class ContextManager {
       skillDisclosureLayer: skillView.layer,
       skillAuthoringActive: session.skillAuthoringActive,
       mcpCount: mcpView.count,
+      mcpDisclosureLayer: mcpView.layer,
+      mcpAuthoringActive: Boolean(session.mcpAuthoringActive),
       compactionCount: session.compactionCount,
     };
 
