@@ -21,7 +21,8 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { openExternalUrl, previewWorkspaceFile } from "../services/desktopBridge";
-import { useAppStore, useI18n } from "../store/useAppStore";
+import { TRANSLATIONS, type Locale } from "../i18n/translations";
+import { useAppStore } from "../store/useAppStore";
 import { HistoryFileChecks, useHistoryFileIssue } from "../store/useSessionFiles";
 import { canResolveReference } from "../store/historyReferences";
 import { normalizeArtifactPath } from "../store/sessionArtifacts";
@@ -36,6 +37,8 @@ import {
 
 const REMARK_PLUGINS = [remarkGfm];
 const InsideLink = React.createContext(false);
+type FileHistory = React.ContextType<typeof HistoryFileChecks>;
+type OpenFile = (file: DetectedFilePath, history: FileHistory) => void;
 
 interface MarkdownRendererProps {
   content: string;
@@ -79,11 +82,12 @@ function FileChip({
 }: {
   file: DetectedFilePath;
   displayText?: string;
-  onOpen: (file: DetectedFilePath) => void;
+  onOpen: OpenFile;
 }) {
   // A filename used as a Markdown link label belongs to its destination.
   // Never insert a competing button that opens the label in the workspace root.
   const issue = useHistoryFileIssue(file.path);
+  const history = React.useContext(HistoryFileChecks);
   if (React.useContext(InsideLink)) return <>{displayText || file.raw}</>;
   if (issue?.reason === "missing" && !/[\\/]/.test(file.path)) {
     return displayText ? <code>{displayText}</code> : <>{file.raw}</>;
@@ -101,7 +105,7 @@ function FileChip({
       onClick={(e) => {
         e.preventDefault();
         e.stopPropagation();
-        onOpen(file);
+        onOpen(file, history);
       }}
       title={issue ? [fullTitle, issue.label].join(" · ") : fullTitle}
       className="mx-0.5 inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/90 px-1.5 py-[1px] align-baseline font-mono text-[12px] leading-[1.35] text-[var(--accent-text)] transition hover:border-[var(--border-focus)] hover:bg-[var(--bg-active)]"
@@ -125,7 +129,7 @@ const MarkdownImage: React.FC<{
   alt?: string;
   workspacePath: string;
   baseDir?: string;
-  onPreview: (file: DetectedFilePath) => void;
+  onPreview: OpenFile;
 }> = ({ src, alt, workspacePath, baseDir, onPreview }) => {
   const insideLink = React.useContext(InsideLink);
   const [dataSrc, setDataSrc] = useState<string | null>(null);
@@ -191,7 +195,7 @@ const MarkdownImage: React.FC<{
       <span className="my-2 inline-block max-w-full">
         <button
           type="button"
-          onClick={() => onPreview(localRef)}
+          onClick={() => onPreview(localRef, history)}
           title={localRef.path}
           className="group relative block max-w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-left transition hover:border-[var(--border-focus)]"
         >
@@ -215,11 +219,13 @@ const MarkdownImage: React.FC<{
 function CodeBlock({
   className,
   children,
+  locale,
 }: {
   className?: string;
   children: React.ReactNode;
+  locale: Locale;
 }) {
-  const t = useI18n();
+  const t = TRANSLATIONS[locale];
   const match = /language-([\w-]+)/.exec(className || "");
   const lang = match?.[1] || "text";
   const raw = String(children ?? "").replace(/\n$/, "");
@@ -316,18 +322,21 @@ function safeUrlTransform(url: string): string {
   return parseFilePathRef(trimmed, { markdownLink: true })?.line ? trimmed : "";
 }
 
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
-  ({ content, className = "", workspacePath, baseDir }) => {
-    const t = useI18n();
-    const openFilePreview = useAppStore((s) => s.openFilePreview);
-    const history = React.useContext(HistoryFileChecks);
-    const activeWorkspacePath = useAppStore((s) => {
-      const active = s.conversations.find((c) => c.id === s.activeConversationId);
-      return workspacePath || active?.workspacePath || s.workspace.path;
-    });
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo((props) => {
+  const locale = useAppStore((s) => s.locale);
+  const workspacePath = useAppStore((s) => props.workspacePath ||
+    s.conversations.find((c) => c.id === s.activeConversationId)?.workspacePath || s.workspace.path);
+  return <MarkdownContent {...props} locale={locale} workspacePath={workspacePath} />;
+});
+
+// ChatStage already supplies the language and workspace for the whole timeline.
+// Only link/image leaves need history updates; never reparse old Markdown on a file check.
+export const MarkdownContent: React.FC<MarkdownRendererProps & { locale: Locale; workspacePath: string }> = React.memo(
+  ({ content, className = "", workspacePath: activeWorkspacePath, baseDir, locale }) => {
+    const t = TRANSLATIONS[locale];
 
     const handleOpenDetectedFile = useCallback(
-      async (file: DetectedFilePath) => {
+      async (file: DetectedFilePath, history: FileHistory) => {
         let path = relativeToDocument(file.path, baseDir);
         let matchingPaths: string[] | undefined;
         if (!baseDir && history?.root === activeWorkspacePath && canResolveReference(file.path)) {
@@ -341,7 +350,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
           if (ref?.resolvedPath) path = ref.resolvedPath;
           matchingPaths = ref?.choices;
         }
-        openFilePreview({
+        useAppStore.getState().openFilePreview({
           path,
           matchingPaths,
           line: file.line,
@@ -349,7 +358,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
           workspacePath: activeWorkspacePath,
         });
       },
-      [activeWorkspacePath, baseDir, openFilePreview, history]
+      [activeWorkspacePath, baseDir]
     );
 
     const renderTextWithFileChips = useCallback(
@@ -381,9 +390,9 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
     );
 
     const handleLinkClick = useCallback(
-      (e: React.MouseEvent<HTMLAnchorElement>, href: string, file: DetectedFilePath | null) => {
+      (e: React.MouseEvent<HTMLAnchorElement>, href: string, file: DetectedFilePath | null, history: FileHistory) => {
         e.preventDefault();
-        if (file) handleOpenDetectedFile(file);
+        if (file) handleOpenDetectedFile(file, history);
         else if (/^(https?:\/\/|mailto:)/i.test(href)) void openExternalUrl(href);
       },
       [handleOpenDetectedFile]
@@ -438,7 +447,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
           const rawText = String(children ?? "");
           const isBlock = Boolean(codeClass) || rawText.includes("\n");
           if (isBlock) {
-            return <CodeBlock className={codeClass}>{children}</CodeBlock>;
+            return <CodeBlock className={codeClass} locale={locale}>{children}</CodeBlock>;
           }
           const detected = parseFilePathRef(rawText, { allowBareFilename: true });
           if (detected) {
@@ -509,6 +518,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
           const detectedFile =
             !isExternal && href ? parseFilePathRef(href, { markdownLink: true }) : null;
           const issue = useHistoryFileIssue(detectedFile?.path);
+          const history = React.useContext(HistoryFileChecks);
           const label = <InsideLink.Provider value={true}>{children}</InsideLink.Provider>;
           if (!href || (!isExternal && !detectedFile)) return label;
           const isFile = Boolean(detectedFile);
@@ -519,7 +529,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
               href={href}
               target={isFile ? undefined : "_blank"}
               rel={isFile ? undefined : "noopener noreferrer"}
-              onClick={(e) => handleLinkClick(e, href, detectedFile)}
+              onClick={(e) => handleLinkClick(e, href, detectedFile, history)}
               title={issue ? [detectedFile?.path, issue.label].join(" · ") : detectedFile?.path || href}
               className={
                 isFile
@@ -541,6 +551,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
         baseDir,
         handleLinkClick,
         handleOpenDetectedFile,
+        locale,
         renderTextWithFileChips,
         t.markdown.alerts,
       ]

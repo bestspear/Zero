@@ -791,6 +791,35 @@ export class AgentBridge {
     }));
   }
 
+  // Older renderer snapshots cut the tool result at one of three limits.
+  // Inspect only the owning primary session, without changing its history.
+  recoverToolOutput(conversationId: string, blockId: string, toolName: string, truncated: string): string | null {
+    const marker = "\n... [trimmed in local cache]";
+    const length = truncated.length - marker.length;
+    if (!conversationId || !toolName || ![8000, 1200, 200].includes(length) || !truncated.endsWith(marker)) {
+      return null;
+    }
+    // agentLoop uses <activeRunId>-tc-<stepId>-<toolCallId>. Provider IDs
+    // can contain hyphens and even another "-tc-<number>-" sequence.
+    const step = /-tc-(?:0|[1-9]\d*)-/.exec(blockId);
+    if (!step || !step.index) return null;
+    const callId = blockId.slice(step.index + step[0].length);
+    if (!callId.trim()) return null;
+    const session = this.sessionStore.get(conversationId);
+    if (session?.role !== "primary" || session.id !== conversationId) return null;
+    const prefix = truncated.slice(0, length);
+    let found: string | null = null;
+    for (const m of session.middleMessages) {
+      if (m.role !== "tool" || m.toolName !== toolName || m.toolCallId !== callId ||
+          m.content.length <= length || !m.content.startsWith(prefix) || m.content.endsWith(marker)) continue;
+      // Providers may reuse call IDs between requests. An ambiguous result
+      // cannot safely be associated with this particular timeline entry.
+      if (found !== null) return null;
+      found = m.content;
+    }
+    return found;
+  }
+
   listSubagentSessions(parentConversationId?: string) {
     const running = new Map(this.taskManager.listRunningTasks()
       .filter(task => task.subagentSessionId)

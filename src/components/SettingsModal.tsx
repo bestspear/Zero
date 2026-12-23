@@ -43,6 +43,7 @@ import { validProviderBaseUrl } from "../../shared/providerUrl";
 import { triggerBounds } from "./contextSettings";
 import { useContextSettings } from "./useContextSettings";
 import { UsageBillingPanel } from "./UsageBillingPanel";
+import { CompletionSettings } from "./CompletionNotifications";
 
 const PROVIDER_PRESETS: Array<{
   key: string;
@@ -1786,6 +1787,8 @@ export const SettingsModal: React.FC = () => {
                   ))}
                 </div>
               </div>
+
+              <CompletionSettings />
 
               <div>
                 <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-secondary)]">

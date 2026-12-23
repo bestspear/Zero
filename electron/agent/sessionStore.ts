@@ -45,7 +45,48 @@ export interface ResumableSessionInfo {
 const MAX_PRIMARY_SESSIONS = 120;
 const MAX_SUBAGENT_SESSIONS = 150;
 const PERSIST_DEBOUNCE_MS = 250;
+const WRITE_CHUNK_CHARS = 256 * 1024;
 export const CURRENT_SESSION_SCHEMA_VERSION = 2;
+
+// A checkpoint must describe one instant even when messages, plans or callback
+// queues change between writes. Copy JSON containers but share immutable strings
+// (structuredClone also copies the large tool outputs on the main thread).
+function snapshotSessionData<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(snapshotSessionData) as T;
+  if (!value || typeof value !== "object") return value;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  const copy = { ...value };
+  for (const key of Object.keys(copy) as (keyof T)[]) {
+    if (typeof copy[key] === "object") copy[key] = snapshotSessionData(copy[key]);
+  }
+  return copy;
+}
+
+// writeFile consumes the iterable one chunk at a time. Split at message
+// boundaries so even a single long conversation gives the event loop time
+// between JSON serialization and UTF-8 conversions.
+function* encodeSessions(sessions: AgentSessionRecord[]): Generator<string> {
+  let chunk = "[";
+  for (const [index, { middleMessages, ...metadata }] of sessions.entries()) {
+    if (index) chunk += ",";
+    chunk += JSON.stringify(metadata).slice(0, -1) + ',"middleMessages":[';
+    for (const [i, message] of middleMessages.entries()) {
+      if (i) chunk += ",";
+      chunk += JSON.stringify(message);
+      if (chunk.length >= WRITE_CHUNK_CHARS) {
+        yield chunk;
+        chunk = "";
+      }
+    }
+    chunk += "]}";
+    if (chunk.length >= WRITE_CHUNK_CHARS) {
+      yield chunk;
+      chunk = "";
+    }
+  }
+  yield chunk + "]";
+}
 
 const VALID_PLAN_STATUSES = new Set<PlanStep["status"]>([
   "pending",
@@ -285,7 +326,7 @@ export class SessionStore {
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private writeInFlight: Promise<void> | null = null;
   private dirty = false;
-  private writeVersion = 0;
+  private syncVersion = 0;
 
   constructor(storageDir: string) {
     fs.mkdirSync(storageDir, { recursive: true });
@@ -527,7 +568,6 @@ export class SessionStore {
   }
 
   private persist() {
-    this.writeVersion += 1;
     this.dirty = true;
     if (this.persistTimer) return;
     this.persistTimer = setTimeout(() => {
@@ -544,25 +584,23 @@ export class SessionStore {
     }
     if (!this.dirty) return;
     this.dirty = false;
-    const version = this.writeVersion;
-    const payload = JSON.stringify(this.collectPrunedList());
+    const version = this.syncVersion;
     const tmpPath = `${this.filePath}.tmp.${process.pid}.${Date.now()}`;
     const run = (async () => {
       try {
-        await fsp.writeFile(tmpPath, payload, "utf8");
-        // Abort rename if a newer mutation or flushSync() occurred while writeFile was awaiting
-        if (this.writeVersion !== version) {
-          try {
-            await fsp.unlink(tmpPath);
-          } catch {
-            // ignore
-          }
+        const snapshot = snapshotSessionData(this.collectPrunedList());
+        await fsp.writeFile(tmpPath, encodeSessions(snapshot), "utf8");
+        // Normal edits queue the next checkpoint instead of starving this one.
+        // A synchronous checkpoint (delete, fork, shutdown) supersedes it.
+        if (this.syncVersion !== version) {
+          await fsp.unlink(tmpPath);
           return;
         }
-        await fsp.rename(tmpPath, this.filePath);
+        // Do not allow a flushSync() between the version check and replacement.
+        fs.renameSync(tmpPath, this.filePath);
       } catch {
         // Retry on next persist cycle; clean up orphan tmp
-        if (this.writeVersion === version) {
+        if (this.syncVersion === version) {
           this.dirty = true;
         }
         try {
@@ -594,7 +632,7 @@ export class SessionStore {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
-    this.writeVersion += 1;
+    this.syncVersion += 1;
     this.dirty = false;
     const tmpPath = `${this.filePath}.tmp.sync.${process.pid}`;
     try {

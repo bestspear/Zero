@@ -9,8 +9,17 @@ import { build } from "esbuild";
 
 const dir = mkdtempSync(join(tmpdir(), "zero-concurrent-ui-"));
 const outfile = join(dir, "store.cjs");
-await build({ entryPoints: ["src/store/useAppStore.ts"], bundle: true, platform: "node", outfile });
-const { useAppStore: store } = createRequire(import.meta.url)(outfile);
+await build({
+  stdin: {
+    resolveDir: process.cwd(),
+    contents: `export { useAppStore } from "./src/store/useAppStore";
+      export { watchTaskCompletions } from "./src/store/taskCompletions";
+      export * from "./src/store/sessionSelectors";`,
+  },
+  bundle: true, platform: "node", outfile,
+});
+const { useAppStore: store, watchTaskCompletions } = createRequire(import.meta.url)(outfile);
+const { createSidebarSelector, activeSessionInfo, selectBackgroundActivity } = createRequire(import.meta.url)(outfile);
 const state = store.getState;
 const main = () => state().conversations.find(c => c.id === "main");
 const last = () => main().messages.at(-1);
@@ -53,6 +62,83 @@ beforeEach(() => {
 after(() => {
   delete global.window;
   rmSync(dir, { recursive: true, force: true });
+});
+
+function observeCompletions(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const notices = [];
+  t.after(watchTaskCompletions(task => notices.push(task)));
+  return notices;
+}
+
+test("completion alerts ignore stale, repeated, replayed and non-response events", t => {
+  const notices = observeCompletions(t);
+  const reply = { completedResponse: true };
+  event("run_started", { runId: "live" });
+  event("run_completed", { ...reply, runId: "stale" });
+  t.mock.timers.tick(1000);
+  assert.deepEqual(notices, []);
+  event("run_completed", reply);
+  t.mock.timers.tick(1000);
+  event("run_completed", { ...reply, runId: "live" });
+  t.mock.timers.tick(1000);
+  assert.deepEqual(notices, [{ conversationId: "main", runId: "live" }]);
+
+  for (const type of ["run_cancelled", "run_error", "run_completed"]) {
+    event("run_started", { runId: type });
+    event(type);
+    t.mock.timers.tick(1000);
+  }
+  event("run_started", { runId: "old" });
+  state().applyAgentEvent({
+    type: "run_completed", conversationId: "main", runId: "old", timestamp: ++time, ...reply,
+  }, true);
+  t.mock.timers.tick(1000);
+  event("run_started", { runId: "blocked" });
+  event("steps_updated", { steps: [{ id: "a", title: "needs input", status: "failed" }] });
+  event("run_completed", reply);
+  t.mock.timers.tick(1000);
+  assert.equal(notices.length, 1);
+});
+
+test("a queue and worker continuation announce only the final owner reply", async t => {
+  const notices = observeCompletions(t);
+  await state().sendPrompt("first");
+  state().enqueuePrompt("second");
+  event("run_completed", { completedResponse: true });
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.equal(sent.length, 2);
+  spawn();
+  event("run_completed", { completedResponse: true });
+  t.mock.timers.tick(1000);
+  assert.deepEqual(notices, []);
+  child("run_completed", { completedResponse: true });
+  callback("a");
+  event("run_started", { runId: "run-cb-42-a" });
+  t.mock.timers.tick(1000);
+  assert.deepEqual(notices, []);
+  event("run_completed", { completedResponse: true });
+  t.mock.timers.tick(1000);
+  assert.deepEqual(notices, [{ conversationId: "main", runId: "run-cb-42-a" }]);
+});
+
+test("waiting for background work in one chat does not delay another chat's alert", t => {
+  const notices = observeCompletions(t);
+  store.setState({
+    conversations: [main(), { ...main(), id: "other" }],
+    runningTasks: [{ id: "cmd", kind: "command", callbackSessionId: "main", status: "running" }],
+  });
+  for (const conversationId of ["main", "other"]) {
+    const fields = { conversationId, runId: "run-" + conversationId };
+    event("run_started", fields);
+    event("run_completed", { ...fields, completedResponse: true });
+  }
+  t.mock.timers.tick(1000);
+  assert.deepEqual(notices, [{ conversationId: "other", runId: "run-other" }]);
+  store.setState({ runningTasks: [] });
+  t.mock.timers.tick(1000);
+  assert.deepEqual(notices.map(n => n.conversationId), ["other", "main"]);
 });
 
 test("primary loop rounds ignore worker, stale and final measurements and reset for the next run", async () => {
@@ -194,6 +280,110 @@ function mockReconnect(pending, { activeRuns = [], events = [] } = {}) {
     onSkillsChanged: subscribe, onMcpChanged: subscribe,
   });
 }
+
+async function liveEvents(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  mockReconnect([]);
+  let publish;
+  agent.onEvent = listener => { publish = listener; return () => {}; };
+  agent.cancelSession = async () => {};
+  agent.listResumableSessions = async () => [];
+  const dispose = await state().initAgent();
+  t.after(dispose);
+  const send = (type, fields = {}) => publish({
+    type, runId: "stream-main", conversationId: "main", timestamp: ++time, ...fields,
+  });
+  send("run_started");
+  return { send, dispose };
+}
+
+test("IPC bursts publish once across sessions and preserve tool snapshots, retry resets and completion order", async t => {
+  const { send } = await liveEvents(t);
+  const worker = { runId: "stream-child", conversationId: "child", parentConversationId: "main", isSubagentEvent: true };
+  send("subagent_spawned", { ...worker, title: "worker", task: "sample", taskId: "stream-job" });
+  send("tool_started", { name: "exec", toolCallId: "one", input: {} });
+  send("tool_started", { name: "exec", toolCallId: "two", input: {} });
+  const select = createSidebarSelector();
+  const initial = select(state());
+  const info = activeSessionInfo(state());
+  const activity = selectBackgroundActivity(state());
+  let updates = 0;
+  t.after(store.subscribe(() => { updates++; }));
+  for (const delta of ["one", "two", "three"]) {
+    send("text_delta", { blockId: "same", delta });
+    send("thinking_delta", { ...worker, blockId: "same", delta: delta.toUpperCase() });
+    send("tool_output_delta", { toolCallId: "one", output: delta });
+  }
+  assert.equal(updates, 0);
+  t.mock.timers.tick(30);
+  assert.equal(updates, 1);
+  assert.equal(last().blocks[0].output, "three");
+  assert.equal(last().blocks.at(-1).content, "onetwothree");
+  assert.equal(sub().messages[0].blocks[0].content, "ONETWOTHREE");
+  assert.equal(select(state()), initial);
+  assert.deepEqual(activeSessionInfo(state()), info);
+  assert.equal(selectBackgroundActivity(state()), activity);
+  send("text_delta", { blockId: "retry", delta: "discard" });
+  send("block_reset", { blockId: "retry" });
+  send("text_delta", { blockId: "retry", delta: "keep" });
+  send("run_completed");
+  assert.equal(main().status, "idle");
+  assert.equal(last().blocks.at(-1).content, "keep");
+  assert.notEqual(select(state()), initial);
+  assert.equal(select(state())[0].status, "idle");
+  assert.equal(state().eventTrace[0].type, "run_completed");
+  assert.deepEqual(state().eventTrace.slice(1, 4).map(e => e.type), ["text_delta", "block_reset", "text_delta"]);
+});
+
+test("fork captures an IPC delta received while waiting for the main checkpoint", async t => {
+  const { send } = await liveEvents(t);
+  send("text_delta", { blockId: "text", delta: "before " });
+  agent.forkSession = async () => {
+    send("text_delta", { blockId: "text", delta: "checkpoint" });
+    return { createdAt: ++time, workspacePath: "/test", pendingRunIds: [] };
+  };
+  const branchId = await state().forkConversation("main");
+  send("text_delta", { blockId: "text", delta: " after" });
+  send("run_completed");
+  const branch = state().conversations.find(c => c.id === branchId);
+  assert.equal(branch.messages.at(-1).blocks[0].content, "before checkpoint");
+  assert.equal(last().blocks[0].content, "before checkpoint after");
+});
+
+test("failed fork checkpoints report the failing store and roll back only the new branch", async () => {
+  const created = [], removed = [];
+  agent.forkSession = async (_, id) => {
+    created.push(id);
+    return { createdAt: ++time, workspacePath: "/test", pendingRunIds: [] };
+  };
+  agent.deleteSession = async id => removed.push(id);
+  global.window.localStorage.setItem = () => { throw new DOMException("full", "QuotaExceededError"); };
+  for (const [code, message] of [["EACCES", /写入权限/], ["ENOSPC", /磁盘空间/], ["EIO", /工作区记录失败/]]) {
+    global.window.zeroDesktop.workspace = { commitSnapshot: () => code };
+    await assert.rejects(state().forkConversation("main"), message);
+    assert.deepEqual(removed, created);
+    assert.deepEqual(state().conversations.map(c => c.id), ["main"]);
+  }
+  agent.forkSession = async () => { throw new Error("IPC failed"); };
+  await assert.rejects(state().forkConversation("main"), /分支的会话上下文/);
+  assert.equal(removed.length, 3);
+});
+
+test("stop and listener disposal drain pending text and reject late output", async t => {
+  const { send, dispose } = await liveEvents(t);
+  send("text_delta", { blockId: "a", delta: "partial" });
+  await state().cancelActiveRun();
+  send("text_delta", { blockId: "a", delta: "-late" });
+  t.mock.timers.tick(30);
+  assert.equal(last().status, "cancelled");
+  assert.equal(last().blocks[0].content, "partial");
+  send("run_started", { runId: "resumed" });
+  send("text_delta", { runId: "resumed", blockId: "b", delta: "before reload" });
+  dispose();
+  assert.equal(last().blocks.at(-1).content, "before reload");
+  t.mock.timers.tick(100);
+  assert.equal(last().blocks.at(-1).content, "before reload");
+});
 
 for (const restart of [true, false]) {
   test((restart ? "restart" : "renderer reload") + " adopts an already rendered user turn exactly once", async () => {

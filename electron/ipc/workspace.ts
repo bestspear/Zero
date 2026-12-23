@@ -1,6 +1,7 @@
-import { app, dialog, ipcMain, shell } from "electron";
+import { app, dialog, ipcMain, Notification, shell } from "electron";
 import fs from "node:fs";
 import path from "node:path";
+import { TASK_COMPLETION_CLICK_CHANNEL } from "../../shared/desktopEvents";
 import {
   checkWorkspaceFiles,
   previewWorkspaceFile,
@@ -17,11 +18,51 @@ import {
   searchWorkspaceFiles,
 } from "../workspaceService";
 import type { IpcServices } from "./services";
+import { WorkspaceSnapshot } from "../workspaceSnapshot";
+import { HistoryArchive } from "../historyArchive";
 
 // Preview and OS open/reveal must resolve paths using the same grants.
 export function registerWorkspaceIpc(
   services: Pick<IpcServices, "mainWindow" | "agentBridge" | "selectedPreviewFiles">
 ) {
+  const dataDir = path.join(app.getPath("userData"), "zero-agent-data");
+  const snapshot = new WorkspaceSnapshot(dataDir);
+  const archive = new HistoryArchive(path.join(dataDir, "history"));
+  const isOwner = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) => {
+    const owner = services.mainWindow;
+    return owner && !owner.isDestroyed() && event.sender === owner.webContents &&
+      event.senderFrame === owner.webContents.mainFrame;
+  };
+  ipcMain.on("workspace:readSnapshot", event => {
+    event.returnValue = isOwner(event) ? snapshot.read() : { data: null, error: "EACCES" };
+  });
+  ipcMain.on("workspace:commitSnapshot", (event, data: unknown) => {
+    event.returnValue = !isOwner(event) ? "EACCES" : typeof data === "string" ? snapshot.writeSync(data) : "EINVAL";
+  });
+  ipcMain.handle("workspace:saveSnapshot", (event, data: unknown) => {
+    if (!isOwner(event)) return "EACCES";
+    return typeof data === "string" ? snapshot.write(data) : "EINVAL";
+  });
+  ipcMain.handle("workspace:writeHistoryPage", async (event, data: unknown) => {
+    if (!isOwner(event)) throw new Error("EACCES");
+    return archive.write(data);
+  });
+  ipcMain.handle("workspace:readHistoryPage", async (event, key: unknown) => {
+    if (!isOwner(event)) throw new Error("EACCES");
+    return archive.read(key);
+  });
+  ipcMain.handle("workspace:pruneHistoryPages", async (event, retained: unknown) => {
+    if (!isOwner(event)) throw new Error("EACCES");
+    return archive.prune(retained);
+  });
+  ipcMain.handle("workspace:recoverToolOutput", async (
+    event, conversationId: unknown, blockId: unknown, toolName: unknown, truncated: unknown
+  ) => {
+    if (!isOwner(event)) throw new Error("EACCES");
+    if (typeof conversationId !== "string" || typeof blockId !== "string" ||
+        typeof toolName !== "string" || typeof truncated !== "string") return null;
+    return services.agentBridge?.recoverToolOutput(conversationId, blockId, toolName, truncated) ?? null;
+  });
   ipcMain.handle("workspace:getDefault", () => getDefaultWorkspace());
   ipcMain.handle("workspace:resolveFolder", (_e, folder: string) => resolveProjectFolder(folder));
   ipcMain.handle("workspace:confirmRemoval", async (_e, message: string, detail: string, zh: boolean) => {
@@ -114,6 +155,36 @@ export function registerWorkspaceIpc(
     (_e, root: string, query: string, limit?: number) =>
       searchWorkspaceFiles(root, query, limit)
   );
+
+  ipcMain.handle("shell:notifyTaskCompletion", (event, conversationId: unknown, zh: unknown) => {
+    const owner = services.mainWindow;
+    const sender = event.sender;
+    if (!owner || owner.isDestroyed() || sender !== owner.webContents || sender.isDestroyed() ||
+        event.senderFrame !== sender.mainFrame || typeof conversationId !== "string" ||
+        !conversationId.trim() || typeof zh !== "boolean") return false;
+    if (!owner.isMinimized() && owner.isFocused()) return false;
+
+    try {
+      if (!Notification.isSupported()) return false;
+      // Keep conversation text off the lock screen. The renderer plays the chosen sound.
+      const notification = new Notification({
+        title: zh ? "任务已完成" : "Task completed",
+        body: zh ? "点击查看会话" : "Click to view the conversation",
+        silent: true,
+      });
+      notification.once("click", () => {
+        if (owner !== services.mainWindow || owner.isDestroyed() || sender.isDestroyed()) return;
+        if (owner.isMinimized()) owner.restore();
+        owner.show();
+        owner.focus();
+        sender.send(TASK_COMPLETION_CLICK_CHANNEL, conversationId);
+      });
+      notification.show();
+      return true;
+    } catch {
+      return false;
+    }
+  });
 
   // External links & local file reveal/open
   ipcMain.handle("shell:openExternal", (_e, url: string) => {

@@ -25,12 +25,13 @@ await build({
       import { RightActivityCard } from "./src/components/RightActivityCard";
       import { SidePane } from "./src/components/SidePane";
       import { PinnedGoalDock } from "./src/components/PinnedGoalDock";
+      import { AssistantTurn } from "./src/components/timeline/MessageTurns";
       function WithFiles({ component }) {
         const files = useSessionFiles();
         return createElement(CurrentSessionFiles.Provider, { value: files },
           createElement(component, { sessionFiles: files }));
       }
-      const components = { TopBar, RightActivityCard, SidePane, PinnedGoalDock };
+      const components = { TopBar, RightActivityCard, SidePane, PinnedGoalDock, AssistantTurn };
       // Zustand reads its initial snapshot during server rendering.
       const initial = { ...useAppStore.getInitialState() };
       export function render(name, state, props) {
@@ -269,6 +270,49 @@ test("turn previews reflect the latest stop, error, approval or resume before te
     );
     assert.equal(turns[0].responsePreview, expected);
   }
+});
+
+test("streaming tails reuse unchanged navigation previews without overlooking edits or callbacks", () => {
+  const prompt = { role: "user", id: "prompt", content: "Review" };
+  const answer = { role: "assistant", id: "answer", status: "done", blocks: [{ kind: "text", content: "**First**" }] };
+  const other = { ...prompt, id: "other", content: "" };
+  const stream = { ...answer, id: "next", status: "streaming", blocks: [
+    { kind: "text", content: "a".repeat(1024) }, { kind: "text", content: "tail" },
+  ] };
+  const before = buildTurnNavItems([prompt, answer, other, stream], true);
+  const delta = { ...stream, blocks: [...stream.blocks, { kind: "text", content: "more" }] };
+  const after = buildTurnNavItems([prompt, answer, other, delta], true);
+  assert.equal(after[0], before[0]);
+  assert.equal(after[1], before[1]);
+  assert.equal(after[1].responsePreview, "a".repeat(1024));
+  const callback = { ...answer, id: "callback", blocks: [{ kind: "text", content: "callback" }] };
+  const withCallback = buildTurnNavItems([prompt, answer, callback, other, delta], false);
+  assert.equal(withCallback[0].responsePreview, "First callback");
+  assert.equal(withCallback[1].prompt, "(Attachment)");
+  const edit = { ...answer, blocks: [{ kind: "text", content: "Changed" }] };
+  assert.equal(buildTurnNavItems([prompt, edit, callback], false)[0].responsePreview, "Changed callback");
+  assert.equal(buildTurnNavItems([prompt, edit], false)[0].responsePreview, "Changed");
+});
+
+test("long live turns keep every tool, link and active thought and only offer reply actions on completion", () => {
+  const blocks = Array.from({ length: 100 }, (_, i) => ({
+    kind: "tool_call", id: "tool-" + i, name: "exec", status: "success", summary: "Step " + i,
+  }));
+  blocks.splice(50, 0, { kind: "text", id: "middle", content: "[View report](docs/report.md)" });
+  blocks.push({ kind: "thinking", id: "live", streaming: true, content: "Reviewing all steps" });
+  const props = {
+    locale: "en-US", workspacePath: "/demo", conversationId: "one", conversationRunning: true,
+    msg: { id: "answer", role: "assistant", status: "streaming", blocks },
+  };
+  const live = render("AssistantTurn", state, props);
+  assert.equal(live.match(/data-tool="exec"/g)?.length, 100);
+  assert.match(live, /href="docs\/report.md"/);
+  assert.match(live, /Reviewing all steps/);
+  assert.doesNotMatch(live, /Save as artifact/);
+  const done = render("AssistantTurn", state, { ...props, msg: { ...props.msg, status: "done" } });
+  assert.equal(done.match(/data-tool="exec"/g)?.length, 100);
+  assert.doesNotMatch(done, /Reviewing all steps/);
+  assert.match(done, /Save as artifact/);
 });
 
 test("missing or unrelated artifact IDs do not fall back to the first document in the index", () => {

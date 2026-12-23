@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, rmdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   answerRemoval, button, composerStop, configure, desktop, draft,
@@ -301,7 +301,7 @@ await withRelay(async ({ url, received, request, script }) => {
 });
 
 await withRelay(async ({ url, received, script }) => {
-  await desktop(async ({ page: p }) => {
+  await desktop(async ({ page: p, workspace }) => {
     const rows = p.locator("[data-conversation-id]");
     const source = rows.filter({ has: p.getByText("异常测试原会话", { exact: true }) });
     const title = sessionTitle(p);
@@ -348,6 +348,10 @@ await withRelay(async ({ url, received, script }) => {
     await draft(p).fill("SECOND_DRAFT");
     const key = "zero.workspaceState.v2";
     await p.waitForFunction((key) => localStorage.getItem(key)?.includes("SECOND_DRAFT"), key);
+    // Block the fallback checkpoint as well as Chromium's cache. Only a
+    // failure of both stores should roll the main-process branch back.
+    const blocked = join(workspace, "..", "Zero", "zero-agent-data", "workspace-state.json");
+    mkdirSync(blocked);
     const previous = await p.evaluate((key) => {
       const setItem = Storage.prototype.setItem;
       Storage.prototype.setItem = function (name, value) {
@@ -359,9 +363,11 @@ await withRelay(async ({ url, received, script }) => {
     }, key);
     try {
       await expectFailure(/无法保存分支/);
+      assert.doesNotMatch(await p.getByRole("alert").first().innerText(), /检查本地存储空间/);
       assert.equal(await p.evaluate((key) => localStorage.getItem(key), key), previous);
     } finally {
       await p.evaluate(() => window.restoreStorage());
+      rmdirSync(blocked);
     }
     await fork();
     await title.filter({ hasText: "分支" }).waitFor();

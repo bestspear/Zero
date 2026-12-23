@@ -13,7 +13,9 @@ await build({
   stdin: {
     contents: `
       export { executeCoreTool } from "./electron/agent/coreTools";
-      export { collectSessionArtifacts, normalizeArtifactPath } from "./src/store/sessionArtifacts";
+      export { createSessionFileSelector } from "./src/store/useSessionFiles";
+      export { commandHistory } from "./src/store/conversationActivity";
+      export { collectSessionArtifacts, indexHistoryPage, normalizeArtifactPath } from "./src/store/sessionArtifacts";
     `,
     resolveDir: process.cwd(),
   },
@@ -21,7 +23,9 @@ await build({
   platform: "node",
   outfile,
 });
-const { executeCoreTool, collectSessionArtifacts, normalizeArtifactPath } = createRequire(import.meta.url)(outfile);
+const {
+  executeCoreTool, collectSessionArtifacts, normalizeArtifactPath, createSessionFileSelector, indexHistoryPage, commandHistory,
+} = createRequire(import.meta.url)(outfile);
 const message = (createdAt, blocks, status = "done") => ({ role: "assistant", createdAt, blocks, status });
 const text = (content) => ({ kind: "text", content });
 const tool = (name, input, output, extras = {}) => ({
@@ -196,4 +200,159 @@ test("interrupted child history keeps finished tools and ignores speculative tex
     },
   });
   assert.deepEqual(items.map((i) => [i.filePath, i.source]), [["saved.md", "created"], ["known.md", "output"]]);
+});
+
+test("file selection ignores streaming deltas, tracks out-of-order file tools and rechecks on idle", () => {
+  const select = createSessionFileSelector();
+  const history = message(1, [text("[old](old.md)")]);
+  const write = file("write", "new.md", { status: "running" });
+  const state = {
+    activeConversationId: "main", workspace: { path: "/project" },
+    diffsByConversation: {}, artifacts: {}, subagentsById: {},
+  };
+  const frame = (blocks, status = "streaming", runStatus = "running") => ({
+    ...state, conversations: [{ id: "main", status: runStatus, messages: [history, message(2, blocks, status)] }],
+  });
+  const initial = select(frame([write, text("draft")]));
+  const finalText = text("[link](linked.md)");
+  const execution = tool("exec", {}, "ok");
+  assert.strictEqual(select(frame([write, finalText, execution])), initial);
+  const saved = file("write", "new.md");
+  const writing = select(frame([saved, finalText, execution]));
+  assert.deepEqual(writing.candidates.map(x => x.filePath), ["new.md", "old.md"]);
+  const completed = frame([saved, finalText, execution], "done");
+  const done = select(completed);
+  assert.deepEqual(done.candidates.map(x => x.filePath), ["new.md", "linked.md", "old.md"]);
+  const idle = select({ ...completed, conversations: [{ ...completed.conversations[0], status: "idle" }] });
+  assert.equal(idle.status, "idle");
+  assert.strictEqual(idle.candidates, done.candidates);
+});
+
+test("file selection follows child ancestry, interrupted replies, attachments and session switches", () => {
+  const select = createSessionFileSelector(true);
+  const first = { id: "main", messages: [{ role: "user", attachments: [{ path: "input.txt" }] }] };
+  const second = { id: "other", messages: [], workspacePath: "/other" };
+  const state = {
+    activeConversationId: "main", conversations: [first, second], workspace: { path: "/project" },
+    diffsByConversation: {}, artifacts: {},
+  };
+  const child = { id: "child", parentConversationId: "main", messages: [] };
+  const nested = { id: "nested", parentConversationId: "child", messages: [message(10, [text("[child](child.md)")])] };
+  const background = { id: "bg", parentConversationId: "other", messages: [] };
+  const inputs = { ...state, subagentsById: { child, nested, bg: background } };
+  const initial = select(inputs);
+  assert.deepEqual(initial.candidates.map(x => x.filePath), ["child.md", "input.txt"]);
+  const doc = { id: "doc", title: "Notes", conversationId: "other" };
+  assert.strictEqual(select({ ...inputs, artifacts: { doc } }), initial);
+  assert.strictEqual(select({ ...inputs, subagentsById: { ...inputs.subagentsById,
+    bg: { ...background, messages: [message(11, [file("write", "other.md")])] },
+  } }), initial);
+  const interrupted = select({ ...inputs, subagentsById: { child, nested: { ...nested, status: "interrupted" } } });
+  assert.deepEqual(interrupted.candidates.map(x => x.filePath), ["input.txt"]);
+  const moved = { ...inputs, subagentsById: { child: { ...child, parentConversationId: "other" }, nested } };
+  assert.deepEqual(select(moved).candidates.map(x => x.filePath), ["input.txt"]);
+  const switched = select({ ...moved, activeConversationId: "other" });
+  assert.equal(switched.root, "/other");
+  assert.deepEqual(switched.candidates.map(x => x.filePath), ["child.md"]);
+  const updated = select({ ...moved, activeConversationId: "other", artifacts: { doc },
+    diffsByConversation: { other: [diff("out.txt")] } });
+  assert.deepEqual(updated.candidates.map(x => x.name), ["Notes", "out.txt", "child.md"]);
+});
+
+const storedPage = messages => JSON.parse(JSON.stringify(indexHistoryPage(messages)));
+
+test("paged file events preserve chronological deletes, re-creations, child actions and ambiguous links", () => {
+  const oldest = [
+    message(10, [
+      file("write", "/project/old/report.md"), file("write", "other/report.md"),
+      file("write", "./gone/entry.md"), file("write", "late.md", { startedAt: 10, durationMs: 40 }),
+      text("[read me](report.md) [draft](draft.md) [before](before.md)"),
+      tool("browser", { action: "screenshot" }, '{"path":"pictures/capture.png"}'),
+    ]),
+    message(12, [text("[ignore](interrupted.md)")], "cancelled"),
+  ];
+  const middle = [
+    message(20, [
+      file("delete", "./gone/"), file("delete", "late.md"),
+      file("write", "draft.md", { status: "error" }), file("delete", "old/report.md"),
+    ]),
+    message(21, [text("[gone](gone/entry.md) [draft](draft.md)")]),
+  ];
+  const recent = [message(30, [file("write", "old/report.md"), file("delete", "before.md")])];
+  const options = {
+    diffs: [diff("gone/entry.md"), diff("unrelated.md")],
+    subagentsById: { sub: { id: "sub", parentConversationId: "main", title: "Child", messages: [
+      message(15, [file("write", "gone/child.md")]), message(25, [file("write", "gone/new.md")]),
+    ] } },
+  };
+  const expected = collect([...oldest, ...middle, ...recent], options);
+  const pages = [storedPage(oldest), storedPage(middle)];
+  const actual = collect(recent, { ...options, conversation: {
+    id: "main", createdAt: 10, workspacePath: "/project", messages: recent, historyPages: pages,
+  } });
+  assert.deepEqual(actual, expected);
+  assert.deepEqual(actual.map(x => x.filePath).sort(), [
+    "gone/new.md", "late.md", "old/report.md", "other/report.md", "pictures/capture.png", "report.md", "unrelated.md",
+  ]);
+  assert.equal(actual.find(x => x.filePath === "gone/new.md").sourceLabel, "Child");
+});
+
+test("archived attachments remain available without thumbnails or duplicate paths, newest metadata wins", () => {
+  const select = createSessionFileSelector(true);
+  const attachment = (name, path, kind = "image") => ({ id: name, name, kind, path, previewDataUrl: "DATA_URL" });
+  const photo = "photos/image.png";
+  const oldest = [{ role: "user", createdAt: 11, attachments: [
+    attachment("old", photo), attachment("other", "more/image.png"), attachment("folder", "photos", "folder"),
+  ] }];
+  const next = [{ role: "user", createdAt: 20, attachments: [attachment("updated", photo)] }];
+  const recent = [message(21, [text("[photo](photos/image.png)")])];
+  const pages = [storedPage(oldest), storedPage(next)];
+  assert.doesNotMatch(JSON.stringify(pages), /DATA_URL/);
+  const frame = (messages, historyPages) => ({
+    activeConversationId: "main", workspace: { path: "/project" },
+    conversations: [{ id: "main", createdAt: 10, messages, historyPages }],
+    diffsByConversation: diffs, artifacts, subagentsById: subs,
+  });
+  const diffs = {}, artifacts = {}, subs = {};
+  const full = select(frame([...oldest, ...next, ...recent]));
+  const short = select(frame(recent, []));
+  const archived = select(frame(recent, pages));
+  assert.equal(short.candidates.length, 1);
+  assert.deepEqual(archived.candidates, full.candidates);
+  assert.deepEqual(archived.candidates.map(x => x.filePath), [photo, "more/image.png"]);
+  assert.ok(archived.candidates.every(x => x.attachment));
+  const onlyPages = select(frame([], pages));
+  assert.equal(onlyPages.candidates[0].name, "updated");
+  assert.equal(onlyPages.candidates[0].updatedAt, 20);
+});
+
+test("command indexes keep the latest 30 per page, task IDs and detail pointers without large payloads", () => {
+  const payload = "x".repeat(30000) + "LOG_END";
+  const blocks = Array.from({ length: 40 }, (_, i) => tool("exec",
+    { command: "run " + i + payload, data: payload }, payload,
+    { id: "cmd-" + i, category: "terminal", summary: payload, diff: { patch: payload },
+      durationMs: 20, archivedDetail: { key: "tools", index: i } }));
+  const first = storedPage([message(1, blocks.slice(0, 20)), message(2, blocks.slice(20))]);
+  assert.equal(first.commands.length, 30);
+  assert.equal(first.commands[0].id, "cmd-39");
+  assert.equal(first.commands.at(-1).id, "cmd-10");
+  assert.equal(first.commands[0].durationMs, 20);
+  assert.deepEqual(first.commands[0].archivedDetail, { key: "tools", index: 39 });
+  assert.ok(first.commands[0].input.command.startsWith("run 39"));
+  assert.ok(JSON.stringify(first).length < 30_000);
+  assert.doesNotMatch(JSON.stringify(first), /LOG_END|"output"|"patch"/);
+  const second = storedPage([message(3, [
+    tool("mcp", { background: true }, '{"taskId":"active"}', { id: "dispatch" }),
+    tool("server/search", { options: payload }, payload, { id: "search", category: "mcp" }),
+    tool("exec_callback", {}, payload, { id: "callback" }),
+    tool("exec", {}, "", { id: "running", status: "running" }),
+  ])]);
+  const conversation = {
+    messages: [message(4, [tool("exec", {}, "recent", { id: "latest" })])],
+    historyPages: [first, second],
+  };
+  const filtered = commandHistory(conversation, [{ id: "active" }]);
+  assert.deepEqual(filtered.slice(0, 4).map(x => x.id), ["latest", "callback", "search", "cmd-39"]);
+  assert.equal(filtered[0].output, "recent");
+  assert.equal(commandHistory(conversation, [])[3].id, "dispatch");
 });

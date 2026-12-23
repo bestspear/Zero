@@ -1,23 +1,22 @@
+import { CommandOutput } from "./ArchivedDetail";
 import React, { useEffect, useState } from "react";
 import { ArrowUpRight, Check, ChevronDown, ChevronRight, Loader2, PauseCircle, X } from "lucide-react";
-import { useAppStore, useI18n } from "../../store/useAppStore";
+import { TRANSLATIONS, type Locale } from "../../i18n/translations";
+import { useAppStore } from "../../store/useAppStore";
 import { progressExcerpt, subagentOutcomes } from "../../store/subagentOutcomes";
 import type { ToolCallBlock } from "../../types/agent";
 import { formatTaskDuration } from "../../utils/taskDuration";
 import { ToolIcon } from "./ToolIcon";
 
-export const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean }> = ({
-  block,
+export const ToolCallView: React.FC<{ block: ToolCallBlock; conversationId: string; isRunning?: boolean; locale: Locale }> = ({
+  block, conversationId,
   isRunning = false,
+  locale,
 }) => {
-  const t = useI18n();
-  const locale = useAppStore((s) => s.locale);
+  const t = TRANSLATIONS[locale];
   const isZh = locale === "zh-CN";
   const [expanded, setExpanded] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const openChangeInSidePane = useAppStore((s) => s.openChangeInSidePane);
-  const openFilePreview = useAppStore((s) => s.openFilePreview);
-  const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
   const detailsId = React.useId();
 
   const isActivelyRunning = block.status === "running" && isRunning;
@@ -64,6 +63,7 @@ export const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean 
     <div
       data-tool={block.name}
       data-state={state}
+      style={expanded ? undefined : { contentVisibility: "auto", containIntrinsicBlockSize: "auto 38px" }}
       className="my-2 min-w-0 max-w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] transition-colors first:mt-0 hover:border-[var(--border-strong)]"
     >
       <div className="flex min-w-0 items-center">
@@ -136,7 +136,7 @@ export const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean 
         {linkedSubagentId && (
           <button
             type="button"
-            onClick={() => openSubagentInSidePane(linkedSubagentId)}
+            onClick={() => useAppStore.getState().openSubagentInSidePane(linkedSubagentId)}
             className="mr-2 inline-flex shrink-0 items-center gap-0.5 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             {isZh ? "查看对话" : "View chat"}
@@ -159,7 +159,7 @@ export const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean 
             {!block.inherited && !single && item.id && (
               <button
                 type="button"
-                onClick={() => openSubagentInSidePane(item.id)}
+                onClick={() => useAppStore.getState().openSubagentInSidePane(item.id)}
                 className="shrink-0 text-[11px] text-[var(--text-secondary)] hover:underline"
               >
                 {isZh ? "查看对话" : "View chat"}
@@ -193,13 +193,13 @@ export const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean 
             </pre>
           </div>
 
-          {block.output && (
+          {(block.output || block.archivedDetail) && (
             <div className="min-w-0">
               <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                 {t.timeline.output}
               </div>
               <pre className="max-h-48 max-w-full overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] p-2.5 font-mono text-[11.5px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                {block.output}
+                <CommandOutput conversationId={conversationId} block={block} zh={isZh} />
               </pre>
             </div>
           )}
@@ -208,7 +208,7 @@ export const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean 
             <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5">
               <button
                 type="button"
-                onClick={() => openFilePreview({ path: block.diff!.filePath })}
+                onClick={() => useAppStore.getState().openFilePreview({ path: block.diff!.filePath })}
                 className="min-w-0 truncate text-left font-mono text-[11.5px] text-[var(--accent-text)] hover:underline"
                 title={block.diff.filePath}
               >
@@ -216,7 +216,7 @@ export const ToolCallView: React.FC<{ block: ToolCallBlock; isRunning?: boolean 
               </button>
               <button
                 type="button"
-                onClick={() => openChangeInSidePane(block.diff!.filePath)}
+                onClick={() => useAppStore.getState().openChangeInSidePane(block.diff!.filePath)}
                 className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-[var(--accent-text)] hover:underline"
               >
                 {t.timeline.inspectDiff}

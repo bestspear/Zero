@@ -95,7 +95,7 @@ export const RightActivityCard: React.FC<{ sessionFiles: ReturnType<typeof useSe
   );
 
   return (
-    <div className="flex min-h-0 w-[236px] shrink-0 flex-col py-3 pr-3 pl-2">
+    <div className="activity-lane flex min-h-0 w-[236px] shrink-0 flex-col py-3 pr-3 pl-2">
       <div className="flex min-h-0 w-full flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[11.5px]">
         {/* Persistent Fixed-Width Header (zero layout shift between expanded & collapsed) */}
         <button

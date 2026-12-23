@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -43,6 +44,83 @@ function setup() {
   return { handlers, services, invoke: (channel, ...args) => handlers.get(channel)({}, ...args) };
 }
 
+test("workspace checkpoints belong to the main window and never take filesystem paths", async () => {
+  const { handlers, services } = setup();
+  const webContents = { mainFrame: {} };
+  services.mainWindow = { webContents, isDestroyed: () => false };
+  const event = { sender: webContents, senderFrame: webContents.mainFrame };
+  const child = { sender: webContents, senderFrame: {} };
+  const read = handlers.get("workspace:readSnapshot");
+  const commit = handlers.get("workspace:commitSnapshot");
+  const save = handlers.get("workspace:saveSnapshot");
+  read(event);
+  assert.deepEqual(event.returnValue, { data: null });
+  commit(child, "child");
+  assert.equal(child.returnValue, "EACCES");
+  commit(event, { path: "other" });
+  assert.equal(event.returnValue, "EINVAL");
+  commit(event, "source");
+  assert.equal(event.returnValue, null);
+  read(child);
+  assert.equal(child.returnValue.error, "EACCES");
+  assert.equal(await save({}, "other"), "EACCES");
+  read(event);
+  assert.equal(event.returnValue.data, "source");
+  assert.equal(await save(event, "updated"), null);
+  read(event);
+  assert.equal(event.returnValue.data, "updated");
+});
+
+test("history pages are profile-scoped and accessible only to the live main frame", async () => {
+  const { handlers, services } = setup();
+  const sender = { mainFrame: {} };
+  services.mainWindow = { webContents: sender, isDestroyed: () => false };
+  const owner = { sender, senderFrame: sender.mainFrame };
+  const write = handlers.get("workspace:writeHistoryPage");
+  const read = handlers.get("workspace:readHistoryPage");
+  const prune = handlers.get("workspace:pruneHistoryPages");
+  const raw = JSON.stringify([{ role: "user", content: "original" }]);
+  const key = await write(owner, raw);
+  assert.match(key, /^[a-f0-9]{64}$/);
+  for (const event of [{ ...owner, sender: {} }, { ...owner, senderFrame: {} }]) {
+    await assert.rejects(write(event, "[]"), /EACCES/);
+    await assert.rejects(read(event, key), /EACCES/);
+    await assert.rejects(prune(event, []), /EACCES/);
+  }
+  await assert.rejects(write(owner, { path: outfile }), /EINVAL/);
+  await assert.rejects(read(owner, outfile), /EINVAL/);
+  await assert.rejects(prune(owner, [outfile]), /EINVAL/);
+  await prune(owner, [key, key]);
+  assert.equal(await read(owner, key), raw);
+  services.mainWindow = { webContents: { mainFrame: {} }, isDestroyed: () => false };
+  await assert.rejects(prune(owner, []), /EACCES/);
+  const next = services.mainWindow.webContents;
+  const reopened = { sender: next, senderFrame: next.mainFrame };
+  assert.equal(await read(reopened, key), raw);
+  await prune(reopened, []);
+  await assert.rejects(read(reopened, key), { code: "ENOENT" });
+});
+
+test("legacy tool output recovery can only be invoked by the current main frame", async () => {
+  const { handlers, services } = setup();
+  const sender = { mainFrame: {} };
+  services.mainWindow = { webContents: sender, isDestroyed: () => false };
+  const owner = { sender, senderFrame: sender.mainFrame };
+  const recover = handlers.get("workspace:recoverToolOutput");
+  const args = ["session", "run-a-tc-56-call-a", "exec", "x".repeat(200) + "\n... [trimmed in local cache]"];
+  assert.equal(await recover(owner, ...args), null);
+  const calls = [];
+  services.agentBridge = { recoverToolOutput: (...args) => { calls.push(args); return "restored"; } };
+  for (const event of [{ ...owner, sender: {} }, { ...owner, senderFrame: {} }]) {
+    await assert.rejects(recover(event, ...args), /EACCES/);
+  }
+  for (const i of args.keys()) assert.equal(await recover(owner, ...args.with(i, {})), null);
+  assert.equal(await recover(owner, ...args), "restored");
+  services.mainWindow.isDestroyed = () => true;
+  await assert.rejects(recover(owner, ...args), /EACCES/);
+  assert.deepEqual(calls, [args]);
+});
+
 test("one IPC registration follows the live agent and browser across window recreation", () => {
   const { services, invoke } = setup();
   for (const id of ["original", "reopened"]) {
@@ -64,6 +142,59 @@ test("one IPC registration follows the live agent and browser across window recr
     assert.deepEqual(invoke("browser:getState"), { id });
     services.agentBridge = services.browserEngine = null;
   }
+});
+
+test("completion notifications are silent, private and restricted to a background window's main frame", () => {
+  const { handlers, services } = setup();
+  const notify = handlers.get("shell:notifyTaskCompletion");
+  const shown = [];
+  const actions = [];
+  let focused = true, minimized = false, destroyed = false;
+  const sender = {
+    mainFrame: {}, isDestroyed: () => false,
+    send: (...args) => actions.push(args),
+  };
+  const event = { sender, senderFrame: sender.mainFrame };
+  const owner = {
+    webContents: sender, isDestroyed: () => destroyed,
+    isFocused: () => focused, isMinimized: () => minimized,
+    restore: () => actions.push("restore"), show: () => actions.push("show"), focus: () => actions.push("focus"),
+  };
+  const ipc = require(electron);
+  ipc.Notification = class extends EventEmitter {
+    static isSupported() { return true; }
+    constructor(options) { super(); this.options = options; }
+    show() { shown.push(this); }
+  };
+  assert.equal(notify(event, "private-id", true), false);
+  services.mainWindow = owner;
+  assert.equal(notify(event, "private-id", true), false);
+  minimized = true;
+  assert.equal(notify({ ...event, senderFrame: {} }, "private-id", true), false);
+  assert.equal(notify({ ...event, sender: {} }, "private-id", true), false);
+  assert.equal(notify(event, " ", true), false);
+  assert.equal(shown.length, 0);
+  assert.equal(notify(event, "private-id", true), true);
+  assert.deepEqual(shown[0].options, { title: "任务已完成", body: "点击查看会话", silent: true });
+  shown[0].emit("click");
+  shown[0].emit("click");
+  assert.deepEqual(actions, ["restore", "show", "focus", ["shell://task-completion-click", "private-id"]]);
+
+  focused = minimized = false;
+  actions.length = 0;
+  assert.equal(notify(event, "other", false), true);
+  assert.equal(shown[1].options.title, "Task completed");
+  services.mainWindow = { ...owner };
+  shown[1].emit("click");
+  services.mainWindow = owner;
+  assert.equal(notify(event, "other", false), true);
+  destroyed = true;
+  shown[2].emit("click");
+  assert.deepEqual(actions, []);
+  destroyed = false;
+  ipc.Notification.isSupported = () => false;
+  assert.equal(notify(event, "other", false), false);
+  assert.equal(shown.length, 3);
 });
 
 test("a dialog belonging to a previous window cannot confirm deletion or grant file access", async () => {
@@ -118,6 +249,11 @@ test("the public preload and main process agree on all requests and event subscr
     },
   };
   ipc.ipcRenderer = {
+    sendSync(channel, ...args) {
+      assert.ok(["workspace:readSnapshot", "workspace:commitSnapshot"].includes(channel));
+      channels.add(channel);
+      return { channel, args };
+    },
     invoke: async (channel, ...args) => {
       assert.ok(!channels.has(channel), "duplicate request " + channel);
       channels.add(channel);
@@ -158,6 +294,7 @@ test("the public preload and main process agree on all requests and event subscr
     onMcpChanged: "agent://mcp-changed", onTasksChanged: "agent://tasks-changed",
     onResumableChanged: "agent://resumable-changed", onUsageChanged: "agent://usage-changed",
     onStateChange: "browser://state",
+    onTaskCompletionClick: "shell://task-completion-click",
   };
   for (const domain of ["agent", "workspace", "browser", "shell"]) {
     for (const [method, request] of Object.entries(api[domain])) {
@@ -173,7 +310,7 @@ test("the public preload and main process agree on all requests and event subscr
         delete topics[method];
         continue;
       }
-      const args = ["example", { id: 1 }];
+      const args = method === "readSnapshot" ? [] : method === "commitSnapshot" ? ["example"] : ["example", { id: 1 }];
       assert.deepEqual(await request(...args), { channel: domain + ":" + method, args });
     }
   }

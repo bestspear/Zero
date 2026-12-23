@@ -2,9 +2,13 @@ import { hasUnresolvedPlan } from "../../shared/planning";
 import { CONVERSATION_TITLE_COLORS } from "../../shared/contracts/agent";
 import { computeCompactionTriggerTokens, MAX_CONTEXT_WINDOW_TOKENS } from "../../shared/compaction";
 import { create } from "zustand";
+import {
+  archiveBoundary, archiveDetails, archiveMessages, callbackKeys, publishHistory,
+  restoreHistoryPages, retainedHistoryKeys, validDetail,
+} from "./chatHistory";
 import { branchTitle, forkTimeline, replyArtifactId } from "./conversationFork";
 import { resolveRootConversationId } from "./conversationActivity";
-import { callbackBlock, compactFailureOutput, hasCallback, normalizeCallbackTiming } from "./subagentOutcomes";
+import { callbackBlock, hasCallback, normalizeCallbackTiming } from "./subagentOutcomes";
 import { changeComposer, composerFor, restoreInputs, restorePrompt, setQueueHold, type ComposerInput } from "./conversationInput";
 import { TRANSLATIONS, type Locale, type Messages } from "../i18n/translations";
 import { ElectronAgentRuntime } from "../runtime/ElectronAgentRuntime";
@@ -77,6 +81,7 @@ const electronRuntime = new ElectronAgentRuntime();
 // Module-level singleton cleanup handles ensure IPC listeners (`agent://event`, `browser://state`)
 // can NEVER be double-subscribed even under React.StrictMode double-mounts or HMR reloads.
 let activeAgentUnsub: (() => void) | null = null;
+let flushLiveDeltas: (() => void) | undefined;
 let activeBrowserUnsub: (() => void) | null = null;
 const pendingDirectoryReads = new Map<string, symbol>();
 
@@ -274,6 +279,12 @@ function sanitizePersistedBlocks(raw: unknown, msgId: string): AssistantBlock[] 
     if (!b || typeof b !== "object") continue;
     const obj = b as Record<string, unknown>;
     const id = typeof obj.id === "string" && obj.id.trim() ? obj.id : `${msgId}-blk-${i}`;
+    // Dropping an invalid pointer here would make its page look unreferenced
+    // to startup cleanup, leaving no way to repair the original snapshot.
+    if ((obj.kind === "tool_call" || obj.kind === "thinking") &&
+        obj.archivedDetail != null && !validDetail(obj.archivedDetail)) {
+      throw new Error("Invalid archived detail reference");
+    }
     switch (obj.kind) {
       case "thinking":
         out.push({
@@ -281,6 +292,7 @@ function sanitizePersistedBlocks(raw: unknown, msgId: string): AssistantBlock[] 
           id,
           content: typeof obj.content === "string" ? obj.content : "",
           streaming: false,
+          ...(validDetail(obj.archivedDetail) ? { archivedDetail: obj.archivedDetail } : {}),
           ...(typeof obj.durationMs === "number" ? { durationMs: obj.durationMs } : {}),
         });
         break;
@@ -307,6 +319,7 @@ function sanitizePersistedBlocks(raw: unknown, msgId: string): AssistantBlock[] 
           name: typeof obj.name === "string" && obj.name ? obj.name : "tool",
           category:
             obj.category === "file" ||
+            obj.category === "edit" ||
             obj.category === "terminal" ||
             obj.category === "search" ||
             obj.category === "web" ||
@@ -325,6 +338,7 @@ function sanitizePersistedBlocks(raw: unknown, msgId: string): AssistantBlock[] 
                 ? "Interrupted"
                 : undefined,
           status,
+          ...(validDetail(obj.archivedDetail) ? { archivedDetail: obj.archivedDetail } : {}),
           ...(obj.inherited === true ? { inherited: true } : {}),
           ...(typeof obj.startedAt === "number" ? { startedAt: obj.startedAt } : {}),
           ...(typeof obj.durationMs === "number" ? { durationMs: obj.durationMs } : {}),
@@ -467,41 +481,17 @@ function sanitizePersistedMessages(messages: Conversation["messages"]): Conversa
   return out;
 }
 
-function pruneConversationsForStorage(
-  conversations: Conversation[],
-  maxToolOutputChars: number
-): Conversation[] {
+// The hot transcript is the only UI copy until a history page is committed.
+// Never shorten tool results or diffs here. Older details move to immutable
+// pages, and temporary attachment previews can be recreated from their paths.
+function conversationsForStorage(conversations: Conversation[]): Conversation[] {
   return conversations.map((c) => ({
     ...c,
     liveRetry: undefined,
     messages: c.messages.map((m) => {
-      if (m.role === "user") {
-        const cleanAtts = stripAttachmentPreviewUrls(m.attachments);
-        return cleanAtts === m.attachments ? m : { ...m, attachments: cleanAtts };
-      }
-      return {
-        ...m,
-        blocks: m.blocks.map((b) => {
-          if (b.kind === "tool_call") {
-            let nextB = b;
-            if (b.output && b.output.length > maxToolOutputChars) {
-              nextB = {
-                ...nextB,
-                output: compactFailureOutput(b, maxToolOutputChars) ??
-                  `${b.output.slice(0, maxToolOutputChars)}\n... [trimmed in local cache]`,
-              };
-            }
-            if (b.diff && b.diff.patch && b.diff.patch.length > 4000) {
-              nextB = {
-                ...nextB,
-                diff: { ...b.diff, patch: b.diff.patch.slice(0, 4000) },
-              };
-            }
-            return nextB;
-          }
-          return b;
-        }),
-      };
+      if (m.role !== "user" || !m.attachments.length) return m;
+      const cleanAtts = stripAttachmentPreviewUrls(m.attachments);
+      return cleanAtts === m.attachments ? m : { ...m, attachments: cleanAtts };
     }),
   }));
 }
@@ -726,9 +716,9 @@ export function resolveConversationModel(
  * Model replies, streaming tokens, tool callbacks, and run completions NEVER
  * alter this value so the sidebar list stays rock-steady while agents work.
  */
-export function getConversationUserOrderTime(
-  conv: Pick<Conversation, "lastUserInputAt" | "messages" | "createdAt">
-): number {
+type ConversationOrder = Pick<Conversation, "lastUserInputAt" | "createdAt"> & Partial<Pick<Conversation, "messages">>;
+
+export function getConversationUserOrderTime(conv: ConversationOrder): number {
   if (typeof conv.lastUserInputAt === "number" && Number.isFinite(conv.lastUserInputAt)) {
     return conv.lastUserInputAt;
   }
@@ -743,7 +733,7 @@ export function getConversationUserOrderTime(
   return typeof conv.createdAt === "number" && Number.isFinite(conv.createdAt) ? conv.createdAt : 0;
 }
 
-export function compareConversationsByUserInput(a: Conversation, b: Conversation): number {
+export function compareConversationsByUserInput(a: ConversationOrder & { id: string }, b: ConversationOrder & { id: string }): number {
   const diff = getConversationUserOrderTime(b) - getConversationUserOrderTime(a);
   if (diff !== 0) return diff;
   const createdDiff = (b.createdAt || 0) - (a.createdAt || 0);
@@ -979,12 +969,26 @@ function createFreshState(defaultPath: string, locale: Locale): PersistedWorkspa
   };
 }
 
+// The file itself is the migration marker. A full localStorage cannot hide
+// a saved branch at startup, even if clearing the old key failed.
+let workspaceOnDisk = false;
+let workspaceLoadFailed = false;
+
 function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedWorkspaceData {
   if (typeof window === "undefined") return createFreshState(defaultPath, locale);
   try {
-    let raw = window.localStorage.getItem(WORKSPACE_STATE_KEY);
+    const readSnapshot = window.zeroDesktop?.workspace?.readSnapshot;
+    let raw: string | null = null;
+    if (readSnapshot) {
+      workspaceOnDisk = true;
+      const result = readSnapshot();
+      if (result.error) throw new Error(result.error);
+      raw = result.data;
+      workspaceOnDisk = raw !== null;
+    }
+    if (!workspaceOnDisk) raw = window.localStorage.getItem(WORKSPACE_STATE_KEY);
     let migratedFromLegacyKey = false;
-    if (!raw) {
+    if (!raw && !workspaceOnDisk) {
       for (const legacyKey of LEGACY_WORKSPACE_STATE_KEYS) {
         const legacyRaw = window.localStorage.getItem(legacyKey);
         if (legacyRaw) {
@@ -994,8 +998,13 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
         }
       }
     }
-    if (!raw) return createFreshState(defaultPath, locale);
+    if (!raw && !workspaceOnDisk) return createFreshState(defaultPath, locale);
+    if (!raw) throw new Error("Empty workspace snapshot");
     const parsed = JSON.parse(raw) as Partial<PersistedWorkspaceData>;
+    const currentSnapshot = workspaceOnDisk || parsed.schemaVersion === WORKSPACE_SCHEMA_VERSION;
+    if (currentSnapshot && (!Array.isArray(parsed.projects) || !Array.isArray(parsed.conversations))) {
+      throw new Error("Invalid workspace snapshot");
+    }
     const rawVersion = typeof parsed.schemaVersion === "number" ? parsed.schemaVersion : 0;
 
     // Older caches always had a default project. From v6 its absence is intentional.
@@ -1097,6 +1106,7 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
           updatedAt: safeUpdatedAt,
           lastUserInputAt: derivedUserInputAt,
           messages: cleanMessages,
+          historyPages: restoreHistoryPages(c.historyPages),
           status: "idle" as const,
           liveFocus: undefined, liveRetry: undefined,
           activeRunId: undefined,
@@ -1105,6 +1115,10 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
           ...(modelId ? { modelId } : {}),
         });
       }
+    }
+    if (currentSnapshot && seenConvIds.size !== parsed.conversations?.length) {
+      // Never save or sweep an incomplete list of sessions after a bad read.
+      throw new Error("Incomplete workspace conversation index");
     }
     if (conversations.length === 0) {
       const [blank] = createFreshState(defaultProj.path, locale).conversations;
@@ -1197,7 +1211,7 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
     };
 
     // Persist upgraded cache schema immediately so future startups load the current schema
-    if (migratedFromLegacyKey || rawVersion < WORKSPACE_SCHEMA_VERSION) {
+    if (!workspaceOnDisk && (migratedFromLegacyKey || rawVersion < WORKSPACE_SCHEMA_VERSION)) {
       try {
         window.localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(migrated));
       } catch {
@@ -1207,81 +1221,166 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
 
     return migrated;
   } catch {
+    // A legacy localStorage snapshot may still be the only copy as well.
+    // Do not replace an unreadable workspace with an empty one on shutdown.
+    workspaceLoadFailed = true;
     return createFreshState(defaultPath, locale);
   }
 }
 
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let hasArchive = false;
+let persistRevision = 0;
 
-function flushPersistNow(state: AppState) {
-  if (typeof window === "undefined") return;
+function flushPersistNow(state: AppState, background = false) {
+  if (typeof window === "undefined" || workspaceLoadFailed) return;
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
-  const failed = !writeWorkspace(state);
-  if (failed !== state.workspaceSaveFailed) useAppStore.setState({ workspaceSaveFailed: failed });
+  const revision = ++persistRevision;
+  const report = (failed: boolean) => {
+    if (revision === persistRevision && failed !== useAppStore.getState().workspaceSaveFailed) {
+      useAppStore.setState({ workspaceSaveFailed: failed });
+    }
+  };
+  const save = window.zeroDesktop?.workspace?.saveSnapshot;
+  if (workspaceOnDisk && background && save) {
+    try {
+      void save(serializeWorkspace(state)).then(error => report(error !== null), () => report(true));
+    } catch {
+      report(true);
+    }
+    return;
+  }
+  report(writeWorkspace(state) !== null);
 }
 
-function writeWorkspace(state: AppState, allowLogTrimming = true): boolean {
-  const writeWithLimits = (maxToolOut: number, keepDiffs: boolean) => {
-    const cleanDrafts: Record<string, ComposerInput> = {};
-    for (const [cid, draft] of Object.entries(state.draftsByConversation)) {
-      cleanDrafts[cid] = {
-        ...draft,
-        attachments: stripAttachmentPreviewUrls(draft.attachments),
-      };
-    }
-    const cleanQueues: Record<string, QueuedPromptItem[]> = {};
-    for (const [cid, items] of Object.entries(state.queuedMessagesByConversation)) {
-      cleanQueues[cid] = items.map((item) => ({
-        ...item,
-        attachments: stripAttachmentPreviewUrls(item.attachments),
-      }));
-    }
-    const payload: PersistedWorkspaceData = {
-      schemaVersion: WORKSPACE_SCHEMA_VERSION,
-      theme: state.theme,
-      density: state.density,
-      lastSelectedModel: state.lastSelectedModel,
-      draftsByConversation: cleanDrafts,
-      queuedMessagesByConversation: cleanQueues,
-      projects: state.projects,
-      activeProjectId: state.activeProjectId,
-      conversations: pruneConversationsForStorage(state.conversations, maxToolOut),
-      activeConversationId: state.activeConversationId,
-      artifacts: state.artifacts,
-      diffsByConversation: keepDiffs ? state.diffsByConversation : {},
+function serializeWorkspace(state: AppState) {
+  const cleanDrafts: Record<string, ComposerInput> = {};
+  for (const [cid, draft] of Object.entries(state.draftsByConversation)) {
+    cleanDrafts[cid] = {
+      ...draft,
+      attachments: stripAttachmentPreviewUrls(draft.attachments),
     };
-    window.localStorage.setItem(WORKSPACE_STATE_KEY, JSON.stringify(payload));
+  }
+  const cleanQueues: Record<string, QueuedPromptItem[]> = {};
+  for (const [cid, items] of Object.entries(state.queuedMessagesByConversation)) {
+    cleanQueues[cid] = items.map((item) => ({
+      ...item,
+      attachments: stripAttachmentPreviewUrls(item.attachments),
+    }));
+  }
+  const payload: PersistedWorkspaceData = {
+    schemaVersion: WORKSPACE_SCHEMA_VERSION,
+    theme: state.theme,
+    density: state.density,
+    lastSelectedModel: state.lastSelectedModel,
+    draftsByConversation: cleanDrafts,
+    queuedMessagesByConversation: cleanQueues,
+    projects: state.projects,
+    activeProjectId: state.activeProjectId,
+    conversations: conversationsForStorage(state.conversations),
+    activeConversationId: state.activeConversationId,
+    artifacts: state.artifacts,
+    diffsByConversation: state.diffsByConversation,
   };
+  return JSON.stringify(payload);
+}
 
-  // Keep the prior snapshot intact if even the compact form exceeds quota.
-  // Never truncate a saved document or silently report that it was saved.
-  for (const limit of allowLogTrimming ? [8000, 1200, 200] : [8000]) {
+function writeWorkspace(state: AppState): string | null {
+  if (workspaceLoadFailed) return "EREAD";
+  let data: string;
+  try {
+    data = serializeWorkspace(state);
+  } catch {
+    return "ESERIALIZE";
+  }
+  const commit = window.zeroDesktop?.workspace?.commitSnapshot;
+  if (!workspaceOnDisk && !(hasArchive && commit)) {
     try {
-      writeWithLimits(limit, limit === 8000);
-      return true;
-    } catch {
-      // Retry with smaller tool logs, then surface a recoverable warning.
+      window.localStorage.setItem(WORKSPACE_STATE_KEY, data);
+      return null;
+    } catch (error) {
+      // With no disk bridge, report the error instead of overwriting the
+      // last complete snapshot with a smaller, irreversible partial copy.
+      if (!commit) {
+        return error instanceof DOMException && error.name === "QuotaExceededError" ? "EQUOTA" : "ECACHE";
+      }
     }
   }
-  return false;
+  if (!commit) return "EIO";
+  try {
+    const error = commit(data);
+    if (error !== null) return error || "EIO";
+  } catch {
+    return "EIO";
+  }
+  if (!workspaceOnDisk) {
+    workspaceOnDisk = true;
+    try {
+      window.localStorage.removeItem(WORKSPACE_STATE_KEY);
+    } catch { /* the file is authoritative even if cache cleanup fails */ }
+  }
+  return null;
 }
 
-function schedulePersist(state: AppState) {
+function forkSaveError(code: string, zh: boolean) {
+  switch (code) {
+    case "ENOSPC":
+    case "EDQUOT":
+      return zh ? "无法保存分支，磁盘空间或磁盘配额不足。" : "Could not save the fork. The disk or disk quota is full.";
+    case "EACCES":
+    case "EPERM":
+    case "EROFS":
+      return zh ? "无法保存分支，请检查 Zero 应用数据目录的写入权限。" : "Could not save the fork. Check write access to Zero’s data folder.";
+    case "EQUOTA":
+      return zh ? "无法保存分支，应用缓存已达到容量上限。" : "Could not save the fork. The app cache is full.";
+    case "ESERIALIZE":
+      return zh ? "无法保存分支，会话记录无法转换为存储格式。" : "Could not save the fork. The conversation could not be serialized.";
+    default:
+      return zh ? "无法保存分支，写入工作区记录失败。原会话已保留，请重试。" : "Could not save the fork to the workspace. The original conversation is intact. Try again.";
+  }
+}
+
+function schedulePersist(state: AppState, previous: AppState) {
   if (typeof window === "undefined") return;
-  const anyStreaming = state.conversations.some((c) => c.status === "running");
-  const delayMs = anyStreaming ? 1200 : 250;
+  // A background stream may run for hours. Save submitted prompts,
+  // interjections and final replies at the next turn of the event loop
+  // instead of letting them wait for that stream's periodic checkpoint.
+  const checkpoint = state.conversations !== previous.conversations && state.conversations.some((c, i) => {
+    const prior = previous.conversations[i];
+    return c.id === prior?.id && (c.activeRunId !== prior.activeRunId || c.status !== prior.status);
+  });
   if (persistTimer) {
-    // While streaming, keep existing throttle window rather than resetting on every token
-    if (anyStreaming) return;
+    // New tokens and a continuously edited draft must never delay a save.
+    if (!checkpoint) return;
     clearTimeout(persistTimer);
   }
+  const delayMs = checkpoint ? 0 : state.conversations.some(c => c.status === "running") ? 1200 : 250;
   persistTimer = setTimeout(() => {
     persistTimer = null;
-    flushPersistNow(useAppStore.getState());
+    flushPersistNow(useAppStore.getState(), true);
   }, delayMs);
+}
+
+type LiveDelta = Extract<AgentEvent, { type: "text_delta" | "thinking_delta" | "tool_output_delta" }>;
+
+// Most deltas extend the tail. Parallel tools can still update an earlier block.
+function upsertBlock(
+  blocks: AssistantBlock[],
+  id: string,
+  update: (block: AssistantBlock) => AssistantBlock,
+  create?: () => AssistantBlock
+): AssistantBlock[] {
+  const last = blocks.length - 1;
+  const index = blocks[last]?.id === id ? last : blocks.findIndex(b => b.id === id);
+  if (index < 0) return create ? [...blocks, create()] : blocks;
+  const changed = update(blocks[index]);
+  if (changed === blocks[index]) return blocks;
+  const copy = blocks.slice();
+  copy[index] = changed;
+  return copy;
 }
 
 interface AppState {
@@ -1306,6 +1405,8 @@ interface AppState {
   density: "comfortable" | "compact";
 
   // Multi-Project & Workspace State
+  workspaceLoadFailed: boolean;
+  historySaveFailed: boolean;
   workspaceSaveFailed: boolean;
   retryWorkspaceSave: () => void;
   defaultWorkspacePath: string;
@@ -1323,6 +1424,8 @@ interface AppState {
   activeArtifactId: string | null;
   diffsByConversation: Record<string, DiffPayload[]>;
   eventTrace: AgentEvent[];
+  /** Transient signal for the desktop UI. Never persisted or inferred from saved messages. */
+  lastTaskEnd?: { conversationId: string; runId: string; notify: boolean };
 
   // Composer State & Per-Conversation Input Queue / Mid-Run Interjections
   draftsByConversation: Record<string, ComposerInput>;
@@ -1478,7 +1581,7 @@ interface AppState {
 
   // Artifact Actions
   openArtifact: (artifactId?: string | null) => void;
-  saveResponseArtifact: (messageId: string) => void;
+  saveResponseArtifact: (messageId: string, displayed?: AssistantMessage, ownerId?: string) => void;
   approveArtifactFeedback: (artifactId: string) => void;
 
   // Real Agent Loop Dispatch, Input Queueing & Mid-Run Interjection
@@ -1517,7 +1620,7 @@ interface AppState {
     approvalId: string,
     decision: "approved" | "rejected"
   ) => Promise<void>;
-  applyAgentEvent: (event: AgentEvent) => void;
+  applyAgentEvent: (event: AgentEvent | LiveDelta[], replaying?: boolean) => void;
   clearEventTrace: () => void;
 }
 
@@ -1525,12 +1628,10 @@ const initialLocale = getInitialLocale();
 syncDocumentLocale(initialLocale);
 
 const initialDefaultPath = "~/zero-workspace";
-const persisted = loadPersistedWorkspace(initialDefaultPath, initialLocale);
+// Zustand retains its initial state for the store's entire lifetime. Seed it
+// with an empty workspace and hydrate separately so archived rows can be GC'd.
+const persisted = createFreshState(initialDefaultPath, initialLocale);
 const initialActiveProject = projectForChat(persisted.projects, persisted.activeProjectId, initialDefaultPath);
-
-if (typeof document !== "undefined") {
-  document.documentElement.classList.toggle("dark", persisted.theme !== "light");
-}
 
 export const useAppStore = create<AppState>((set, get) => ({
   locale: initialLocale,
@@ -1553,8 +1654,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   isResizingLayout: false,
   density: persisted.density ?? "comfortable",
 
+  workspaceLoadFailed,
+  historySaveFailed: false,
   workspaceSaveFailed: false,
-  retryWorkspaceSave: () => flushPersistNow(get()),
+  retryWorkspaceSave: () => {
+    if (get().historySaveFailed) set({ historySaveFailed: false });
+    flushPersistNow(get());
+  },
   defaultWorkspacePath: initialDefaultPath,
   projects: persisted.projects,
   activeProjectId: initialActiveProject.id,
@@ -1708,9 +1814,30 @@ export const useAppStore = create<AppState>((set, get) => ({
     // Subscribe to events BEFORE triggering startup auto-resume so no early stream event is missed
     let attaching = true;
     const incoming: AgentEvent[] = [];
+    // Publish a burst from all sessions in one store update. Keep every delta
+    // in IPC order, including tool snapshots, and never defer control events.
+    let batchQueue: LiveDelta[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const flush = () => {
+      if (!batchQueue.length) return;
+      clearTimeout(timer);
+      timer = undefined;
+      const batch = batchQueue;
+      batchQueue = [];
+      get().applyAgentEvent(batch);
+    };
+    flushLiveDeltas = flush;
     const unsubEvent = agentDesktopBridge.onEvent((event) => {
-      if (attaching) incoming.push(event);
-      else get().applyAgentEvent(event);
+      if (attaching) {
+        incoming.push(event);
+      } else if (event.type === "text_delta" || event.type === "thinking_delta" || event.type === "tool_output_delta") {
+        batchQueue.push(event);
+        if (batchQueue.length >= 128) flush();
+        else timer ??= setTimeout(flush, 24);
+      } else {
+        flush();
+        get().applyAgentEvent(event);
+      }
     });
     const unsubSkills = agentDesktopBridge.onSkillsChanged((snapshot) => {
       set({ skillsSnapshot: snapshot });
@@ -1738,9 +1865,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ usageSnapshot: snapshot });
     });
 
+    let stopHistory: (() => void) | undefined;
     const dispose = () => {
       disposed = true;
+      stopHistory?.();
+      incoming.length = 0;
       unsubEvent();
+      flush();
+      if (flushLiveDeltas === flush) flushLiveDeltas = undefined;
       unsubSkills();
       unsubMcp();
       unsubTasks();
@@ -1931,7 +2063,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     // Restore the run at navigation time, then advance it once in IPC order.
     liveBlockIdsByRun.clear();
     attaching = false;
-    for (const event of replay) get().applyAgentEvent(event);
+    incoming.length = 0;
+    for (const event of replay) get().applyAgentEvent(event, true);
+    stopHistory = maintainHistory();
 
     // Step 2: Now trigger startup auto-resume cleanly after initial state is hydrated
     const autoRes = await agentDesktopBridge.triggerAutoResume();
@@ -2695,23 +2829,25 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   forkConversation: async (sourceId) => {
+    flushLiveDeltas?.();
     const initial = get();
     const zh = initial.locale === "zh-CN";
     const missing = zh
       ? "原会话的上下文已不可用，无法创建完整分支。"
       : "The original context is unavailable. A complete fork could not be created.";
-    const saveError = zh
-      ? "无法保存分支，请检查本地存储空间后重试。"
-      : "Could not save the fork. Check local storage and try again.";
     const original = initial.conversations.find(c => c.id === sourceId);
     if (!original) throw new Error(missing);
     const id = makeId("conv");
     const title = branchTitle(original, initial.conversations, zh);
     const snapshot = await agentDesktopBridge.forkSession(sourceId, id, title)
-      .catch(() => { throw new Error(saveError); });
+      .catch(() => {
+        throw new Error(zh ? "无法保存分支的会话上下文。原会话已保留，请重试。"
+          : "Could not copy the session context. The original conversation is intact. Try again.");
+      });
 
     try {
       // Read after the IPC checkpoint so already emitted deltas are included.
+      flushLiveDeltas?.();
       const state = get();
       const source = state.conversations.find(c => c.id === sourceId);
       if (!source || (!snapshot && (source.messages.length || source.status !== "idle"))) {
@@ -2734,9 +2870,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
       // Never drop logs and diffs from other chats to make a new copy fit.
       const candidate = { ...state, ...changes, activeConversationId: id, activeProjectId: source.projectId };
-      if (!writeWorkspace(candidate, false)) {
-        throw new Error(saveError);
-      }
+      const error = writeWorkspace(candidate);
+      if (error) throw new Error(forkSaveError(error, zh));
+      persistRevision++;
       set(changes);
     } catch (error) {
       if (snapshot) await agentDesktopBridge.deleteSession(id).catch(() => {});
@@ -2960,10 +3096,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
   },
 
-  saveResponseArtifact: (messageId) => {
+  saveResponseArtifact: (messageId, displayed, ownerId) => {
     const state = get();
     const conv = state.conversations.find((c) => c.id === state.activeConversationId);
-    const msg = conv?.messages.find((m) => m.id === messageId);
+    const msg = conv?.messages.find((m) => m.id === messageId) ??
+      (ownerId === conv?.id && displayed?.id === messageId ? displayed : undefined);
     if (!conv || msg?.role !== "assistant" || msg.status !== "done") return;
     const id = replyArtifactId(conv.id, messageId);
     if (!state.artifacts[id]) {
@@ -3001,6 +3138,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   sendPrompt: async (promptOverride, options) => {
+    flushLiveDeltas?.();
     const owner = options?.conversationId ?? get().activeConversationId;
     const switching = pendingModelUpdates.get(owner);
     if (switching && get().conversations.find((c) => c.id === owner)?.status === "idle") {
@@ -3381,6 +3519,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   cancelActiveRun: async () => {
+    flushLiveDeltas?.();
     const state = get();
     const conv = state.conversations.find((c) => c.id === state.activeConversationId);
     if (!conv) return;
@@ -3606,6 +3745,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   stopSubagent: async (subagentId) => {
+    flushLiveDeltas?.();
     const sub = get().subagentsById[subagentId];
     if (!sub || sub.status !== "running") return;
     // Optimistically stop the subagent UI immediately so Stop responds without waiting on IPC
@@ -3645,9 +3785,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     await electronRuntime.resolveApproval(runId, conversationId, approvalId, decision);
   },
 
-  applyAgentEvent: (event) => {
+  applyAgentEvent: (input, replaying = false) => {
     let shouldAutoDequeueConvId: string | null = null;
-    set((state) => {
+    const reduceEvent = (state: AppState, event: AgentEvent): Partial<AppState> => {
       const nextTrace = [event, ...state.eventTrace].slice(0, 250);
       // The agent keeps the full protocol history. A plan edit updates the
       // dock through steps_updated and needs no second tool card in chat.
@@ -3758,19 +3898,6 @@ export const useAppStore = create<AppState>((set, get) => ({
             createdAt: event.timestamp,
           };
 
-        const upsertSubBlock = (
-          blocks: AssistantBlock[],
-          matchId: string,
-          updateFn: (b: AssistantBlock) => AssistantBlock,
-          createFn: () => AssistantBlock
-        ): AssistantBlock[] => {
-          const i = blocks.findIndex((b) => b.id === matchId);
-          if (i === -1) return [...blocks, createFn()];
-          const copy = [...blocks];
-          copy[i] = updateFn(copy[i]);
-          return copy;
-        };
-
         let nextSub: SubagentViewState = { ...sub, updatedAt: event.timestamp };
         const msg = ensureMsg();
 
@@ -3817,7 +3944,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               messages: [
                 {
                   ...msg,
-                  blocks: upsertSubBlock(
+                  blocks: upsertBlock(
                     msg.blocks,
                     event.blockId,
                     (b) =>
@@ -3863,7 +3990,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 {
                   ...msg,
                   interruptedText: undefined,
-                  blocks: upsertSubBlock(
+                  blocks: upsertBlock(
                     msg.blocks,
                     event.toolCallId,
                     (b) => b,
@@ -3889,10 +4016,8 @@ export const useAppStore = create<AppState>((set, get) => ({
               messages: [
                 {
                   ...msg,
-                  blocks: msg.blocks.map((b) =>
-                    b.kind === "tool_call" && b.id === event.toolCallId
-                      ? { ...b, output: event.output }
-                      : b
+                  blocks: upsertBlock(msg.blocks, event.toolCallId, b =>
+                    b.kind === "tool_call" ? { ...b, output: event.output } : b
                   ),
                 },
               ],
@@ -3952,7 +4077,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 {
                   ...msg,
                   status: "waiting_approval",
-                  blocks: upsertSubBlock(
+                  blocks: upsertBlock(
                     msg.blocks,
                     event.approvalId,
                     (b) => b.kind === "approval" ? { ...b, status: "pending" } : b,
@@ -4019,7 +4144,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 {
                   ...msg,
                   interruptedText: undefined,
-                  blocks: upsertSubBlock(
+                  blocks: upsertBlock(
                     msg.blocks,
                     event.blockId,
                     (b) => (b.kind === "text" ? { ...b, content: b.content + event.delta } : b),
@@ -4125,6 +4250,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       let nextBrowserFullView = state.browserFullView;
+      let lastTaskEnd = state.lastTaskEnd;
       const nextConversations = state.conversations.map((conv) => {
         if (conv.id !== event.conversationId) return conv;
 
@@ -4186,7 +4312,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
         }
 
-        const hasAssistantForRun = conv.messages.some(
+        const hasAssistantForRun = event.type === "run_started" && conv.messages.some(
           (m) => m.role === "assistant" && m.runId === event.runId
         );
         let baseMessages = conv.messages;
@@ -4241,19 +4367,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         const isActiveMsg = (m: Conversation["messages"][number]): m is AssistantMessage =>
           m.role === "assistant" && (m.status === "streaming" || m.status === "waiting_approval");
 
-        const upsertBlock = (
-          blocks: AssistantBlock[],
-          matchId: string,
-          updateFn: (existing: AssistantBlock) => AssistantBlock,
-          createFn: () => AssistantBlock
-        ): AssistantBlock[] => {
-          const idx = blocks.findIndex((b) => b.id === matchId);
-          if (idx === -1) return [...blocks, createFn()];
-          const copy = [...blocks];
-          copy[idx] = updateFn(copy[idx]);
-          return copy;
-        };
-
         switch (event.type) {
           case "run_started":
             if (event.resumeReason === "user_resume") holdQueue(false);
@@ -4279,7 +4392,9 @@ export const useAppStore = create<AppState>((set, get) => ({
 
           case "callback_received": {
             const cbBlock = callbackBlock(event.callback);
-            if (baseMessages.some(m => m.role === "assistant" && hasCallback(m.blocks, cbBlock))) {
+            const ids = callbackKeys(cbBlock);
+            if (conv.historyPages?.some(page => page.callbackIds?.some(key => ids.includes(key))) ||
+                baseMessages.some(m => m.role === "assistant" && hasCallback(m.blocks, cbBlock))) {
               return conv;
             }
             // If an assistant turn is currently streaming/waiting_approval, append chronologically INSIDE it
@@ -4398,10 +4513,8 @@ export const useAppStore = create<AppState>((set, get) => ({
               messages: updateAssistant(
                 (msg) => ({
                   ...msg,
-                  blocks: msg.blocks.map((b) =>
-                    b.kind === "tool_call" && b.id === event.toolCallId
-                      ? { ...b, output: event.output }
-                      : b
+                  blocks: upsertBlock(msg.blocks, event.toolCallId, b =>
+                    b.kind === "tool_call" ? { ...b, output: event.output } : b
                   ),
                 }),
                 true
@@ -4636,6 +4749,12 @@ export const useAppStore = create<AppState>((set, get) => ({
               blocks: sanitizeFinishedBlocks(msg.blocks),
             });
             const keepUnfinishedPlan = hasUnresolvedPlan(conv.currentPlan);
+            lastTaskEnd = {
+              conversationId: conv.id,
+              runId: event.runId,
+              notify: !replaying && !!event.completedResponse && !keepUnfinishedPlan &&
+                !nextQueuedMessages[conv.id]?.length,
+            };
             return {
               ...conv,
               status: "idle" as const,
@@ -4651,6 +4770,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
           case "run_cancelled": {
             if (isStaleRunEvent) return conv;
+            lastTaskEnd = { conversationId: conv.id, runId: event.runId, notify: false };
             markRunCancelled(event.runId);
             returnPendingToQueue();
             holdQueue(true);
@@ -4688,6 +4808,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             if (matchingMsg && matchingMsg.status !== "streaming" && matchingMsg.status !== "waiting_approval") {
               return conv;
             }
+            lastTaskEnd = { conversationId: conv.id, runId: event.runId, notify: false };
             returnPendingToQueue();
             holdQueue(true);
             const hasMatchingMsg = Boolean(matchingMsg);
@@ -4733,6 +4854,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       return {
         conversations: nextConversations,
+        lastTaskEnd,
         artifacts: nextArtifacts,
         sidePaneOpen: nextSidePaneOpen,
         sidePaneTab: nextSidePaneTab,
@@ -4747,6 +4869,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         resumableSessions: nextResumableSessions,
         eventTrace: nextTrace,
       };
+    };
+
+    set(state => {
+      if (!Array.isArray(input)) return reduceEvent(state, input);
+      const next = { ...state };
+      for (const delta of input) Object.assign(next, reduceEvent(next, delta));
+      return next;
     });
 
     if (shouldAutoDequeueConvId) {
@@ -4763,7 +4892,112 @@ export const useAppStore = create<AppState>((set, get) => ({
   clearEventTrace: () => set({ eventTrace: [] }),
 }));
 
-// Debounce persisted workspace changes. Ignore task polls, browser ticks and layout changes.
+let startupHistoryKeys: string[] | undefined;
+
+function hydrateWorkspace() {
+  const saved = loadPersistedWorkspace(initialDefaultPath, initialLocale);
+  if (workspaceOnDisk && !workspaceLoadFailed) startupHistoryKeys = retainedHistoryKeys(saved.conversations);
+  const project = projectForChat(saved.projects, saved.activeProjectId, initialDefaultPath);
+  useAppStore.setState({
+    workspaceLoadFailed,
+    theme: saved.theme ?? "dark",
+    density: saved.density ?? "comfortable",
+    projects: saved.projects,
+    activeProjectId: project.id,
+    workspace: workspaceFor(project, saved.conversations.find(c => c.id === saved.activeConversationId)),
+    conversations: saved.conversations,
+    activeConversationId: saved.activeConversationId,
+    artifacts: saved.artifacts,
+    diffsByConversation: saved.diffsByConversation,
+    draftsByConversation: saved.draftsByConversation ?? {},
+    queuedMessagesByConversation: saved.queuedMessagesByConversation ?? {},
+    lastSelectedModel: saved.lastSelectedModel ?? null,
+  });
+  if (typeof document !== "undefined") document.documentElement.classList.toggle("dark", saved.theme !== "light");
+}
+if (typeof window !== "undefined") hydrateWorkspace();
+
+function maintainHistory() {
+  const workspace = window.zeroDesktop?.workspace;
+  if (!workspace?.writeHistoryPage || !workspace.readHistoryPage || workspaceLoadFailed) return;
+  const write = workspace.writeHistoryPage;
+  // Only sweep from the last durable manifest. Include every fork and never
+  // use a partial list from a failed load or an uncommitted deletion.
+  if (startupHistoryKeys) {
+    void workspace.pruneHistoryPages?.(startupHistoryKeys).catch(() => {});
+    startupHistoryKeys = undefined;
+  }
+  let disposed = false;
+  let running = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const dirty = new Set(useAppStore.getState().conversations.map(c => c.id));
+  const schedule = (delay = 1200) => {
+    if (!disposed && !running && !timer && dirty.size) timer = setTimeout(drain, delay);
+  };
+  async function drain() {
+    timer = undefined;
+    running = true;
+    const ids = [...dirty];
+    dirty.clear();
+    let failed = false;
+    for (const id of ids) {
+      if (disposed) break;
+      const chat = useAppStore.getState().conversations.find(c => c.id === id);
+      if (!chat) continue;
+      try {
+        const count = archiveBoundary(chat, id === useAppStore.getState().activeConversationId);
+        const pages = await archiveMessages(chat, count, write);
+        const details = await archiveDetails(chat.messages.slice(count), write);
+        if (disposed || (!pages.length && !details.size)) continue;
+        useAppStore.setState(state => {
+          const index = state.conversations.findIndex(c => c.id === id);
+          if (index < 0) return state;
+          const current = state.conversations[index];
+          const updated = publishHistory(chat, current, count, pages, details);
+          if (updated === current) return state;
+          const conversations = state.conversations.slice();
+          conversations[index] = updated;
+          hasArchive = true;
+          return { conversations };
+        });
+      } catch {
+        // The original messages are still available. Retry later, without
+        // deleting any pages or spinning on a full disk.
+        dirty.add(id);
+        failed = true;
+      }
+    }
+    running = false;
+    if (!disposed && useAppStore.getState().historySaveFailed !== failed) {
+      useAppStore.setState({ historySaveFailed: failed });
+    }
+    schedule(failed ? 30_000 : 1200);
+  }
+  const unsubscribe = useAppStore.subscribe((state, prev) => {
+    if (state.activeConversationId !== prev.activeConversationId) {
+      dirty.add(prev.activeConversationId);
+      dirty.add(state.activeConversationId);
+    }
+    if (state.conversations !== prev.conversations) {
+      state.conversations.forEach((c, i) => {
+        if (c.messages !== prev.conversations[i]?.messages) dirty.add(c.id);
+      });
+    }
+    if (state.historySaveFailed === false && prev.historySaveFailed) {
+      clearTimeout(timer);
+      timer = undefined;
+      schedule(0);
+    } else schedule();
+  });
+  schedule(450);
+  return () => {
+    disposed = true;
+    clearTimeout(timer);
+    unsubscribe();
+  };
+}
+
+// Throttle persisted workspace changes. Ignore task polls, browser ticks and layout changes.
 useAppStore.subscribe((state, prev) => {
   if (
     state.draftsByConversation === prev.draftsByConversation &&
@@ -4785,12 +5019,14 @@ useAppStore.subscribe((state, prev) => {
   if (state.queuedMessagesByConversation !== prev.queuedMessagesByConversation || state.artifacts !== prev.artifacts) {
     flushPersistNow(state);
   } else {
-    schedulePersist(state);
+    schedulePersist(state, prev);
   }
 });
 
 if (typeof window !== "undefined") {
   window.addEventListener("beforeunload", () => {
+    if (workspaceLoadFailed) return;
+    flushLiveDeltas?.();
     const state = useAppStore.getState();
     flushPersistNow(state);
     try {

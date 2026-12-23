@@ -1,19 +1,21 @@
+import { ArchivedBlockGroups } from "./timeline/ArchivedBlockGroups";
 import React from "react";
 import {
   ArrowUpRight, CheckCircle2, FileText, ShieldAlert, XCircle,
 } from "lucide-react";
-import { useAppStore, useI18n } from "../store/useAppStore";
+import { TRANSLATIONS, type Locale } from "../i18n/translations";
+import { useAppStore } from "../store/useAppStore";
 import type {
   ApprovalBlock, ArtifactRefBlock, AssistantBlock, AssistantMessage,
 } from "../types/agent";
-import { MarkdownRenderer } from "./MarkdownRenderer";
+import { MarkdownContent, MarkdownRenderer } from "./MarkdownRenderer";
 import { ThinkingView } from "./timeline/ThinkingView";
 import { ToolCallView } from "./timeline/ToolCallView";
 
 // Older sessions include both plan tool calls and step snapshots. Keep the
 // recorded history intact, but show the current goal only in its own dock.
 function isTimelineBlock(block: AssistantBlock) {
-  if (block.kind === "text") return Boolean(block.content.trim());
+  if (block.kind === "text") return /\S/.test(block.content);
   return block.kind !== "steps" && !(block.kind === "tool_call" && block.name === "plan");
 }
 
@@ -32,9 +34,9 @@ export function timelineMessage(message: AssistantMessage) {
 const ApprovalView: React.FC<{
   block: ApprovalBlock;
   conversationId: string;
-}> = ({ block, conversationId }) => {
-  const t = useI18n();
-  const resolveApproval = useAppStore((s) => s.resolveApproval);
+  locale: Locale;
+}> = ({ block, conversationId, locale }) => {
+  const t = TRANSLATIONS[locale];
 
   if (block.status !== "pending") {
     const approved = block.status === "approved";
@@ -86,7 +88,7 @@ const ApprovalView: React.FC<{
             <button
               type="button"
               onClick={() =>
-                resolveApproval(conversationId, block.runId, block.id, "rejected")
+                useAppStore.getState().resolveApproval(conversationId, block.runId, block.id, "rejected")
               }
               className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
@@ -95,7 +97,7 @@ const ApprovalView: React.FC<{
             <button
               type="button"
               onClick={() =>
-                resolveApproval(conversationId, block.runId, block.id, "approved")
+                useAppStore.getState().resolveApproval(conversationId, block.runId, block.id, "approved")
               }
               className="rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--accent-fg)] transition hover:opacity-90"
             >
@@ -108,20 +110,15 @@ const ApprovalView: React.FC<{
   );
 };
 
-const ArtifactCardView: React.FC<{ block: ArtifactRefBlock }> = ({ block }) => {
-  const t = useI18n();
-  const openArtifact = useAppStore((s) => s.openArtifact);
-  const activeArtifactId = useAppStore((s) => s.activeArtifactId);
-  const sidePaneOpen = useAppStore((s) => s.sidePaneOpen);
-  const sidePaneTab = useAppStore((s) => s.sidePaneTab);
-
-  const isCurrentlyOpen =
-    sidePaneOpen && sidePaneTab === "artifacts" && activeArtifactId === block.artifactId;
+const ArtifactCardView: React.FC<{ block: ArtifactRefBlock; locale: Locale }> = ({ block, locale }) => {
+  const t = TRANSLATIONS[locale];
+  const isCurrentlyOpen = useAppStore((s) =>
+    s.sidePaneOpen && s.sidePaneTab === "artifacts" && s.activeArtifactId === block.artifactId);
 
   return (
     <button
       type="button"
-      onClick={() => openArtifact(block.artifactId)}
+      onClick={() => useAppStore.getState().openArtifact(block.artifactId)}
       className={`group my-2.5 flex w-full min-w-0 max-w-full items-center justify-between gap-3 overflow-hidden rounded-xl border p-3 text-left transition ${
         isCurrentlyOpen
           ? "border-[var(--border-focus)] bg-[var(--bg-active)]"
@@ -155,28 +152,69 @@ const ArtifactCardView: React.FC<{ block: ArtifactRefBlock }> = ({ block }) => {
   );
 };
 
-export const AssistantBlockRenderer: React.FC<{
+interface BlockProps {
   block: AssistantBlock;
   conversationId: string;
   isRunning?: boolean;
-}> = React.memo(({ block, conversationId, isRunning = false }) => {
+}
+
+export const AssistantBlockRenderer: React.FC<BlockProps> = React.memo((props) => {
+  const locale = useAppStore((s) => s.locale);
+  return <TimelineBlock {...props} locale={locale} />;
+});
+
+const TimelineBlock: React.FC<BlockProps & { locale: Locale; workspacePath?: string }> = React.memo(({
+  block, conversationId, isRunning = false, locale, workspacePath,
+}) => {
   if (!isTimelineBlock(block)) return null;
   switch (block.kind) {
     case "thinking":
-      return <ThinkingView block={block} isRunning={isRunning} />;
+      return <ThinkingView block={block} isRunning={isRunning} locale={locale} />;
     case "tool_call":
-      return <ToolCallView block={block} isRunning={isRunning} />;
+      return <ToolCallView conversationId={conversationId} block={block} isRunning={isRunning} locale={locale} />;
     case "approval":
-      return <ApprovalView block={block} conversationId={conversationId} />;
+      return <ApprovalView block={block} conversationId={conversationId} locale={locale} />;
     case "artifact_ref":
-      return <ArtifactCardView block={block} />;
+      return <ArtifactCardView block={block} locale={locale} />;
     case "text":
       return (
         <div className="mt-2.5 min-w-0 max-w-full first:mt-0">
-          <MarkdownRenderer content={block.content} />
+          {workspacePath === undefined
+            ? <MarkdownRenderer content={block.content} />
+            : <MarkdownContent content={block.content} workspacePath={workspacePath} locale={locale} />}
         </div>
       );
     default:
       return null;
   }
+});
+
+// Keep a flat keyed list so inserting or resetting a block never remounts its
+// neighbours. A delta replaces just the changed immutable block in the store.
+export const AssistantBlocks = React.memo(function AssistantBlocks({
+  blocks, conversationId, isRunning, locale, workspacePath, archived,
+}: {
+  archived: boolean;
+  blocks: AssistantBlock[];
+  conversationId: string;
+  isRunning: boolean;
+  locale: Locale;
+  workspacePath: string;
+}) {
+  const elements = React.useMemo(() => new WeakMap<AssistantBlock, React.ReactElement>(),
+    [conversationId, isRunning, locale, workspacePath]);
+  const rows = blocks.map((block) => {
+    const cached = elements.get(block);
+    if (cached) return cached;
+    const running = isRunning && (block.kind === "thinking" ? block.streaming :
+      block.kind === "tool_call" && (block.status === "running" ||
+        block.name === "wait" || block.name === "subagent" || block.name === "subagent_callback"));
+    const element = (
+      <TimelineBlock key={block.id} block={block} conversationId={conversationId}
+        isRunning={running} locale={locale} workspacePath={workspacePath} />
+    );
+    elements.set(block, element);
+    return element;
+  });
+  return archived && rows.length > 128 ? <ArchivedBlockGroups blocks={blocks}>{rows}</ArchivedBlockGroups> : rows;
 });

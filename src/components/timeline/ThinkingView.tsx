@@ -1,9 +1,10 @@
+import { ArchivedDetail } from "./ArchivedDetail";
 import { useId, useState } from "react";
-import { useI18n } from "../../store/useAppStore";
+import { TRANSLATIONS, type Locale } from "../../i18n/translations";
 import type { ThinkingBlock } from "../../types/agent";
 
-export function ThinkingView({ block, isRunning }: { block: ThinkingBlock; isRunning: boolean }) {
-  const t = useI18n();
+export function ThinkingView({ block, isRunning, locale }: { block: ThinkingBlock; isRunning: boolean; locale: Locale }) {
+  const t = TRANSLATIONS[locale];
   const detailsId = useId();
   const active = isRunning && block.streaming;
   // Follow the live stream until the user explicitly chooses a state.
@@ -28,7 +29,7 @@ export function ThinkingView({ block, isRunning }: { block: ThinkingBlock; isRun
       </button>
       {expanded && (
         <div id={detailsId} className="mt-1 min-w-0 whitespace-pre-wrap text-[12.5px] leading-relaxed text-[var(--text-secondary)] [overflow-wrap:anywhere]">
-          {block.content}
+          {block.archivedDetail ? <ArchivedDetail detail={block.archivedDetail} zh={locale === "zh-CN"} /> : block.content}
         </div>
       )}
     </div>

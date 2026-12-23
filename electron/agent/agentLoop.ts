@@ -1242,7 +1242,7 @@ export class AgentLoopEngine {
             CORE_TOOL_SCHEMAS
           );
           hooks.emit({ ...finalBase, type: "context_updated", breakdown: finalCompiled.breakdown });
-          hooks.emit({ ...finalBase, type: "run_completed" });
+          hooks.emit({ ...finalBase, type: "run_completed", completedResponse: true });
         }
       }
     } catch (err) {
@@ -1504,7 +1504,7 @@ export class AgentLoopEngine {
             CORE_TOOL_SCHEMAS
           );
           hooks.emit({ ...finalBase, type: "context_updated", breakdown: finalCompiled.breakdown });
-          hooks.emit({ ...finalBase, type: "run_completed" });
+          hooks.emit({ ...finalBase, type: "run_completed", completedResponse: true });
         }
       }
     } catch (err) {

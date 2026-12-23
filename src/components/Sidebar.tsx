@@ -21,14 +21,13 @@ import { ConversationMenu, titleColorClasses } from "./ConversationMenu";
 import { SidebarMenu, type SidebarMenuAnchor } from "./SidebarMenu";
 import type { Messages } from "../i18n/translations";
 import { isMacDesktop } from "../services/desktopBridge";
-import { backgroundActivity } from "../store/conversationActivity";
+import { createSidebarSelector, selectBackgroundActivity, type SidebarSession } from "../store/sessionSelectors";
 import {
   compareConversationsByUserInput,
-  getConversationUserOrderTime,
   useAppStore,
   useI18n,
 } from "../store/useAppStore";
-import type { Conversation, Project } from "../types/agent";
+import type { Project } from "../types/agent";
 
 const zeroLogo = new URL("../../build/icons/128x128.png", import.meta.url).href;
 
@@ -62,9 +61,8 @@ export const Sidebar: React.FC = () => {
   const removeProject = useAppStore((s) => s.removeProject);
   const setAddProjectModalOpen = useAppStore((s) => s.setAddProjectModalOpen);
 
-  const conversations = useAppStore((s) => s.conversations);
-  const runningTasks = useAppStore((s) => s.runningTasks);
-  const subagentsById = useAppStore((s) => s.subagentsById);
+  const selectRows = useMemo(createSidebarSelector, []);
+  const conversations = useAppStore(selectRows);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const createConversation = useAppStore((s) => s.createConversation);
   const forkConversation = useAppStore((s) => s.forkConversation);
@@ -83,10 +81,7 @@ export const Sidebar: React.FC = () => {
   const projectTarget = menu?.kind === "project" && projects.find(p => p.id === menu.id);
   const [forking, setForking] = useState(false);
   const [forkError, setForkError] = useState("");
-  const activity = useMemo(
-    () => backgroundActivity(runningTasks, subagentsById),
-    [runningTasks, subagentsById]
-  );
+  const activity = useAppStore(selectBackgroundActivity);
 
   const pinnedConversations = useMemo(
     () =>
@@ -102,7 +97,7 @@ export const Sidebar: React.FC = () => {
   );
 
   const convsByProject = useMemo(() => {
-    const map = new Map<string, { unpinned: Conversation[]; pinnedCount: number; firstPinnedId?: string }>();
+    const map = new Map<string, { unpinned: SidebarSession[]; pinnedCount: number; firstPinnedId?: string }>();
     for (const p of projects) {
       map.set(p.id, { unpinned: [], pinnedCount: 0 });
     }
@@ -162,7 +157,7 @@ export const Sidebar: React.FC = () => {
     }
   };
 
-  const confirmRemoval = async (target: Project | Conversation) => {
+  const confirmRemoval = async (target: Project | SidebarSession) => {
     const zh = locale === "zh-CN";
     const isProject = "path" in target;
     const count = isProject ? conversations.filter((c) => c.projectId === target.id).length : 1;
@@ -206,7 +201,7 @@ export const Sidebar: React.FC = () => {
     },
   });
 
-  const renderConversationRow = (conv: Conversation, indented: boolean) => {
+  const renderConversationRow = (conv: SidebarSession, indented: boolean) => {
     const isActive = conv.id === activeConversationId;
     const isEditing = editing?.kind === "conversation" && editing.id === conv.id;
     const menuOpen = menu?.kind === "conversation" && menu.id === conv.id;
@@ -246,7 +241,7 @@ export const Sidebar: React.FC = () => {
               {conv.title}
             </span>
             <span className="shrink-0 text-[11px] text-[var(--text-muted)] group-hover:hidden">
-              {formatRelative(getConversationUserOrderTime(conv), t)}
+              {formatRelative(conv.lastUserInputAt, t)}
             </span>
             <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
               <button

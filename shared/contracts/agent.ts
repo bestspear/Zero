@@ -191,6 +191,7 @@ export interface ThinkingBlock {
   kind: "thinking";
   id: string;
   content: string;
+  archivedDetail?: HistoryDetail;
   streaming: boolean;
   durationMs?: number;
 }
@@ -209,6 +210,7 @@ export interface ToolCallBlock {
   summary: string;
   input: Record<string, unknown>;
   output?: string;
+  archivedDetail?: HistoryDetail;
   status: ToolStatus;
   /** History copied from a fork cannot open or control the original workers. */
   inherited?: boolean;
@@ -286,6 +288,39 @@ export interface AssistantMessage {
 
 export type TimelineMessage = UserMessage | AssistantMessage;
 
+/** Renderer-only history. These references never enter the model context. */
+export interface HistoryDetail {
+  key: string;
+  index: number;
+}
+
+export interface HistoryFileEvent {
+  rawPath: string;
+  inferredNameOnly?: boolean;
+  source: "created" | "edited" | "screenshot" | "output" | "deleted" | "failed";
+  sourceLabel?: string;
+  additions?: number;
+  deletions?: number;
+  updatedAt: number;
+}
+
+export interface HistoryPageRef {
+  key: string;
+  count: number;
+  firstId: string;
+  lastId: string;
+  ownerId: string;
+  files: HistoryFileEvent[];
+  attachments: (AttachmentRef & { createdAt?: number })[];
+  commands: ToolCallBlock[];
+  artifactIds?: Record<string, string>;
+  callbackIds?: string[];
+  detailKeys?: string[];
+  /** Derived from UI rows only. Older archives can rebuild both fields on demand. */
+  navigation?: { id: string; prompt: string; createdAt: number; responsePreview?: string }[];
+  estimatedHeight?: number;
+}
+
 export interface ArtifactDocument {
   sourceLabel?: string;
   id: string;
@@ -316,6 +351,8 @@ export interface Conversation {
   /** Timestamp of the user's latest prompt/input (drives stable sidebar ordering, never jumps on model replies) */
   lastUserInputAt?: number;
   messages: TimelineMessage[];
+  /** Immutable pages, oldest first. messages holds the live tail only. */
+  historyPages?: HistoryPageRef[];
   status: "idle" | "running" | "waiting_approval";
   liveFocus?: string;
   liveRetry?: ModelRetryState;
@@ -531,7 +568,14 @@ export type AgentEvent = (
       attachments: AttachmentRef[];
       continuationRunId: string;
     }
-  | { type: "run_completed"; runId: string; conversationId: string; timestamp: number }
+  | {
+      type: "run_completed";
+      runId: string;
+      conversationId: string;
+      timestamp: number;
+      /** Only a finished primary reply, excluding setup notices and manual compaction. */
+      completedResponse?: boolean;
+    }
   | { type: "run_cancelled"; runId: string; conversationId: string; timestamp: number }
   | { type: "run_error"; runId: string; conversationId: string; timestamp: number; message: string; modelFailure?: boolean }
 ) & {

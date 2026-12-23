@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from "react";
 import { AddProjectModal } from "./components/AddProjectModal";
 import { ChatStage } from "./components/ChatStage";
 import { CommandPalette } from "./components/CommandPalette";
+import { CompletionNotifications } from "./components/CompletionNotifications";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { useAppStore } from "./store/useAppStore";
@@ -21,16 +22,19 @@ function SessionFilesProvider({ children }: React.PropsWithChildren) {
 
 function LocalSaveWarning() {
   const failed = useAppStore((s) => s.workspaceSaveFailed);
+  const historyFailed = useAppStore(s => s.historySaveFailed);
   const retry = useAppStore((s) => s.retryWorkspaceSave);
   const zh = useAppStore((s) => s.locale === "zh-CN");
-  if (!failed) return null;
+  if (!failed && !historyFailed) return null;
   return (
     <div
       role="alert"
       className="flex items-center gap-3 bg-amber-500/10 px-4 py-2 text-[12px] text-amber-800 dark:text-amber-300"
     >
       <span className="flex-1">
-        {zh
+        {historyFailed && !failed ? (zh
+          ? "旧消息归档失败，原记录仍在内存中。请检查可用空间和写入权限。"
+          : "History could not be archived. Original messages are still in memory. Check free space and write permissions.") : zh
           ? "本地保存失败，最近的会话和产物更改可能会丢失。请先复制重要内容，再检查可用空间。"
           : "Local save failed. Recent chats and artifacts may be lost. Copy important content and check available space."}
       </span>
@@ -42,6 +46,23 @@ function LocalSaveWarning() {
 }
 
 export const App: React.FC = () => {
+  const loadFailed = useAppStore(s => s.workspaceLoadFailed);
+  const zh = useAppStore(s => s.locale === "zh-CN");
+  if (!loadFailed) return <Workspace />;
+  return (
+    <main className="flex h-screen flex-col items-center justify-center gap-4 bg-[var(--bg-app)] px-8 text-[var(--text-primary)]">
+      <p role="alert" className="max-w-lg text-sm">
+        {zh ? "无法读取工作区记录。为保护已有会话，已暂停写入。请检查 Zero 应用数据目录和读取权限后重试。"
+          : "Could not read the workspace. Saving is paused to protect your conversations. Check Zero’s data folder and read permissions, then retry."}
+      </p>
+      <button className="rounded-lg border border-[var(--border-strong)] px-3 py-2 text-sm" onClick={() => window.location.reload()}>
+        {zh ? "重新加载" : "Reload"}
+      </button>
+    </main>
+  );
+};
+
+const Workspace: React.FC = () => {
   useEffect(() => {
     // A hint only. Local relays can work even when the OS reports offline.
     const online = () => { void agentDesktopBridge.networkRestored().catch(() => {}); };
@@ -177,17 +198,20 @@ export const App: React.FC = () => {
       <SessionFilesProvider>
         {/* Center Main Stage: Full-View Browser OR Conversation Stage */}
         <main className="flex min-w-[var(--chat-min-width)] flex-1 flex-col overflow-hidden">
-          {browserFullView ? (
-            <PanelBoundary close={() => useAppStore.getState().setBrowserFullView(false)}>
-              <BrowserPane fullView />
-            </PanelBoundary>
-          ) : (
+          {!browserFullView && (
             <>
               <TopBar />
               <LocalSaveWarning />
-              <ChatStage />
             </>
           )}
+          <div className="relative flex min-h-0 flex-1 flex-col">
+            <CompletionNotifications />
+            {browserFullView ? (
+              <PanelBoundary close={() => useAppStore.getState().setBrowserFullView(false)}>
+                <BrowserPane fullView />
+              </PanelBoundary>
+            ) : <ChatStage />}
+          </div>
         </main>
 
         {/* Right Inspector / Artifact Side Pane */}

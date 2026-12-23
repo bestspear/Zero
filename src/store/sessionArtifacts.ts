@@ -1,10 +1,12 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
 import type {
   ArtifactDocument,
-  AssistantMessage,
   Conversation,
   DiffPayload,
+  HistoryFileEvent as FileEvent,
+  HistoryPageRef,
   SubagentViewState,
+  TimelineMessage,
   ToolCallBlock,
   TextBlock,
 } from "../types/agent";
@@ -15,7 +17,7 @@ import {
   type DetectedFileCategory,
   type DetectedFilePath,
 } from "../utils/filePathDetector";
-import { resolveRootConversationId } from "./conversationActivity";
+import { indexHistoryCommands, resolveRootConversationId } from "./conversationActivity";
 import { canResolveReference } from "./historyReferences";
 
 export type SessionArtifactSource = "document" | "created" | "edited" | "screenshot" | "output";
@@ -147,14 +149,6 @@ function extractPathsFromAssistantText(block: TextBlock): Reference[] {
   return references;
 }
 
-interface FileEvent extends Reference {
-  source: SessionArtifactSource | "deleted" | "failed";
-  sourceLabel?: string;
-  additions?: number;
-  deletions?: number;
-  updatedAt: number;
-}
-
 // Restored subagents mark every tool result as "success", even if it was
 // denied, interrupted or threw. Without a recorded diff only accept the
 // acknowledgements emitted by coreTools for that particular fs action.
@@ -211,10 +205,10 @@ function toolFileEvent(block: ToolCallBlock, timestamp: number, sourceLabel?: st
   return null;
 }
 
-function scanMessages(messages: AssistantMessage[], events: FileEvent[], sub?: SubagentViewState) {
+function scanMessages(messages: TimelineMessage[], events: FileEvent[], sub?: SubagentViewState) {
   const sourceLabel = sub?.title;
   for (const msg of messages) {
-    if (!Array.isArray(msg?.blocks)) continue;
+    if (msg?.role !== "assistant" || !Array.isArray(msg.blocks)) continue;
     const updatedAt = msg.createdAt || 0;
     // A restored interrupted subagent can have a single synthetic "done" message.
     const completed = msg.status === "done" && sub?.status !== "interrupted";
@@ -231,6 +225,102 @@ function scanMessages(messages: AssistantMessage[], events: FileEvent[], sub?: S
   }
 }
 
+// Newest first, just like the file picker. Keep only metadata, never a data
+// URL or a reference to a message containing other large attachments.
+export function* sessionAttachments(messages: TimelineMessage[], pages: HistoryPageRef[] = []) {
+  const seen = new Set<string>();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.role !== "user") continue;
+    for (const att of message.attachments ?? []) {
+      if (!att?.path || att.kind === "folder" || seen.has(att.path)) continue;
+      seen.add(att.path);
+      const { id, name, path, kind, mimeType } = att;
+      yield { id, name, path, kind, mimeType, createdAt: message.createdAt };
+    }
+  }
+  for (let i = pages.length - 1; i >= 0; i--) {
+    const attachments = pages[i]?.attachments;
+    if (!Array.isArray(attachments)) continue;
+    for (const att of attachments) {
+      if (!att?.path || att.kind === "folder" || seen.has(att.path)) continue;
+      seen.add(att.path);
+      yield att;
+    }
+  }
+}
+
+export function indexHistoryPage(
+  messages: TimelineMessage[]
+): Pick<HistoryPageRef, "files" | "attachments" | "commands"> {
+  const files: FileEvent[] = [];
+  scanMessages(messages, files);
+  return { files, attachments: [...sessionAttachments(messages)], commands: indexHistoryCommands(messages) };
+}
+
+export interface SessionArtifactInputs {
+  conversation: Conversation | undefined;
+  diffs: DiffPayload[];
+  subagentsById: Record<string, SubagentViewState>;
+  artifacts: Record<string, ArtifactDocument>;
+  workspacePath?: string;
+}
+
+// The store replaces only changed messages and blocks. Streaming prose isn't
+// a deliverable until the message finishes. A parallel tool can finish at
+// *any* index, so compare changed blocks rather than just checking the tail.
+function sameFileMessages(before: Conversation["messages"], after: Conversation["messages"]) {
+  if (before === after) return true;
+  if (!Array.isArray(before) || !Array.isArray(after) || before.length !== after.length) return false;
+  for (let i = 0; i < after.length; i++) {
+    const a = before[i], b = after[i];
+    if (a === b) continue;
+    if (a?.role !== "assistant" || b?.role !== "assistant" || a.createdAt !== b.createdAt ||
+        a.status === "done" || b.status === "done") return false;
+    if (a.blocks === b.blocks) continue;
+    if (!Array.isArray(a.blocks) || !Array.isArray(b.blocks)) return false;
+    for (let j = 0; j < Math.max(a.blocks.length, b.blocks.length); j++) {
+      const oldBlock = a.blocks[j], newBlock = b.blocks[j];
+      if (oldBlock === newBlock) continue;
+      if (oldBlock?.kind === "tool_call" && toolFileEvent(oldBlock, a.createdAt)) return false;
+      if (newBlock?.kind === "tool_call" && toolFileEvent(newBlock, b.createdAt)) return false;
+    }
+  }
+  return true;
+}
+
+export function sameSessionArtifactInputs(before: SessionArtifactInputs, after: SessionArtifactInputs) {
+  const a = before.conversation, b = after.conversation;
+  if (a?.id !== b?.id || a?.createdAt !== b?.createdAt || before.workspacePath !== after.workspacePath ||
+      a?.workspacePath !== b?.workspacePath || a?.historyPages !== b?.historyPages ||
+      before.diffs !== after.diffs) return false;
+  if (!a || !b) return a === b;
+  if (before.artifacts !== after.artifacts) {
+    for (const id in before.artifacts) {
+      if (before.artifacts[id]?.conversationId === a.id && before.artifacts[id] !== after.artifacts[id]) return false;
+    }
+    for (const id in after.artifacts) {
+      if (after.artifacts[id]?.conversationId === a.id && before.artifacts[id] !== after.artifacts[id]) return false;
+    }
+  }
+  if (!sameFileMessages(a.messages, b.messages)) return false;
+  const previous = before.subagentsById, current = after.subagentsById;
+  if (previous === current) return true;
+  for (const id in previous) {
+    const oldSub = previous[id], newSub = current[id];
+    if (oldSub === newSub) continue;
+    // A replaced ancestor can change the root of an entire subtree.
+    if (resolveRootConversationId(id, previous) !== a.id && resolveRootConversationId(id, current) !== a.id) continue;
+    if (!newSub || !oldSub || oldSub.parentConversationId !== newSub.parentConversationId ||
+        oldSub.title !== newSub.title || oldSub.status !== newSub.status ||
+        !sameFileMessages(oldSub.messages, newSub.messages)) return false;
+  }
+  for (const id in current) {
+    if (!previous[id] && resolveRootConversationId(id, current) === a.id) return false;
+  }
+  return true;
+}
+
 /**
  * Collects ALL artifacts ("产物") produced in a session:
  * 1. Explicit in-memory ArtifactDocuments (`artifact_upserted`)
@@ -240,13 +330,7 @@ function scanMessages(messages: AssistantMessage[], events: FileEvent[], sub?: S
  *
  * Results are deduplicated by normalized path, newest first within generated files and references.
  */
-export function collectSessionArtifacts(params: {
-  conversation: Conversation | undefined;
-  diffs: DiffPayload[];
-  subagentsById: Record<string, SubagentViewState>;
-  artifacts: Record<string, ArtifactDocument>;
-  workspacePath?: string;
-}): SessionArtifactItem[] {
+export function collectSessionArtifacts(params: SessionArtifactInputs): SessionArtifactItem[] {
   const { conversation, diffs, subagentsById, artifacts } = params;
   if (!conversation) return [];
 
@@ -346,13 +430,16 @@ export function collectSessionArtifacts(params: {
     });
   }
 
-  // 3. Primary conversation assistant messages (tool calls + output deliverables)
+  // 3. Replay page events in original order, including failures/deletes.
+  // Flattening each page into final paths would lose cross-page deletions.
   const events: FileEvent[] = [];
-  const primary = Array.isArray(conversation.messages) ? conversation.messages : [];
-  scanMessages(
-    primary.filter((m): m is AssistantMessage => m?.role === "assistant"),
-    events
-  );
+  for (const page of conversation.historyPages ?? []) {
+    if (!Array.isArray(page?.files)) continue;
+    for (const event of page.files) {
+      if (typeof event?.rawPath === "string") events.push(event);
+    }
+  }
+  if (Array.isArray(conversation.messages)) scanMessages(conversation.messages, events);
 
   // 4. Merge parent and child operations chronologically. Later writes can
   // recreate a deleted file, and a later deletion wins over a child output.

@@ -65,11 +65,22 @@ export function forkTimeline(
   const copies: Record<string, ArtifactDocument> = {};
   for (const doc of Object.values(documents)) {
     if (doc.conversationId !== source.id) continue;
-    const key = keys.get(doc.id) ?? (doc.id.startsWith(from)
-      ? to + doc.id.slice(from.length)
-      : to + doc.id);
+    // Immutable page messages keep their IDs, while their saved replies
+    // still belong to the new conversation.
+    const replyPrefix = "reply:" + source.id + ":";
+    const key = keys.get(doc.id) ?? (doc.id.startsWith(replyPrefix)
+      ? replyArtifactId(id, doc.id.slice(replyPrefix.length))
+      : doc.id.startsWith(from) ? to + doc.id.slice(from.length) : to + doc.id);
     keys.set(doc.id, key);
     copies[key] = { ...doc, id: key, conversationId: id };
+  }
+  for (const page of branch.historyPages ?? []) {
+    if (page.artifactIds) {
+      for (const [original, current] of Object.entries(page.artifactIds)) {
+        page.artifactIds[original] = keys.get(current) ?? to + current;
+      }
+    }
+    for (const command of page.commands) command.inherited = true;
   }
   for (const msg of messages) {
     if (msg.role !== "assistant") continue;

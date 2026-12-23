@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { button, configure, desktop, send, shortcut, composerStop, untilIdle } from "./helpers.mjs";
 import { tools, withRelay } from "./relay.mjs";
@@ -243,11 +243,13 @@ await withRelay(async ({ url, script, received, request }) => {
     assert.equal(await detail().locator("pre").textContent(), code);
     console.log("PASS full list searches paths and subagent names, filters types and shows code as source");
 
-    // Fail every workspace write in this disposable profile, including the
-    // smaller quota retries. The prior snapshot must remain recoverable.
+    // Fail both the Chromium cache and the atomic disk replacement. The
+    // prior snapshot must remain recoverable until retry succeeds.
     await closePane();
     await finish("存储满时保存", "回复仍然可读");
     const workspaceKey = "zero.workspaceState.v2";
+    const blocked = join(workspace, "..", "Zero", "zero-agent-data", "workspace-state.json");
+    mkdirSync(blocked);
     const previous = await p.evaluate((key) => {
       const original = Storage.prototype.setItem;
       Storage.prototype.setItem = function (name, value) {
@@ -264,6 +266,7 @@ await withRelay(async ({ url, script, received, request }) => {
     await p.getByText(/本地保存失败/).waitFor();
     assert.equal(await p.evaluate((key) => localStorage.getItem(key), workspaceKey), previous);
     await p.evaluate(() => window.restoreLocalSave());
+    rmdirSync(blocked);
     await button(p, "重试保存").click();
     await p.getByText(/本地保存失败/).waitFor({ state: "hidden" });
     ({ page: p } = await restart());

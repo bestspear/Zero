@@ -1,19 +1,16 @@
 import React, { useMemo } from "react";
 import { AlertTriangle, BookmarkPlus, Check, Copy, FileCode2, Folder, Zap } from "lucide-react";
-import { replyArtifactId, responseText, useAppStore, useI18n } from "../../store/useAppStore";
-import type { AssistantMessage, UserMessage } from "../../types/agent";
+import { TRANSLATIONS, type Locale } from "../../i18n/translations";
+import { replyArtifactId, responseText, useAppStore } from "../../store/useAppStore";
+import type { AssistantMessage, ModelRetryState, UserMessage } from "../../types/agent";
 import { AttachmentImageThumb, isImageFilePath } from "../AttachmentThumbnail";
-import { AssistantBlockRenderer } from "../TimelineBlocks";
+import { AssistantBlocks } from "../TimelineBlocks";
 import { InterruptedText, ModelRetryNotice } from "./ModelRetryNotice";
 import { useCopyText } from "../useCopyText";
 
-export const UserTurn: React.FC<{ msg: UserMessage; workspacePath: string }> = React.memo(({ msg, workspacePath }) => {
-  const t = useI18n();
-  const locale = useAppStore((s) => s.locale);
+export const UserTurn: React.FC<{ msg: UserMessage; workspacePath: string; locale: Locale }> = React.memo(({ msg, workspacePath, locale }) => {
+  const t = TRANSLATIONS[locale];
   const isZh = locale === "zh-CN";
-  const openFilePreview = useAppStore((s) => s.openFilePreview);
-  const setSidePaneTab = useAppStore((s) => s.setSidePaneTab);
-  const toggleDir = useAppStore((s) => s.toggleDir);
 
   const { imageAttachments, otherAttachments } = useMemo(() => {
     const imageAttachments: UserMessage["attachments"] = [];
@@ -46,7 +43,7 @@ export const UserTurn: React.FC<{ msg: UserMessage; workspacePath: string }> = R
                 workspacePath={workspacePath}
                 variant="bubble"
                 singleInBubble={imageAttachments.length === 1}
-                onPreview={() => openFilePreview({ path: att.path, workspacePath })}
+                onPreview={() => useAppStore.getState().openFilePreview({ path: att.path, workspacePath })}
               />
             ))}
           </div>
@@ -58,6 +55,7 @@ export const UserTurn: React.FC<{ msg: UserMessage; workspacePath: string }> = R
                 key={att.id}
                 type="button"
                 onClick={() => {
+                  const { setSidePaneTab, toggleDir, openFilePreview } = useAppStore.getState();
                   if (att.kind === "folder") {
                     setSidePaneTab("files");
                     void toggleDir(att.path);
@@ -101,35 +99,22 @@ export const AssistantTurn: React.FC<{
   msg: AssistantMessage;
   conversationId: string;
   conversationRunning: boolean;
-}> = React.memo(({ msg, conversationId, conversationRunning }) => {
-  const t = useI18n();
-
-  const fullText = responseText(msg);
-  const zh = useAppStore((s) => s.locale === "zh-CN");
-  const saveResponse = useAppStore((s) => s.saveResponseArtifact);
-  const openSettingsTab = useAppStore(s => s.openSettingsTab);
-  const saved = useAppStore((s) => Boolean(s.artifacts[replyArtifactId(conversationId, msg.id)]));
-
-  const { copy: handleCopy, copied, failed } = useCopyText(fullText);
-
+  archived: boolean;
+  locale: Locale;
+  workspacePath: string;
+  retry?: ModelRetryState;
+}> = React.memo(({ msg, conversationId, conversationRunning, locale, workspacePath, retry, archived }) => {
+  const t = TRANSLATIONS[locale];
+  const zh = locale === "zh-CN";
   const isMsgActivelyStreaming = conversationRunning && msg.status === "streaming";
-  const retry = useAppStore(s => isMsgActivelyStreaming
-    ? s.conversations.find(c => c.id === conversationId && c.activeRunId === msg.runId)?.liveRetry
-    : undefined);
 
   return (
     <div className="group w-full min-w-0" data-assistant-turn={msg.status}>
       {msg.blocks.length === 0 && isMsgActivelyStreaming && !retry && (
         <div role="status" className="thinking-shimmer w-fit py-1 text-[12.5px]">{t.chat.preparing}</div>
       )}
-      {msg.blocks.map((block) => (
-        <AssistantBlockRenderer
-          key={block.id}
-          block={block}
-          conversationId={conversationId}
-          isRunning={isMsgActivelyStreaming}
-        />
-      ))}
+      <AssistantBlocks archived={archived} blocks={msg.blocks} conversationId={conversationId}
+        isRunning={isMsgActivelyStreaming} locale={locale} workspacePath={workspacePath} />
       {retry && <ModelRetryNotice retry={retry} />}
       {msg.interruptedText && (msg.status === "error" || msg.status === "cancelled") && (
         <InterruptedText text={msg.interruptedText} />
@@ -145,7 +130,7 @@ export const AssistantTurn: React.FC<{
           <div className="min-w-0 [overflow-wrap:anywhere]">
             <span>{msg.errorMessage || t.chat.genericError}</span>
             {msg.modelFailure && (
-              <button type="button" onClick={() => openSettingsTab("providers")}
+              <button type="button" onClick={() => useAppStore.getState().openSettingsTab("providers")}
                 className="ml-2 inline-flex whitespace-nowrap font-medium underline underline-offset-2">
                 {zh ? "检查模型设置" : "Check model settings"}
               </button>
@@ -153,30 +138,47 @@ export const AssistantTurn: React.FC<{
           </div>
         </div>
       )}
-      {msg.status === "done" && fullText.trim() && (
-        <div className="mt-2 flex items-center gap-2 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
-          <button
-            type="button"
-            onClick={handleCopy}
-            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            {copied ? (
-              <Check className="h-3 w-3 text-emerald-400" />
-            ) : (
-              <Copy className="h-3 w-3" />
-            )}
-            <span aria-live="polite">{failed ? t.common.copyFailed : copied ? t.common.copied : t.chat.copyResponse}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => saveResponse(msg.id)}
-            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <BookmarkPlus size={12} />
-            {saved ? (zh ? "查看产物" : "View artifact") : (zh ? "保存为产物" : "Save as artifact")}
-          </button>
-        </div>
-      )}
+      {msg.status === "done" && <ReplyActions msg={msg} conversationId={conversationId} locale={locale} />}
     </div>
   );
 });
+
+// Copy and save are only available after completion. Don't rebuild the entire
+// reply string or reset clipboard effects on each streaming update.
+function ReplyActions({ msg, conversationId, locale }: {
+  msg: AssistantMessage;
+  conversationId: string;
+  locale: Locale;
+}) {
+  const t = TRANSLATIONS[locale];
+  const zh = locale === "zh-CN";
+  const fullText = useMemo(() => responseText(msg), [msg]);
+  const artifactId = replyArtifactId(conversationId, msg.id);
+  const saved = useAppStore((s) => Boolean(s.artifacts[artifactId]));
+  const { copy: handleCopy, copied, failed } = useCopyText(fullText);
+  if (!fullText.trim()) return null;
+  return (
+    <div className="mt-2 flex items-center gap-2 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
+      <button
+        type="button"
+        onClick={handleCopy}
+        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      >
+        {copied ? (
+          <Check className="h-3 w-3 text-emerald-400" />
+        ) : (
+          <Copy className="h-3 w-3" />
+        )}
+        <span aria-live="polite">{failed ? t.common.copyFailed : copied ? t.common.copied : t.chat.copyResponse}</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => useAppStore.getState().saveResponseArtifact(msg.id, msg, conversationId)}
+        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      >
+        <BookmarkPlus size={12} />
+        {saved ? (zh ? "查看产物" : "View artifact") : (zh ? "保存为产物" : "Save as artifact")}
+      </button>
+    </div>
+  );
+}

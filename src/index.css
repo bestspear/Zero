@@ -1,6 +1,17 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Keep completion alerts clear of the inspector and the activity controls. */
+main:has(.activity-lane) .completion-notice {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 216px;
+}
+main:has(.completion-notice) .activity-lane {
+  padding-top: 76px;
+}
+
 :root {
   --chat-min-width: 380px;
   --bg-app: #f7f7f8;

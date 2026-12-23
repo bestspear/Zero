@@ -2,13 +2,16 @@ import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from "
 import { ArrowDown, ArrowRight, Folder, Server } from "lucide-react";
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
 import { HistoryFileChecks, useCurrentSessionFiles } from "../store/useSessionFiles";
-import { timelineMessage } from "./TimelineBlocks";
+import { MessageRow, visibleMessages } from "./timeline/MessageRow";
 import { Composer } from "./Composer";
 import { RightActivityCard } from "./RightActivityCard";
-import { AssistantTurn, UserTurn } from "./timeline/MessageTurns";
-import { buildTurnNavItems, TurnNavigator } from "./TurnNavigator";
+import { HistoryPage } from "./timeline/HistoryPage";
+import { useHistoryWindow } from "./timeline/useHistoryWindow";
+import { buildArchivedTurnNavItems, buildTurnNavItems, TurnNavigator } from "./TurnNavigator";
 
-export const ChatStage: React.FC = () => {
+const MemoActivityCard = React.memo(RightActivityCard);
+
+export const ChatStage = React.memo(function ChatStage() {
   const t = useI18n();
   const sessionFiles = useCurrentSessionFiles();
   const locale = useAppStore((s) => s.locale);
@@ -24,121 +27,122 @@ export const ChatStage: React.FC = () => {
   const messageNodeRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [showJumpDown, setShowJumpDown] = useState(false);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
-
-  // Drop completed plan-only turns, but keep live status, retries,
-  // cancellations and errors even when there are no visible blocks yet.
-  const messages = useMemo(
-    () => (activeConv?.messages ?? [])
-      .map(msg => msg.role === "assistant" ? timelineMessage(msg) : msg)
-      .filter(msg => msg.role === "user" || msg.status !== "done" || msg.blocks.length > 0),
-    [activeConv?.messages]
-  );
-  const isEmpty = messages.length === 0;
-  const isZh = locale === "zh-CN";
-
-  const latestUserMessageId = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === "user") return messages[i].id;
-    }
-    return null;
-  }, [messages]);
-
   const isPinnedToBottomRef = useRef(true);
   const prevScrollTopRef = useRef(0);
-
-  const turns = useMemo(() => buildTurnNavItems(messages, isZh), [messages, isZh]);
+  const liveAnchor = useRef<{ session: string; message: string; inset: number } | null>(null);
+  const isZh = locale === "zh-CN";
+  const messages = useMemo(() => visibleMessages(activeConv?.messages ?? []), [activeConv?.messages]);
+  const isEmpty = !messages.length && !activeConv?.historyPages?.length;
+  const archivedTurns = useMemo(() => buildArchivedTurnNavItems(activeConv?.historyPages ?? [], isZh),
+    [activeConv?.historyPages, isZh]);
+  const liveTurns = useMemo(() => buildTurnNavItems(messages, isZh), [messages, isZh]);
+  const turns = useMemo(() => archivedTurns.concat(liveTurns), [archivedTurns, liveTurns]);
   const turnsRef = useRef(turns);
   turnsRef.current = turns;
+  const latestUserMessageId = liveTurns.at(-1)?.id;
 
   const updateActiveTurnFromScroll = useCallback(() => {
     const el = scrollRef.current;
     const list = turnsRef.current;
-    if (!el || list.length === 0) return;
-    // Near bottom -> highlight latest turn
-    if (el.scrollHeight - el.scrollTop - el.clientHeight < 60) {
-      setActiveTurnId(list[list.length - 1].id);
+    if (!el || !list.length) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 3) {
+      setActiveTurnId(list.at(-1)!.id);
       return;
     }
-    const containerTop = el.getBoundingClientRect().top;
-    const anchorLine = containerTop + Math.min(180, el.clientHeight * 0.3);
-    let currentId = list[0].id;
-    for (const turn of list) {
-      const node = messageNodeRefs.current[turn.anchorMessageId];
-      if (!node) continue;
-      if (node.getBoundingClientRect().top <= anchorLine) {
-        currentId = turn.id;
-      } else {
-        break;
-      }
+    const line = el.getBoundingClientRect().top + 48;
+    // Only mounted question rows have geometry. The complete marker list
+    // remains in transcript order even across unloaded pages and callbacks.
+    const anchors = el.querySelectorAll<HTMLElement>("[data-user-turn]");
+    let low = 0, high = anchors.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (anchors[mid].getBoundingClientRect().top <= line) low = mid + 1;
+      else high = mid;
     }
-    setActiveTurnId(currentId);
+    if (low) {
+      const row = anchors[low - 1];
+      setActiveTurnId(row.dataset.userTurn!);
+      return row;
+    } else if (anchors.length) {
+      const first = list.findIndex(item => item.id === anchors[0].dataset.userTurn);
+      setActiveTurnId(list[Math.max(0, first - 1)].id);
+    }
   }, []);
 
-  const jumpToTurn = useCallback((anchorMessageId: string) => {
-    const node = messageNodeRefs.current[anchorMessageId];
-    if (!node) return;
-    // Explicitly unpin from bottom so live streaming doesn't yank user back down
+  const history = useHistoryWindow(activeConversationId, activeConv?.historyPages, scrollRef, messageNodeRefs,
+    isPinnedToBottomRef, prevScrollTopRef, updateActiveTurnFromScroll);
+  const { start, end, refs, sync, locate, cancel } = history;
+  const jumpToTurn = useCallback((messageId: string) => {
+    liveAnchor.current = null;
     isPinnedToBottomRef.current = false;
-    setActiveTurnId(anchorMessageId);
-    node.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, []);
+    cancel();
+    if (!locate(messageId)) {
+      messageNodeRefs.current[messageId]?.scrollIntoView({ block: "start" });
+    }
+    setActiveTurnId(messageId);
+  }, [cancel, locate]);
 
-  const hasConfiguredModel = Boolean(resolveConversationModel(activeConv, agentConfig));
-
-  // Pin once on navigation or a real send. Queuing a draft doesn't change
-  // the latest user message, and must not override a reader's position.
-  useLayoutEffect(() => {
+  const hasConfiguredModel = isEmpty && Boolean(resolveConversationModel(activeConv, agentConfig));
+  const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
+    liveAnchor.current = null;
     isPinnedToBottomRef.current = true;
+    cancel();
     setShowJumpDown(false);
     if (!el) return;
     el.scrollTop = el.scrollHeight;
     prevScrollTopRef.current = el.scrollTop;
     setActiveTurnId(turnsRef.current.at(-1)?.id ?? null);
-  }, [activeConversationId, latestUserMessageId, isEmpty]);
+  }, [cancel]);
+
+  // A new user submission can follow the live stream. Index repairs, page
+  // loads and background completions must never force a reader to the end.
+  useLayoutEffect(scrollToBottom, [scrollToBottom, activeConversationId, latestUserMessageId, isEmpty]);
+
+  // While the reader is in the live tail, a background write may relocate
+  // that very turn to disk. Follow its stable ID through the transition.
+  useLayoutEffect(() => {
+    const anchor = liveAnchor.current;
+    const el = scrollRef.current;
+    if (!anchor || anchor.session !== activeConversationId || isPinnedToBottomRef.current || !el) return;
+    const node = messageNodeRefs.current[anchor.message];
+    if (!node) {
+      locate(anchor.message, anchor.inset);
+    } else {
+      el.scrollTop += node.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.inset;
+      prevScrollTopRef.current = el.scrollTop;
+    }
+  }, [activeConversationId, locate]);
 
   const syncScroll = useCallback((resized: boolean) => {
     const el = scrollRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.clientHeight - el.scrollTop;
     const movement = el.scrollTop - prevScrollTopRef.current;
-    // ResizeObserver may run before the scroll event for a thumb drag
-    // or PageUp. Check the actual position before moving the viewport.
-    if (distance <= 2) {
-      isPinnedToBottomRef.current = true;
-    } else if (movement < -2) {
-      isPinnedToBottomRef.current = false;
-    } else if (movement > 0 && distance < 24) {
-      isPinnedToBottomRef.current = true;
-    }
+    if (movement < -2) isPinnedToBottomRef.current = false;
+    else if (distance <= 2 || (movement > 0 && distance < 24)) isPinnedToBottomRef.current = true;
     if (resized && isPinnedToBottomRef.current) el.scrollTop = el.scrollHeight;
     prevScrollTopRef.current = el.scrollTop;
-    setShowJumpDown(el.scrollHeight - el.scrollTop - el.clientHeight > 180);
-    updateActiveTurnFromScroll();
-  }, [updateActiveTurnFromScroll]);
+    sync();
+    setShowJumpDown(el.scrollHeight - el.clientHeight - el.scrollTop > 96);
+    const row = updateActiveTurnFromScroll();
+    if (!resized) {
+      liveAnchor.current = row && !row.dataset.historyPage && !isPinnedToBottomRef.current
+        ? { session: activeConversationId, message: row.dataset.userTurn!,
+            inset: row.getBoundingClientRect().top - el.getBoundingClientRect().top }
+        : null;
+    }
+  }, [sync, updateActiveTurnFromScroll, activeConversationId]);
 
-  // Follow actual size changes in both the viewport (queue, goals, editor)
-  // and the content (streaming text, collapsed reasoning, loaded images).
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    syncScroll(true);
     const resize = new ResizeObserver(() => syncScroll(true));
     resize.observe(el);
     if (el.firstElementChild) resize.observe(el.firstElementChild);
     return () => resize.disconnect();
   }, [isEmpty, syncScroll]);
-
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (e.deltaY < 0 && e.currentTarget.scrollTop > 0) isPinnedToBottomRef.current = false;
-  };
-
-  const scrollToBottom = () => {
-    const el = scrollRef.current;
-    if (!el) return;
-    isPinnedToBottomRef.current = true;
-    setShowJumpDown(false);
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  };
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--bg-surface)]">
@@ -189,39 +193,43 @@ export const ChatStage: React.FC = () => {
           <div
             ref={scrollRef}
             role="region"
+            data-history-pages={end - start}
+            data-history-live={end === refs.length}
+            data-history-total={refs.length}
             aria-label={isZh ? "对话记录" : "Conversation history"}
             onScroll={() => syncScroll(false)}
-            onWheel={handleWheel}
+            onWheel={e => {
+              cancel();
+              if (e.deltaY < 0) isPinnedToBottomRef.current = false;
+            }}
+            style={{ overflowAnchor: "none" }}
             className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-6 py-6 sm:px-8"
           >
             <div
               className="mx-auto w-full min-w-0 max-w-[760px]"
             >
               <HistoryFileChecks.Provider value={sessionFiles.history}>
-                {messages.map((msg) => (
-                  <div
-                    key={msg.id}
-                    ref={(el) => {
-                      if (el) messageNodeRefs.current[msg.id] = el;
-                      else delete messageNodeRefs.current[msg.id];
-                    }}
-                    className={`min-w-0 scroll-mt-4 last:mb-0 ${
-                      msg.role === "user"
-                        ? density === "compact" ? "mb-1" : "mb-2"
-                        : density === "compact" ? "mb-4" : "mb-6"
-                    }`}
-                  >
-                    {msg.role === "user" ? (
-                      <UserTurn msg={msg} workspacePath={activeConv?.workspacePath || workspace.path} />
-                    ) : (
-                      <AssistantTurn
-                        msg={msg}
-                        conversationId={activeConversationId}
-                        conversationRunning={activeConv?.status === "running"}
-                      />
-                    )}
+                {refs.length > 0 && (
+                  <div ref={history.archive} className="relative overflow-clip" style={{ height: history.extent }}>
+                    <div ref={history.layer} data-first-page={start} data-end-page={end} className="absolute inset-x-0 top-0">
+                      {refs.slice(start, end).map((page, i) => (
+                        <HistoryPage key={activeConversationId + ":" + page.key} page={page} index={start + i}
+                          nodes={messageNodeRefs} compact={density === "compact"} measure={history.measure}
+                          conversationId={activeConversationId} workspacePath={activeConv?.workspacePath || workspace.path}
+                          locale={locale} />
+                      ))}
+                    </div>
                   </div>
-                ))}
+                )}
+                {messages.map((msg) => {
+                  const running = msg.role === "assistant" && msg.status === "streaming" && activeConv?.status === "running";
+                  return (
+                    <MessageRow key={msg.id} msg={msg} nodes={messageNodeRefs} compact={density === "compact"}
+                      workspacePath={activeConv?.workspacePath || workspace.path} locale={locale}
+                      conversationId={activeConversationId} running={running}
+                      retry={running && activeConv.activeRunId === msg.runId ? activeConv.liveRetry : undefined} />
+                  );
+                })}
               </HistoryFileChecks.Provider>
               <div className="h-4" />
             </div>
@@ -230,6 +238,7 @@ export const ChatStage: React.FC = () => {
           {showJumpDown && (
             <button
               type="button"
+              data-history-latest
               onClick={scrollToBottom}
               className="absolute right-1/2 bottom-3 z-20 translate-x-1/2 rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-2 text-[var(--text-secondary)] shadow-md transition hover:text-[var(--text-primary)]"
               title={t.chat.jumpToLatest}
@@ -245,7 +254,7 @@ export const ChatStage: React.FC = () => {
       </div>
 
       {/* Dedicated Right Lane for Activity Card (Commands · Subagents · Changes) */}
-      <RightActivityCard sessionFiles={sessionFiles} />
+      <MemoActivityCard sessionFiles={sessionFiles} />
     </div>
   );
-};
+});

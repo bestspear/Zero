@@ -1,4 +1,5 @@
-import React, { useMemo } from "react";
+import { useShallow } from "zustand/react/shallow";
+import React from "react";
 import {
   Folder,
   Loader2,
@@ -9,7 +10,7 @@ import {
   Plus,
 } from "lucide-react";
 import { isMacDesktop } from "../services/desktopBridge";
-import { backgroundActivity } from "../store/conversationActivity";
+import { activeSessionInfo, selectBackgroundActivity } from "../store/sessionSelectors";
 import { useAppStore, useI18n } from "../store/useAppStore";
 import { SessionDashboard } from "./SessionDashboard";
 
@@ -23,14 +24,11 @@ export const TopBar: React.FC = () => {
   const createConversation = useAppStore((s) => s.createConversation);
   const locale = useAppStore((s) => s.locale);
   const workspace = useAppStore((s) => s.workspace);
-  const conversations = useAppStore((s) => s.conversations);
+  const activeConv = useAppStore(useShallow(activeSessionInfo));
   const activeConversationId = useAppStore((s) => s.activeConversationId);
-  const runningTasks = useAppStore((s) => s.runningTasks);
-  const subagents = useAppStore((s) => s.subagentsById);
   const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
 
-  const activeConv = conversations.find((c) => c.id === activeConversationId);
-  const activity = useMemo(() => backgroundActivity(runningTasks, subagents), [runningTasks, subagents]);
+  const activity = useAppStore(selectBackgroundActivity);
   const waitingSubagentId = activity.waitingApproval.get(activeConversationId);
   const primaryWaiting = activeConv?.status === "waiting_approval";
   const hasActivity = activeConv && (activeConv.status !== "idle" || activity.running.has(activeConv.id));
@@ -39,6 +37,10 @@ export const TopBar: React.FC = () => {
     const sessionId = primaryWaiting ? activeConversationId : waitingSubagentId;
     if (!sessionId) return;
     if (!primaryWaiting) openSubagentInSidePane(sessionId);
+    else if (document.querySelector('[data-history-live="false"]')) {
+      // The window may contain only older pages. Mount the live approval first.
+      document.querySelector<HTMLButtonElement>("[data-history-latest]")?.click();
+    }
     requestAnimationFrame(() => {
       document.querySelector(`[data-pending-approval="${CSS.escape(sessionId)}"]`)
         ?.scrollIntoView({ block: "center" });

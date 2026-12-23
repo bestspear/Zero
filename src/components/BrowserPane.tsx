@@ -1,3 +1,5 @@
+import { activeSessionInfo } from "../store/sessionSelectors";
+import { useShallow } from "zustand/react/shallow";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -71,9 +73,7 @@ export const BrowserPane: React.FC<{ fullView?: boolean }> = ({ fullView = false
   const addProjectModalOpen = useAppStore((s) => s.addProjectModalOpen);
   const filePreviewOpen = useAppStore((s) => Boolean(s.filePreviewTarget));
   const isResizingLayout = useAppStore((s) => s.isResizingLayout);
-  const conversations = useAppStore((s) => s.conversations);
-  const activeConversationId = useAppStore((s) => s.activeConversationId);
-  const activeConv = conversations.find((c) => c.id === activeConversationId);
+  const activeConv = useAppStore(useShallow(activeSessionInfo));
 
   const browserState = useAppStore((s) => s.browserState);
   const browserSessionInfo = useAppStore((s) => s.browserSessionInfo);

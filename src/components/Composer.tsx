@@ -1,3 +1,4 @@
+import { useShallow } from "zustand/react/shallow";
 import { compactionPercent, computeCompactionTriggerTokens, formatContextTokens } from "../../shared/compaction";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -25,7 +26,7 @@ import {
 } from "../services/desktopBridge";
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
 import type { AgentMode, FileEntry, ThinkingEffort } from "../types/agent";
-import { backgroundActivity } from "../store/conversationActivity";
+import { activeSessionInfo, selectBackgroundActivity } from "../store/sessionSelectors";
 import { composerFor } from "../store/conversationInput";
 import {
   AttachmentImageThumb,
@@ -44,7 +45,7 @@ const MODE_ICONS: Record<AgentMode, React.FC<{ className?: string }>> = {
 
 const MODEL_CTX_PRESETS = [100_000, 200_000, 400_000, 512_000, 1_000_000] as const;
 
-export const Composer: React.FC = () => {
+export const Composer = React.memo(function Composer() {
   const t = useI18n();
   const locale = useAppStore((s) => s.locale);
   const { text: composerDraft, attachments, mode: agentMode } = useAppStore(composerFor);
@@ -76,19 +77,13 @@ export const Composer: React.FC = () => {
   const pendingInterjectionsByConversation = useAppStore(
     (s) => s.pendingInterjectionsByConversation
   );
-  const conversations = useAppStore((s) => s.conversations);
+  const activeConv = useAppStore(useShallow(activeSessionInfo));
   const activeConversationId = useAppStore((s) => s.activeConversationId);
-  const runningTasks = useAppStore((s) => s.runningTasks);
-  const subagents = useAppStore((s) => s.subagentsById);
 
-  const activeConv = conversations.find((c) => c.id === activeConversationId);
   const isActivelyRunning = activeConv?.status === "running";
   const isBusy =
     isActivelyRunning || activeConv?.status === "waiting_approval";
-  const hasBackgroundWork = useMemo(
-    () => backgroundActivity(runningTasks, subagents).running.has(activeConversationId),
-    [runningTasks, subagents, activeConversationId]
-  );
+  const hasBackgroundWork = useAppStore(s => selectBackgroundActivity(s).running.has(s.activeConversationId));
   const queuedItems = activeConversationId
     ? queuedMessagesByConversation[activeConversationId] ?? []
     : [];
@@ -214,13 +209,6 @@ export const Composer: React.FC = () => {
         c.cmd.toLowerCase().includes(slashMatch[0].toLowerCase())
       )
     : [];
-
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
-  }, [composerDraft]);
 
   useEffect(() => {
     setMentionIndex(0);
@@ -381,7 +369,7 @@ export const Composer: React.FC = () => {
     setSlashIndex(0);
     isComposingRef.current = false;
     lastCompositionEndAtRef.current = 0;
-    if (!activeConv?.messages.length && !settingsOpen && !commandPaletteOpen && !addProjectModalOpen && !filePreviewTarget)
+    if (!activeConv?.hasMessages && !settingsOpen && !commandPaletteOpen && !addProjectModalOpen && !filePreviewTarget)
       textareaRef.current?.focus({ preventScroll: true });
   }, [activeConversationId]);
 
@@ -855,7 +843,7 @@ export const Composer: React.FC = () => {
                 ? isZh ? "输入与图片相关的问题，或直接发送图片…" : "Ask about these images or send them as they are…"
                 : t.composer.placeholder
           }
-          className="max-h-[min(200px,20vh)] w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+          className="field-sizing-content min-h-[44px] max-h-[min(200px,20vh)] w-full resize-none bg-transparent px-4 pt-3 pb-2 text-[13.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
         />
 
         <div
@@ -1461,4 +1449,4 @@ export const Composer: React.FC = () => {
       </div>
     </div>
   );
-};
+});

@@ -40,6 +40,14 @@ export interface ZeroDesktopAPI {
   platform: string;
   setLocale?: (locale: "zh-CN" | "en-US") => void;
   workspace: {
+    /** Profile-scoped UI history. No caller-supplied paths. */
+    readSnapshot?: () => { data: string | null; error?: string };
+    commitSnapshot?: (data: string) => string | null;
+    saveSnapshot?: (data: string) => Promise<string | null>;
+    writeHistoryPage?: (data: string) => Promise<string>;
+    readHistoryPage?: (key: string) => Promise<string>;
+    pruneHistoryPages?: (retained: string[]) => Promise<void>;
+    recoverToolOutput?: (conversationId: string, blockId: string, toolName: string, truncated: string) => Promise<string | null>;
     getDroppedFilePath?: (file: File) => string;
     getDefault: () => Promise<WorkspaceInfo>;
     resolveFolder: (folder: string) => Promise<WorkspaceInfo>;
@@ -220,6 +228,8 @@ export interface ZeroDesktopAPI {
   };
   shell: {
     openExternal: (url: string) => Promise<void>;
+    notifyTaskCompletion?: (conversationId: string, zh: boolean) => Promise<boolean>;
+    onTaskCompletionClick?: (listener: (conversationId: string) => void) => () => void;
     openPath?: (
       root: string,
       targetPath: string

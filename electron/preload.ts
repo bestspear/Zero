@@ -6,6 +6,7 @@ import {
   MCP_CHANGED_CHANNEL,
   RESUMABLE_CHANGED_CHANNEL,
   SKILLS_CHANGED_CHANNEL,
+  TASK_COMPLETION_CLICK_CHANNEL,
   TASKS_CHANGED_CHANNEL,
   USAGE_CHANGED_CHANNEL,
 } from "../shared/desktopEvents";
@@ -36,7 +37,12 @@ const desktopApi: Desktop = {
   platform: process.platform,
   setLocale: locale => ipcRenderer.send("app:setLocale", locale),
   workspace: {
+    // Initial hydration and explicit checkpoints must finish before returning.
+    // Ordinary saves use invoke so large histories don't block typing.
+    readSnapshot: () => ipcRenderer.sendSync("workspace:readSnapshot"),
+    commitSnapshot: data => ipcRenderer.sendSync("workspace:commitSnapshot", data),
     ...requests("workspace", [
+      "saveSnapshot", "writeHistoryPage", "readHistoryPage", "pruneHistoryPages", "recoverToolOutput",
       "getDefault", "resolveFolder", "confirmRemoval", "pickFolder", "pickFiles", "listDir",
       "readFile", "checkFiles", "findByName", "findHistoryFiles", "previewFile", "savePastedImage", "searchFiles",
     ]),
@@ -78,7 +84,10 @@ const desktopApi: Desktop = {
     executeTool: (name, args) => ipcRenderer.invoke("browser:executeTool", name, args ?? {}),
     onStateChange: listener => subscribe(BROWSER_STATE_CHANNEL, listener),
   },
-  shell: requests("shell", ["openExternal", "openPath", "showItemInFolder"]),
+  shell: {
+    ...requests("shell", ["openExternal", "openPath", "showItemInFolder", "notifyTaskCompletion"]),
+    onTaskCompletionClick: listener => subscribe(TASK_COMPLETION_CLICK_CHANNEL, listener),
+  },
 };
 
 contextBridge.exposeInMainWorld("zeroDesktop", desktopApi);

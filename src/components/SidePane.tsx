@@ -33,6 +33,7 @@ import { parseFilePathRef } from "../utils/filePathDetector";
 import { formatSubagentDuration, formatTaskDuration } from "../utils/taskDuration";
 import { usePreviewSearch } from "../store/usePreviewSearch";
 import { browserBridge } from "../services/desktopBridge";
+import { CommandOutput } from "./timeline/ArchivedDetail";
 import {
   commandHistory,
   conversationCommands,
@@ -745,7 +746,7 @@ const CommandsTab: React.FC = () => {
   const locale = useAppStore((s) => s.locale);
   const isZh = locale === "zh-CN";
   const activeConversationId = useAppStore((s) => s.activeConversationId);
-  const conversations = useAppStore((s) => s.conversations);
+  const conversation = useAppStore(s => s.conversations.find(c => c.id === s.activeConversationId));
   const runningTasks = useAppStore((s) => s.runningTasks);
   const subagentsById = useAppStore((s) => s.subagentsById);
   const activeCommandTaskId = useAppStore((s) => s.activeCommandTaskId);
@@ -779,9 +780,8 @@ const CommandsTab: React.FC = () => {
   }, [activeCommands.length, refreshRunningTasks]);
 
   const recentCommandBlocks = useMemo(() => {
-    const conv = conversations.find((c) => c.id === activeConversationId);
-    return commandHistory(conv, activeCommands).slice(0, 30);
-  }, [conversations, activeConversationId, activeCommands]);
+    return commandHistory(conversation, activeCommands).slice(0, 30);
+  }, [conversation, activeCommands]);
 
   const live = selectedTask?.liveState ?? {};
   const stdoutTail = typeof live.stdoutTail === "string" ? live.stdoutTail : "";
@@ -987,7 +987,7 @@ const CommandsTab: React.FC = () => {
                     {open && (
                       <div className="space-y-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-app)] p-2.5">
                         <pre className="max-h-44 overflow-auto font-mono text-[11px] whitespace-pre-wrap break-words text-[var(--text-secondary)]">
-                          {blk.output || JSON.stringify(blk.input, null, 2)}
+                          <CommandOutput conversation={conversation} block={blk} zh={isZh} />
                         </pre>
                       </div>
                     )}
@@ -1227,7 +1227,7 @@ const LauncherTabView: React.FC = () => {
   const locale = useAppStore((s) => s.locale);
   const isZh = locale === "zh-CN";
   const activeConversationId = useAppStore((s) => s.activeConversationId);
-  const conversations = useAppStore((s) => s.conversations);
+  const conversation = useAppStore(s => s.conversations.find(c => c.id === s.activeConversationId));
   const openSidePaneModule = useAppStore((s) => s.openSidePaneModule);
   const openSubagentInSidePane = useAppStore((s) => s.openSubagentInSidePane);
   const openCommandInSidePane = useAppStore((s) => s.openCommandInSidePane);
@@ -1267,9 +1267,8 @@ const LauncherTabView: React.FC = () => {
   );
 
   const recentCommandBlocks = useMemo(() => {
-    const conv = conversations.find((c) => c.id === activeConversationId);
-    return commandHistory(conv, activeCommands);
-  }, [conversations, activeConversationId, activeCommands]);
+    return commandHistory(conversation, activeCommands);
+  }, [conversation, activeCommands]);
 
   const hasLive = activeCommands.length > 0 || convSubagents.some((s) => s.status === "running");
 

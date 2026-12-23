@@ -1,9 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { getFileCategory } from "../utils/filePathDetector";
-import type { FileCheck } from "../types/agent";
+import type { Conversation, FileCheck } from "../types/agent";
 import {
   collectSessionArtifacts,
   normalizeArtifactPath,
+  sameSessionArtifactInputs,
+  sessionAttachments,
+  type SessionArtifactInputs,
   type SessionArtifactItem,
 } from "./sessionArtifacts";
 import { useAppStore } from "./useAppStore";
@@ -68,65 +71,88 @@ export function fileIssueLabel(reason: FileCheck["status"], zh: boolean) {
   }
 }
 
+function collectCandidates(inputs: SessionArtifactInputs, includeAttachments: boolean) {
+  const { conversation } = inputs;
+  if (!conversation) return [];
+  const items: SessionFile[] = collectSessionArtifacts(inputs);
+  if (includeAttachments) {
+    const seen = new Map(items.map((item) => [item.filePath, item]));
+    for (const att of sessionAttachments(conversation.messages ?? [], conversation.historyPages)) {
+      const known = seen.get(att.path);
+      if (known) {
+        known.inferredNameOnly = false;
+        known.attachment = true;
+        continue;
+      }
+      const item: SessionFile = {
+        id: "attachment:" + att.path,
+        filePath: att.path,
+        name: att.name || att.path,
+        attachment: true,
+        source: "output",
+        updatedAt: att.createdAt ?? conversation.createdAt,
+        category: getFileCategory(att.path.split(".").pop() || ""),
+      };
+      seen.set(att.path, item);
+      items.push(item);
+    }
+  }
+  return items;
+}
+
+const emptyDiffs: SessionArtifactInputs["diffs"] = [];
+
+// Cache per mounted selector. Streaming updates in any session should not
+// reparse the history, sort all paths or wake every consumer of the provider.
+export function createSessionFileSelector(includeAttachments = false) {
+  let previous: SessionArtifactInputs | undefined;
+  let selection: {
+    candidates: SessionFile[];
+    conversationId: string;
+    root: string;
+    status?: Conversation["status"];
+  } | undefined;
+  return (state: ReturnType<typeof useAppStore.getState>) => {
+    const conversationId = state.activeConversationId;
+    const conversation = state.conversations.find((c) => c.id === conversationId);
+    const root = conversation?.workspacePath || state.workspace.path;
+    const inputs = {
+      conversation,
+      workspacePath: root,
+      diffs: state.diffsByConversation[conversationId] ?? emptyDiffs,
+      artifacts: state.artifacts,
+      subagentsById: state.subagentsById,
+    };
+    if (!selection || !previous || selection.conversationId !== conversationId || !sameSessionArtifactInputs(previous, inputs)) {
+      selection = { candidates: collectCandidates(inputs, includeAttachments), conversationId, root, status: conversation?.status };
+    } else if (selection.status !== conversation?.status) {
+      selection = { ...selection, status: conversation?.status };
+    }
+    previous = inputs;
+    return selection;
+  };
+}
+
 // Never turn a path from prose into an existing deliverable until the main
 // process has checked it using the same policy as the preview reader.
 export function useSessionFiles(includeAttachments = false) {
-  const conversation = useAppStore((s) => s.conversations.find((c) => c.id === s.activeConversationId));
-  const workspace = useAppStore((s) => s.workspace.path);
-  const root = conversation?.workspacePath || workspace;
-  const diffs = useAppStore((s) => s.diffsByConversation[s.activeConversationId]);
-  const artifacts = useAppStore((s) => s.artifacts);
-  const subagentsById = useAppStore((s) => s.subagentsById);
+  const selector = useMemo(() => createSessionFileSelector(includeAttachments), [includeAttachments]);
+  const { candidates, conversationId, root, status } = useAppStore(selector);
   const fullAccess = useAppStore((s) => s.agentConfig?.fullAccess);
   const zh = useAppStore((s) => s.locale === "zh-CN");
   const [sequence, setSequence] = useState(0);
   const refresh = useCallback(() => setSequence((n) => n + 1), []);
-  const candidates = useMemo(() => {
-    if (!conversation) return [];
-    const items: SessionFile[] = collectSessionArtifacts({
-      conversation,
-      diffs: diffs ?? [],
-      subagentsById,
-      artifacts,
-      workspacePath: root,
-    });
-    if (includeAttachments) {
-      const seen = new Map(items.map((item) => [item.filePath, item]));
-      for (const message of [...(conversation.messages ?? [])].reverse()) {
-        if (message.role !== "user") continue;
-        for (const att of message.attachments ?? []) {
-          if (att.kind === "folder" || !att.path) continue;
-          const known = seen.get(att.path);
-          if (known) {
-            known.inferredNameOnly = false;
-            known.attachment = true;
-            continue;
-          }
-          const item: SessionFile = {
-            id: "attachment:" + att.path,
-            filePath: att.path,
-            name: att.name || att.path,
-            attachment: true,
-            source: "output",
-            updatedAt: message.createdAt,
-            category: getFileCategory(att.path.split(".").pop() || ""),
-          };
-          seen.set(att.path, item);
-          items.push(item);
-        }
-      }
-    }
-    return items;
-  }, [conversation, diffs, subagentsById, artifacts, root, includeAttachments]);
-
   // A new token changes the conversation object on every update. Only check
   // the filesystem if the candidate paths, access, or run state changed.
-  const pathsKey = JSON.stringify(candidates.flatMap(item =>
-    item.filePath ? [[item.filePath, item.source === "output" && !item.attachment && !item.exactPathOnly]] : []));
-  const docsKey = JSON.stringify(candidates.flatMap(item =>
-    item.artifactId ? [{ name: item.name, artifactId: item.artifactId }] : []));
-  const scope = JSON.stringify([root, conversation?.id, fullAccess]);
-  const request = JSON.stringify([scope, pathsKey, docsKey, sequence, conversation?.status]);
+  const { pathsKey, docsKey } = useMemo(() => ({
+    pathsKey: JSON.stringify(candidates.flatMap(item =>
+      item.filePath ? [[item.filePath, item.source === "output" && !item.attachment && !item.exactPathOnly]] : [])),
+    docsKey: JSON.stringify(candidates.flatMap(item =>
+      item.artifactId ? [{ name: item.name, artifactId: item.artifactId }] : [])),
+  }), [candidates]);
+  const scope = JSON.stringify([root, conversationId, fullAccess]);
+  const request = useMemo(() => JSON.stringify([scope, pathsKey, docsKey, sequence, status]),
+    [scope, pathsKey, docsKey, sequence, status]);
   const [result, setResult] = useState<{ scope: string; request: string; files: Map<string, HistoryFile> }>();
   // A click just after restoring a chat can arrive before the debounced batch.
   // Share that work with the click instead of trying only the workspace root.
@@ -187,28 +213,30 @@ export function useSessionFiles(includeAttachments = false) {
       return file;
     },
   }), [root, files, zh, lookup]);
-  const ready: SessionFile[] = [];
-  const unavailable: UnavailableFile[] = [];
-  const seen = new Set<string>();
-  for (const item of candidates) {
-    if (!item.filePath) {
-      ready.push(item);
-      continue;
+  return useMemo(() => {
+    const ready: SessionFile[] = [];
+    const unavailable: UnavailableFile[] = [];
+    const seen = new Set<string>();
+    for (const item of candidates) {
+      if (!item.filePath) {
+        ready.push(item);
+        continue;
+      }
+      const check = files?.get(item.filePath);
+      if (!check && checking) continue;
+      if (check?.status !== "ready") {
+        if (check?.status === "missing" && item.inferredNameOnly && !check.choices) continue;
+        unavailable.push({ ...item, reason: check?.status ?? "error", matchingPaths: check?.choices });
+        continue;
+      }
+      if (check.artifactId) continue; // The session document has its own row.
+      const key = check.absolutePath || item.filePath;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      ready.push(check.resolvedPath ? { ...item, filePath: check.resolvedPath } : item);
     }
-    const check = files?.get(item.filePath);
-    if (!check && checking) continue;
-    if (check?.status !== "ready") {
-      if (check?.status === "missing" && item.inferredNameOnly && !check.choices) continue;
-      unavailable.push({ ...item, reason: check?.status ?? "error", matchingPaths: check?.choices });
-      continue;
-    }
-    if (check.artifactId) continue; // The session document has its own row.
-    const key = check.absolutePath || item.filePath;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    ready.push(check.resolvedPath ? { ...item, filePath: check.resolvedPath } : item);
-  }
-  return { root, ready, unavailable, checking, refresh: refreshSessionFiles, history };
+    return { root, ready, unavailable, checking, refresh: refreshSessionFiles, history };
+  }, [root, candidates, files, checking, history]);
 }
 
 // The card, artifact detail, launcher and toolbar must agree on availability

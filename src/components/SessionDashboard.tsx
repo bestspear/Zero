@@ -7,7 +7,7 @@ import { formatBytesCompact, formatUsageCost } from "../utils/usageFormatting";
 
 type OpenMode = "hover" | "keyboard" | "pinned" | null;
 interface Props {
-  conversation: Conversation;
+  conversation: Pick<Conversation, "id" | "status" | "liveRetry" | "loopRound" | "modelId" | "providerId"> & { hasMessages: boolean };
   background: Conversation["status"];
 }
 
@@ -30,7 +30,7 @@ export function SessionDashboard({ conversation, background }: Props) {
   const leaveTimer = useRef<number | undefined>(undefined);
   const panelId = useId();
   const label = zh ? "会话仪表盘" : "Session dashboard";
-  const needsContext = !hasContext && conversation.status === "idle" && Boolean(conversation.messages?.length);
+  const needsContext = !hasContext && conversation.status === "idle" && conversation.hasMessages;
   const open = mode !== null;
   const pinned = mode === "pinned";
 
@@ -158,7 +158,7 @@ function SessionMetrics({ conversation }: Pick<Props, "conversation">) {
   // Empty chats have a configured window but no prompt measurement yet.
   const capacity = context?.contextWindowTokens ??
     resolveConversationModel(conversation, config)?.effectiveContextWindowTokens ?? config?.contextWindowTokens;
-  const used = context?.totalTokens ?? (conversation.messages?.length ? undefined : 0);
+  const used = context?.totalTokens ?? (conversation.hasMessages ? undefined : 0);
   const percent = capacity && used !== undefined ? used * 100 / capacity : undefined;
   const threshold = context?.compactionThreshold ?? config?.compactionThreshold;
   const limit = context?.compactionTriggerTokens ??
