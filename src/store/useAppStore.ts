@@ -1605,6 +1605,7 @@ interface AppState {
   cancelPendingInterjection: (conversationId: string, interjectionId: string) => Promise<void>;
   editPendingInterjection: (conversationId: string, interjectionId: string) => Promise<void>;
   removeQueuedPrompt: (conversationId: string, queuedId: string) => void;
+  moveQueuedPrompt: (conversationId: string, queuedId: string, targetId: string) => void;
   editQueuedPrompt: (conversationId: string, queuedId: string) => void;
   dispatchNextQueuedPrompt: (conversationId: string) => Promise<void>;
   cancelActiveRun: () => Promise<void>;
@@ -3456,6 +3457,23 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
+  moveQueuedPrompt: (conversationId, queuedId, targetId) => {
+    set((state) => {
+      const queue = state.queuedMessagesByConversation[conversationId];
+      if (!queue || queuedId === targetId) return state;
+      // A run may finish and consume an item while the pointer is down.
+      const from = queue.findIndex(item => item.id === queuedId);
+      const to = queue.findIndex(item => item.id === targetId);
+      if (from < 0 || to < 0) return state;
+      const reordered = queue.slice();
+      reordered.splice(from, 1);
+      reordered.splice(to, 0, queue[from]);
+      return {
+        queuedMessagesByConversation: { ...state.queuedMessagesByConversation, [conversationId]: reordered },
+      };
+    });
+  },
+
   removeQueuedPrompt: (conversationId, queuedId) => {
     set((s) => ({
       queuedMessagesByConversation: {
@@ -3488,8 +3506,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     const switching = pendingModelUpdates.get(conversationId);
     if (switching) {
       const before = get().queuedMessagesByConversation[conversationId];
-      if (!(await switching) || pendingModelUpdates.has(conversationId) ||
-          get().queuedMessagesByConversation[conversationId] !== before) return;
+      if (!(await switching) || pendingModelUpdates.has(conversationId)) return;
+      const after = get().queuedMessagesByConversation[conversationId];
+      // Reordering keeps the same entries. Editing, pausing or removing them
+      // must still invalidate a deferred send.
+      if (after !== before) {
+        const entries = new Set(before);
+        if (!after || after.length !== entries.size || !after.every(item => entries.has(item))) return;
+      }
     }
     const state = get();
     const conv = state.conversations.find((c) => c.id === conversationId);

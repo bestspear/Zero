@@ -8,8 +8,9 @@ import {
   Compass,
   Cpu,
   FileCode2,
+  GripVertical,
   ImagePlus,
-  ListOrdered,
+  List,
   Pencil,
   Play,
   Plus,
@@ -35,6 +36,7 @@ import {
 } from "./AttachmentThumbnail";
 import { isImageAttachment, readAttachmentPaste } from "./imageInput";
 import { useImageInput } from "./useImageInput";
+import { useQueueReorder } from "./useQueueReorder";
 import { PinnedGoalDock } from "./PinnedGoalDock";
 
 const MODE_ICONS: Record<AgentMode, React.FC<{ className?: string }>> = {
@@ -73,10 +75,6 @@ export const Composer = React.memo(function Composer() {
   const cancelActiveRun = useAppStore((s) => s.cancelActiveRun);
   const resumeActiveSession = useAppStore((s) => s.resumeActiveSession);
   const resumableSessions = useAppStore((s) => s.resumableSessions);
-  const queuedMessagesByConversation = useAppStore((s) => s.queuedMessagesByConversation);
-  const pendingInterjectionsByConversation = useAppStore(
-    (s) => s.pendingInterjectionsByConversation
-  );
   const activeConv = useAppStore(useShallow(activeSessionInfo));
   const activeConversationId = useAppStore((s) => s.activeConversationId);
 
@@ -84,12 +82,9 @@ export const Composer = React.memo(function Composer() {
   const isBusy =
     isActivelyRunning || activeConv?.status === "waiting_approval";
   const hasBackgroundWork = useAppStore(s => selectBackgroundActivity(s).running.has(s.activeConversationId));
-  const queuedItems = activeConversationId
-    ? queuedMessagesByConversation[activeConversationId] ?? []
-    : [];
-  const pendingInterjections = activeConversationId
-    ? pendingInterjectionsByConversation[activeConversationId] ?? []
-    : [];
+  const queuedItems = useAppStore(s => s.queuedMessagesByConversation[activeConversationId]) ?? [];
+  const pendingInterjections = useAppStore(s => s.pendingInterjectionsByConversation[activeConversationId]) ?? [];
+  const queueReorder = useQueueReorder(activeConversationId, queuedItems);
   const resumableInfo = activeConversationId
     ? resumableSessions[activeConversationId]
     : undefined;
@@ -460,9 +455,9 @@ export const Composer = React.memo(function Composer() {
       <div className="flex max-h-[33vh] flex-col">
       {/* Pending Mid-Run Interjection & Queued Prompts Tray */}
       {hasQueuedInput && activeConversationId && (
-        <div className="mb-2 min-h-0 overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <div className="mb-2 flex min-h-0 flex-col overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
           {pendingInterjections.length > 0 && (
-            <div className="space-y-1 border-b border-[var(--border-subtle)] bg-amber-500/[0.06] px-3 py-1.5 last:border-b-0">
+            <div className="shrink-0 space-y-1 border-b border-[var(--border-subtle)] bg-amber-500/[0.06] px-3 py-1.5 last:border-b-0">
               {pendingInterjections.map((item) => (
                 <div
                   key={item.id}
@@ -517,10 +512,10 @@ export const Composer = React.memo(function Composer() {
           )}
 
           {queuedItems.length > 0 && (
-            <div>
-              <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+            <div className="flex min-h-[68px] flex-col">
+              <div className="flex shrink-0 items-center justify-between gap-2 px-3 py-1.5">
                 <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
-                  <ListOrdered className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <List className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                   <span>
                     {isZh
                       ? `排队待发 (${queuedItems.length})`
@@ -548,17 +543,31 @@ export const Composer = React.memo(function Composer() {
                 )}
               </div>
 
-              <div className="max-h-32 divide-y divide-[var(--border-subtle)]/70 overflow-y-auto border-t border-[var(--border-subtle)]">
+              <div
+                data-queue-list
+                ref={queueReorder.listRef}
+                className="max-h-32 min-h-9 divide-y divide-[var(--border-subtle)]/70 overflow-y-auto border-t border-[var(--border-subtle)]"
+              >
                 {queuedItems.map((item, idx) => (
                   <div
                     key={item.id}
-                    className="group flex min-w-0 items-center justify-between gap-2 px-3 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]/60"
+                    data-queue-item={item.id}
+                    className="relative flex h-9 min-w-0 items-center justify-between gap-2 px-3 text-[12px] hover:bg-[var(--bg-hover)]/60 data-[dragging]:z-10 data-[dragging]:bg-[var(--bg-elevated)] data-[dragging]:shadow-[var(--shadow-composer)] data-[dragging]:ring-1 data-[dragging]:ring-[var(--border-focus)]"
                   >
-                    <div className="flex min-w-0 flex-1 items-center gap-2">
-                      <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
-                        #{idx + 1}
-                      </span>
-                      <span className="min-w-0 truncate text-[var(--text-primary)]">
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-queue-handle
+                        {...queueReorder.handleProps(idx)}
+                        title={isZh ? "拖动调整顺序，也可按 ↑ ↓" : "Drag to reorder or press ↑ ↓"}
+                        aria-label={isZh ? "调整排队顺序" : "Reorder queued message"}
+                        aria-describedby={`queued-prompt-${item.id}`}
+                        aria-keyshortcuts="ArrowUp ArrowDown"
+                        className="-ml-1 flex h-6 w-6 shrink-0 cursor-grab touch-none select-none items-center justify-center rounded-md text-[var(--text-muted)] enabled:hover:bg-[var(--bg-hover)] enabled:hover:text-[var(--text-primary)] enabled:active:cursor-grabbing disabled:cursor-default disabled:opacity-50"
+                      >
+                        <GripVertical className="h-4 w-4" />
+                      </button>
+                      <span id={`queued-prompt-${item.id}`} className="min-w-0 truncate text-[var(--text-primary)]">
                         {item.prompt ||
                           (item.attachments.length > 0
                             ? item.attachments

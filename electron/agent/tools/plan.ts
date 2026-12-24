@@ -2,134 +2,185 @@ import type { PlanStep } from "../types";
 import type { CoreTool } from "./contracts";
 
 type Fields = Record<string, unknown>;
+const actions = ["set", "update", "add", "remove", "move", "clear"];
 const statuses: PlanStep["status"][] = ["pending", "in_progress", "done", "skipped", "failed"];
-const stepFields = {
-  title: { type: "string" },
-  status: { type: "string", enum: statuses },
-  anchor: {
-    type: "string",
-    description: "Short evidence, source or lead to verify for this step. Label uncertainties. Empty string clears it.",
-  },
-};
-const editFields = {
-  stepId: { type: "string" },
-  ...stepFields,
-  beforeStepId: { type: "string" },
-  afterStepId: { type: "string" },
-};
-
+// A worker's initial plan always contains complete steps, never patches.
 export const planStepSchema = {
   type: "object",
-  properties: { id: { type: "string" }, ...stepFields },
+  additionalProperties: false,
+  properties: {
+    id: { type: "string" },
+    title: { type: "string" },
+    status: { type: "string", enum: statuses },
+    anchor: { type: "string", description: "Evidence or lead. Empty clears it." },
+  },
   required: ["title"],
 };
+const stepKeys = Object.keys(planStepSchema.properties);
+const editKeys = [...stepKeys, "before", "after"];
 
-function fields(item: unknown): Fields {
-  if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("Expected a step object.");
+function fields(item: unknown, path: string, allowed: string[]): Fields {
+  if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(path + " must be an object.");
+  const extra = Object.keys(item).find(key => !allowed.includes(key));
+  if (extra !== undefined) throw new Error(`${path}.${extra} is unsupported. Use only ${allowed.join(", ")}.`);
   return item as Fields;
 }
 
-function stepId(value: unknown): string {
-  if ((typeof value !== "string" && typeof value !== "number") || !String(value).trim()) {
-    throw new Error("Expected a non-empty step ID.");
-  }
-  return String(value).trim();
+function stepId(value: unknown, path: string): string {
+  if (typeof value !== "string" || !value.trim()) throw new Error(path + " must be a non-empty ID string.");
+  return value.trim();
 }
 
-function stepFrom(item: Fields, id: string, old?: PlanStep): PlanStep {
+function stepFrom(item: Fields, id: string, path: string, old?: PlanStep): PlanStep {
   const title = item.title === undefined ? old?.title : item.title;
-  if (typeof title !== "string" || !title.trim()) throw new Error("A step needs a non-empty title.");
+  if (typeof title !== "string" || !title.trim()) throw new Error(path + ".title must be a non-empty string.");
   const status = item.status === undefined ? old?.status ?? "pending" : item.status as PlanStep["status"];
-  if (!statuses.includes(status)) throw new Error("Unknown status. Choose " + statuses.join(", ") + ".");
+  if (!statuses.includes(status)) throw new Error(path + ".status must be one of " + statuses.join(", ") + ".");
   const anchor = item.anchor === undefined ? old?.anchor : item.anchor;
-  if (anchor !== undefined && typeof anchor !== "string") throw new Error("anchor must be text.");
+  if (anchor !== undefined && typeof anchor !== "string") throw new Error(path + ".anchor must be text.");
   return { id, title: title.trim(), status, ...(anchor?.trim() ? { anchor: anchor.trim() } : {}) };
 }
 
 // Reserve explicit IDs before generating any, including when the model mixes
 // named steps and steps without IDs in a single replacement.
-export function normalizeSteps(raw: unknown, previous: PlanStep[] = []): PlanStep[] {
+export function normalizeSteps(raw: unknown, previous: PlanStep[] = [], path = "initialPlan"): PlanStep[] {
   if (raw == null) return []; // Optional initial plan for a new worker.
-  if (!Array.isArray(raw)) throw new Error("steps must be an array.");
-  const items = raw.map(fields);
+  if (!Array.isArray(raw)) throw new Error(path + " must be an array.");
   const used = new Set<string>();
-  for (const item of items) {
-    if (item.id === undefined) continue;
-    const id = stepId(item.id);
-    if (used.has(id)) throw new Error("Duplicate step ID " + id);
-    used.add(id);
-  }
+  const items = raw.map((value, index) => {
+    const at = `${path}[${index}]`;
+    const item = fields(value, at, stepKeys);
+    const id = item.id === undefined ? undefined : stepId(item.id, at + ".id");
+    if (id && used.has(id)) throw new Error(at + ".id duplicates " + id + ". Use unique IDs.");
+    if (id) used.add(id);
+    return { item, at, id };
+  });
   const prior = new Map(previous.map(s => [s.id, s]));
   let next = 1;
-  return items.map(item => {
+  return items.map(({ item, at, id: given }) => {
     while (used.has("s-" + next)) next++;
-    const id = item.id === undefined ? "s-" + next++ : stepId(item.id);
-    const old = item.id === undefined ? undefined : prior.get(id);
+    const id = given ?? "s-" + next++;
+    const old = given ? prior.get(id) : undefined;
     // A route replacement may restate an unchanged step without its metadata.
     // Reusing an ID for a different check must never transfer its "done" state.
     const unchanged = old && typeof item.title === "string" && old.title === item.title.trim();
-    return stepFrom(item, id, unchanged ? old : undefined);
+    return stepFrom(item, id, at, unchanged ? old : undefined);
   });
 }
 
-function findStep(steps: PlanStep[], value: unknown): number {
-  const id = stepId(value);
-  let index = steps.findIndex(s => s.id === id);
-  if (index < 0 && /^\d+$/.test(id)) index = steps.findIndex(s => s.id === "s-" + id);
+function findStep(steps: PlanStep[], value: unknown, path: string, legacy = false): number {
+  const id = stepId(legacy && typeof value === "number" ? String(value) : value, path);
+  const index = steps.findIndex(s => s.id === id);
   if (index >= 0) return index;
-  const matching = steps.filter(s => s.title.toLowerCase() === id.toLowerCase());
-  if (matching.length === 1) return steps.indexOf(matching[0]);
-  throw new Error("Unknown or ambiguous step ID " + id);
+  // Only older calls used shorthand IDs or a title in place of an ID.
+  if (legacy) {
+    const numbered = /^\d+$/.test(id) ? steps.findIndex(s => s.id === "s-" + id) : -1;
+    if (numbered >= 0) return numbered;
+    const matching = steps.filter(s => s.title.toLowerCase() === id.toLowerCase());
+    if (matching.length === 1) return steps.indexOf(matching[0]);
+  }
+  const hint = path.startsWith("update.") && path.endsWith(".id")
+    ? 'Retry existing IDs with "update". Submit new steps separately with action "add" and title.'
+    : "Choose an existing ID from currentStepIds.";
+  throw new Error(`${path} "${id}" is not a current ID. ${hint}`);
 }
 
-function position(steps: PlanStep[], step: PlanStep, item: Fields) {
-  const before = item.beforeStepId !== undefined;
-  const after = item.afterStepId !== undefined;
-  if (before && after) throw new Error("Choose only one of beforeStepId and afterStepId.");
-  const index = before ? findStep(steps, item.beforeStepId)
-    : after ? findStep(steps, item.afterStepId) + 1 : steps.length;
-  steps.splice(index, 0, step);
+type Edit = { item: Fields; path: string; legacy: boolean };
+
+function position(steps: PlanStep[], step: PlanStep, { item, path, legacy }: Edit, tails: Map<string, string>) {
+  const side = "before" in item ? "before" : "after" in item ? "after" : undefined;
+  if (!side) {
+    steps.push(step);
+    return;
+  }
+  if ("before" in item && "after" in item) throw new Error(path + " must use only one of before or after.");
+  const target = steps[findStep(steps, item[side], path + "." + side, legacy)];
+  if (target.id === step.id) throw new Error(path + "." + side + " must reference a different step.");
+  const from = steps.indexOf(step);
+  if (from >= 0) steps.splice(from, 1);
+  // Multiple insertions after the same target retain the input order.
+  const after = side === "after";
+  const reference = after ? tails.get(target.id) ?? target.id : target.id;
+  const index = steps.findIndex(s => s.id === reference);
+  steps.splice(after ? index + 1 : index, 0, step);
+  if (after) tails.set(target.id, step.id);
+}
+
+// Older conversations used flat arguments or an updates array. Translate once,
+// without mixing legacy fields into the schema sent to the model.
+function parseEdits(action: string, args: Fields): Edit[] {
+  const key = "steps" in args ? "steps" : action === "update" && "updates" in args ? "updates" : undefined;
+  if (key) fields(args, action, [key]);
+  const raw = key ? args[key] : [args];
+  if (!Array.isArray(raw) || !raw.length || (!key && (action === "move" || !Object.keys(args).length))) {
+    throw new Error(action + ".steps must be a non-empty array.");
+  }
+  const legacy = key !== "steps";
+  const allowed = action === "remove" ? ["id"] : action === "move" ? ["id", "before", "after"] : editKeys;
+  return raw.map((value, i) => {
+    const path = key ? `${action}.${key}[${i}]` : action;
+    if (!legacy) return { item: fields(value, path, allowed), path, legacy };
+    const aliases = { stepId: "id", beforeStepId: "before", afterStepId: "after" };
+    const item = { ...fields(value, path, [...allowed, ...Object.keys(aliases)]) };
+    for (const [old, name] of Object.entries(aliases)) {
+      if (!(old in item)) continue;
+      if (name in item) throw new Error(`${path} contains both ${old} and ${name}. Use only ${name}.`);
+      item[name] = item[old];
+      delete item[old];
+    }
+    return { item: fields(item, path, allowed), path, legacy };
+  });
 }
 
 /** Work on a private draft. An invalid late edit cannot commit earlier changes. */
-function revise(current: PlanStep[], action: string, args: Fields): PlanStep[] {
-  if (action === "clear") return [];
+function revise(current: PlanStep[], { action, reason, ...args }: Fields): PlanStep[] {
+  if (typeof action !== "string" || !actions.includes(action)) {
+    throw new Error("action must be one of " + actions.join(", ") + ".");
+  }
+  if (reason !== undefined && typeof reason !== "string") throw new Error("reason must be text or omitted.");
+  if (action === "clear") {
+    if (Object.keys(args).length) throw new Error('clear takes no steps. Send {"action":"clear"}.');
+    return [];
+  }
   if (action === "set") {
-    const steps = normalizeSteps(args.steps, current);
-    if (!steps.length) throw new Error("set needs a non-empty steps array. Use clear to retire a plan.");
+    fields(args, action, ["steps"]);
+    const steps = normalizeSteps(args.steps, current, "set.steps");
+    if (!steps.length) throw new Error("set.steps needs the full non-empty plan. Use clear to retire it.");
     return steps;
   }
 
+  const edits = parseEdits(action, args);
   const steps = [...current];
-  if (action === "add") {
-    let n = steps.length + 1;
-    const used = new Set(steps.map(s => s.id));
-    while (used.has("s-" + n)) n++;
-    const id = args.stepId === undefined ? "s-" + n : stepId(args.stepId);
-    if (used.has(id)) throw new Error("Step " + id + " exists. Use update or choose a new ID.");
-    position(steps, stepFrom(args, id), args);
-  } else if (action === "remove") {
-    steps.splice(findStep(steps, args.stepId), 1);
-  } else if (action === "update") {
-    const edits = args.updates === undefined ? [args] : args.updates;
-    if (!Array.isArray(edits) || !edits.length) throw new Error("Expected a non-empty updates array.");
-    for (const edit of edits) {
-      const item = fields(edit);
-      const index = findStep(steps, item.stepId ?? item.id);
-      const old = steps[index];
-      const changed = stepFrom(item, old.id, old);
-      if (item.beforeStepId !== undefined || item.afterStepId !== undefined) {
-        steps.splice(index, 1);
-        position(steps, changed, item);
-      } else {
-        if (item.title === undefined && item.status === undefined && item.anchor === undefined) {
-          throw new Error("Specify a title, status, anchor or position to update.");
-        }
-        steps[index] = changed;
-      }
+  const seen = new Set<string>();
+  const tails = new Map<string, string>();
+  // Reserve user-provided IDs before assigning any missing ones in a batch.
+  const reserved = new Set(edits.map(({ item }) => typeof item.id === "string" ? item.id.trim() : undefined));
+  let next = steps.length + 1;
+  for (const edit of edits) {
+    const { item, path, legacy } = edit;
+    const moving = "before" in item || "after" in item;
+    if (action === "add") {
+      while (reserved.has("s-" + next) || steps.some(s => s.id === "s-" + next)) next++;
+      const id = item.id === undefined ? "s-" + next++ : stepId(item.id, path + ".id");
+      if (steps.some(s => s.id === id)) throw new Error(path + ".id " + id + " exists. Use update or choose a new ID.");
+      position(steps, stepFrom(item, id, path), edit, tails);
+      continue;
     }
-  } else {
-    throw new Error("Unsupported plan action " + action);
+
+    const index = findStep(steps, item.id, path + ".id", legacy);
+    const old = steps[index];
+    if (seen.has(old.id)) throw new Error(path + ".id duplicates " + old.id + ". Merge changes for this step.");
+    seen.add(old.id);
+    if (action === "remove") {
+      steps.splice(index, 1);
+      continue;
+    }
+    if (action === "move" && !moving) throw new Error(path + " requires before or after with a target ID.");
+    if (!moving && item.title === undefined && item.status === undefined && item.anchor === undefined) {
+      throw new Error(path + " needs a change to status, title, anchor or position.");
+    }
+    steps[index] = stepFrom(item, old.id, path, old);
+    if (moving) position(steps, steps[index], edit, tails);
   }
   return steps;
 }
@@ -138,31 +189,30 @@ export const planTool: CoreTool = {
   schema: {
     name: "plan",
     description:
-      "Keep the plan aligned with the user's goal as evidence changes. set(steps) replaces the full ordered plan. " +
-      "Keep verified progress and stable IDs. add(title,stepId?) inserts a lead. update(stepId,...) edits or moves steps, " +
-      "also as an atomic updates array. For add/update use either beforeStepId or afterStepId. " +
-      "Skip obsolete work, remove(stepId) or clear a superseded plan. A failed check is not done.",
+      "Use steps for set (full plan with titles), add (title), update (id + changes), remove (id) or move (id + position). " +
+      "Position with before or after by ID. Update status explicitly. clear takes no steps.",
     parameters: {
       type: "object",
+      additionalProperties: false,
       properties: {
-        action: { type: "string", enum: ["set", "update", "add", "remove", "clear"] },
-        reason: { type: "string", description: "Brief user-facing fact explaining a change of route." },
-        steps: { type: "array", items: planStepSchema },
-        updates: {
-          type: "array",
-          items: { type: "object", properties: editFields, required: ["stepId"] },
+        action: { type: "string", enum: actions },
+        steps: {
+          type: "array", minItems: 1,
+          items: {
+            type: "object", additionalProperties: false,
+            properties: { ...planStepSchema.properties, before: { type: "string" }, after: { type: "string" } },
+          },
         },
-        ...editFields,
+        reason: { type: "string", description: "Why the plan changed." },
       },
       required: ["action"],
     },
   },
 
   async execute(args, ctx) {
-    const action = String(args.action ?? (Array.isArray(args.steps) ? "set" : "update"));
     let steps: PlanStep[];
     try {
-      steps = revise(ctx.session.currentPlan, action, args);
+      steps = revise(ctx.session.currentPlan, args);
     } catch (error) {
       const ids = ctx.session.currentPlan.map(s => s.id);
       return {
@@ -172,7 +222,7 @@ export const planTool: CoreTool = {
         output: JSON.stringify({
           error: error instanceof Error ? error.message : String(error),
           currentStepIds: ids,
-          guidance: "No changes applied. Correct the edit using the current IDs or set the complete revised plan.",
+          guidance: "No changes applied. Correct the indicated field and retry the batch.",
         }),
       };
     }
@@ -194,7 +244,7 @@ export const planTool: CoreTool = {
       category: "mcp",
       summary: reason ? summary + " · " + reason : summary,
       output: JSON.stringify({
-        action, ...(reason ? { reason } : {}),
+        action: args.action, ...(reason ? { reason } : {}),
         completedCount, skippedCount, failedCount, inProgressCount, pendingCount, remainingCount,
         allResolved: remainingCount === 0 && failedCount === 0, steps,
       }, null, 2),

@@ -67,10 +67,10 @@ await withRelay(async ({ url, script, received, request }) => {
     script.push(
       tools(plan("set", { steps: [index, slow] }), read("index.txt")),
       tools(
-        plan("update", { stepId: index.id, status: "done" }),
+        plan("update", { steps: [{ id: index.id, status: "done" }] }),
         plan("add", {
-          stepId: verify.id, title: verify.title, status: verify.status, anchor: clue,
-          beforeStepId: slow.id, reason: "优先核对现成汇总表，避免重复计算",
+          steps: [{ ...verify, before: slow.id }],
+          reason: "优先核对现成汇总表，避免重复计算",
         })
       ),
       { silent: true }
@@ -116,9 +116,9 @@ await withRelay(async ({ url, script, received, request }) => {
         steps: [{ ...index, status: "done" }, verify, result],
         reason: "直接从汇总表核对七月含税总额",
       }), read("july.csv")),
-      tools(plan("update", { updates: [
-        { stepId: verify.id, status: "done" },
-        { stepId: result.id, status: "done" },
+      tools(plan("update", { steps: [
+        { id: verify.id, status: "done" },
+        { id: result.id, status: "done" },
       ] })),
       answer
     );
@@ -186,7 +186,7 @@ await withRelay(async ({ url, script, received, request }) => {
     await dock(p).getByText(fallback.title, { exact: true }).waitFor();
     await checkPlan(p, [["sample", "in_progress"]], "revised");
     script.push("已核对样本编号 7419。");
-    finishWithPlan(revision, "update", { stepId: fallback.id, status: "done" });
+    finishWithPlan(revision, "update", { steps: [{ id: fallback.id, status: "done" }] });
     await history(p).getByText("已核对样本编号 7419。", { exact: true }).waitFor();
     await untilIdle(p);
     assert.equal(received.length, 6);

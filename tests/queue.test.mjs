@@ -94,6 +94,65 @@ test("restoring inputs defaults only missing or invalid modes to auto", () => {
   assert.deepEqual(restored.queuedMessagesByConversation[ids[0]].map((item) => item.mode), expected);
 });
 
+test("reordering moves whole entries and ignores stale drops after an automatic send", async () => {
+  state().enqueuePrompt("first");
+  state().enqueuePrompt("second");
+  state().setAgentMode("planning");
+  state().enqueuePrompt("third", [att]);
+  const [first, second, third] = queue();
+  const other = state().createConversation();
+  await state().sendPrompt("other run");
+  state().enqueuePrompt("other queue");
+  const otherQueue = state().queuedMessagesByConversation[other];
+  state().moveQueuedPrompt(id, third.id, first.id);
+  assert.deepEqual(queue(), [third, first, second]);
+  assert.equal(state().queuedMessagesByConversation[other], otherQueue);
+  event("run_completed", sent[0].runId);
+  await tick();
+  assert.equal(sent.at(-1).prompt, "third");
+  assert.equal(sent.at(-1).mode, "planning");
+  assert.deepEqual(sent.at(-1).attachments, [att]);
+  const remaining = queue();
+  state().moveQueuedPrompt(id, first.id, third.id);
+  state().moveQueuedPrompt(id, third.id, first.id);
+  state().moveQueuedPrompt(id, second.id, second.id);
+  assert.equal(queue(), remaining);
+  assert.deepEqual(queue(), [first, second]);
+});
+
+test("a paused queue retains its hold and custom order until Send next", async () => {
+  state().enqueuePrompt("first");
+  state().enqueuePrompt("second");
+  event("run_error", current().activeRunId, { message: "offline" });
+  const [first, second] = queue();
+  state().moveQueuedPrompt(id, first.id, second.id);
+  assert.deepEqual(queue(), [second, first]);
+  assert.ok(queue().every(item => item.held));
+  assert.equal(sent.length, 1);
+  await state().dispatchNextQueuedPrompt(id);
+  assert.equal(sent[1].prompt, "second");
+  assert.equal(queue()[0].id, first.id);
+  assert.ok(!queue()[0].held);
+});
+
+test("a model switch in flight dispatches the new head once after a reorder", async () => {
+  state().enqueuePrompt("first");
+  state().enqueuePrompt("second");
+  const [first, second] = queue();
+  const choice = deferred();
+  agent.setActiveModel = () => choice.promise;
+  agent.setSessionModel = async () => true;
+  const saving = state().setConversationModel(id, "p", "m");
+  event("run_completed");
+  await tick();
+  state().moveQueuedPrompt(id, second.id, first.id);
+  choice.resolve({ ...config, activeProviderId: "p", activeModelId: "m" });
+  await saving;
+  await tick();
+  assert.deepEqual(sent.map(item => item.prompt), ["start", "second"]);
+  assert.deepEqual(queue().map(item => item.id), [first.id]);
+});
+
 test("terminal event before run_now acknowledgement does not dispatch an interjection twice", async () => {
   const { promise, resolve } = deferred();
   agent.interjectSession = () => promise;

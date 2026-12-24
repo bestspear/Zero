@@ -35,7 +35,7 @@ flowchart TB
 
 ## 执行中调整计划
 
-[计划工具](../electron/agent/tools/plan.ts) 在副本上校验整批修改，成功后保存并发送一次完整的 `steps_updated`。使用 `set` 替换整个有序列表，使用 `add` 或 `update` 配合 `beforeStepId`、`afterStepId` 插入或移动步骤。步骤的 `anchor` 保存依据或待验证的线索，顶层 `reason` 用于说明变更。替换计划时，显式保留同一 ID、同一标题的步骤可以沿用未填写的状态和线索。
+[计划工具](../electron/agent/tools/plan.ts) 在副本上校验整批修改，成功后保存并发送一次完整的 `steps_updated`。`action` 指定动作，除 `clear` 外单步和批量都用 `steps` 数组。`set` 替换完整计划，`add` 按标题新增，`update`、`move`、`remove` 按 `id` 更新、移动或删除。插入和移动时用 `before` 或 `after` 指定参照步骤 ID。步骤的 `anchor` 保存依据或线索，顶层 `reason` 说明变更。替换时保留同一 ID 和标题可沿用原状态和线索。
 
 渲染进程将 `steps_updated` 写到所属会话的 `currentPlan` 或子 Agent 的 `plan`。未解决的目标显示在输入框上方，子 Agent 的目标显示在各自的详情底部。消息列表过滤旧版步骤快照和计划工具卡片。模型的工具调用和结果仍成对保存在会话中。
 

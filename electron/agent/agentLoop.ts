@@ -2850,7 +2850,7 @@ export class AgentLoopEngine {
               "[Plan Recovery] Resolve the failed steps that still serve the current user goal:",
               ...failed.map(s => `- ${s.id}: ${s.title}${s.anchor ? " | " + s.anchor : ""}`),
               "Separate failed attempts from unmet requirements. Preserve verified work.",
-              "If another verified route already met the same requirement, use plan.update now to change the obsolete failed route to skipped. Keep the failure cause and replacement in anchor. Do not repeat the work.",
+              'If another verified route met the requirement, use plan with action "update" to mark the old route skipped. Keep the cause and replacement in anchor. Do not repeat the work.',
               "Otherwise check the cause, revise the plan and verify a feasible alternative before marking it done. Never retry a denied action, bypass approval, or repeat an action with uncertain side effects.",
               "If still blocked, keep the step failed, record the cause in anchor and explain what is needed.",
               "Your previous draft is being replaced. Give one self-contained answer to the user without plan bookkeeping.",

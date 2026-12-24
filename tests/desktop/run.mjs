@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 // Live scripts make billable requests. Keep them out of discovery and CI.
 const fixtures = [
   "providers", "settings", "organization", "fork", "fork-storage", "history", "history-long-turn", "plan", "interactions", "composer-layout", "timeline", "desktop-actions",
-  "billing", "flows", "reload", "shutdown", "activity", "notifications", "network", "subagent-failure", "concurrent",
+  "billing", "flows", "queue-reorder", "reload", "shutdown", "activity", "notifications", "network", "subagent-failure", "concurrent",
   "tools", "browser-reveal", "workspace", "preview", "preview-projects", "images", "artifacts", "compaction",
 ];
 const relay = ["live", "network-live", "subagent-live", "concurrent-live", "compaction-live"];

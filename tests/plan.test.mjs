@@ -46,13 +46,97 @@ function fixture() {
   return { session, writes, events, call, edit };
 }
 
-test("the model can discover plan evidence, change reasons and relative positioning", () => {
-  const fields = CORE_TOOL_SCHEMAS.find(tool => tool.name === "plan").parameters.properties;
-  assert.ok(fields.reason);
-  assert.ok(fields.steps.items.properties.anchor);
-  for (const spec of [fields, fields.updates.items.properties]) {
-    for (const name of ["anchor", "beforeStepId", "afterStepId"]) assert.ok(spec[name], name);
+test("all plan actions use one steps format, while initial worker steps require titles", () => {
+  const params = CORE_TOOL_SCHEMAS.find(tool => tool.name === "plan").parameters;
+  const fields = params.properties;
+  assert.deepEqual(Object.keys(fields), ["action", "steps", "reason"]);
+  assert.deepEqual(fields.action.enum, ["set", "update", "add", "remove", "move", "clear"]);
+  assert.deepEqual(Object.keys(fields.steps.items.properties), ["id", "title", "status", "anchor", "before", "after"]);
+  assert.equal(params.additionalProperties, false);
+  assert.equal(fields.steps.items.additionalProperties, false);
+  assert.equal(fields.steps.minItems, 1);
+  const worker = CORE_TOOL_SCHEMAS.find(tool => tool.name === "subagent").parameters.properties.initialPlan;
+  assert.deepEqual(worker.items.required, ["title"]);
+  assert.ok(!worker.items.properties.before);
+});
+
+test("add, move, update and remove accept batches without resending the plan", async () => {
+  const { edit } = fixture();
+  const ids = result => result.steps.map(s => s.id);
+  const added = await edit({ action: "add", reason: "核对两处来源", steps: [
+    { title: "核对汇总表", after: "scan", anchor: "汇总表" },
+    { id: "s-4", title: "核对日期", after: "scan" },
+    { id: "intro", title: "核对范围", before: "s-1" },
+  ] });
+  assert.deepEqual(ids(added), ["intro", "s-1", "scan", "s-5", "s-4", "draft"]);
+  assert.equal(added.reason, "核对两处来源");
+  const moved = await edit({ action: "move", steps: [
+    { id: "s-5", before: "scan" }, { id: "intro", after: "draft" },
+  ] });
+  assert.deepEqual(ids(moved), ["s-1", "s-5", "scan", "s-4", "draft", "intro"]);
+  assert.equal(moved.steps[1].anchor, "汇总表");
+  const revised = await edit({ action: "update", steps: [
+    { id: "scan", status: "done", anchor: "清单已核对" },
+    { id: "s-5", status: "in_progress", after: "scan", anchor: "" },
+  ] });
+  assert.deepEqual(ids(revised), ["s-1", "scan", "s-5", "s-4", "draft", "intro"]);
+  assert.equal(revised.completedCount, 2);
+  assert.equal(revised.inProgressCount, 1);
+  assert.ok(!revised.steps[2].anchor);
+  const removed = await edit({ action: "remove", steps: [{ id: "intro" }, { id: "s-4" }] });
+  assert.deepEqual(ids(removed), ["s-1", "scan", "s-5", "draft"]);
+  assert.equal(removed.steps[1].anchor, "清单已核对");
+});
+
+test("a mixed update names the new ID and explains how to retry without losing progress", async () => {
+  const { session, writes, events, call, edit } = fixture();
+  const before = structuredClone(session.currentPlan);
+  const done = { id: "scan", status: "done", anchor: "全部核对" };
+  const next = { id: "audit", title: "复核数据", status: "in_progress" };
+  const rejected = await call({ action: "update", steps: [done, next] });
+  assert.equal(rejected.ok, false);
+  const details = JSON.parse(rejected.output);
+  assert.match(details.error, /update\.steps\[1\]\.id.*audit.*add.*title/);
+  assert.deepEqual(details.currentStepIds, ["s-1", "scan", "draft"]);
+  assert.deepEqual(session.currentPlan, before);
+  assert.equal(writes.length + events.length, 0);
+  await edit({ action: "add", steps: [{ ...next, after: "scan" }] });
+  const result = await edit({ action: "update", steps: [done] });
+  assert.equal(result.completedCount, 2);
+  assert.deepEqual(result.steps.map(s => s.status), ["done", "done", "in_progress", "pending"]);
+});
+
+test("validation identifies the offending field and leaves the entire plan untouched", async () => {
+  const { session, writes, events, call } = fixture();
+  const before = structuredClone(session.currentPlan);
+  const step = { id: "scan", status: "done" };
+  for (const [args, problem] of [
+    [{ steps: [step] }, /action.*set.*update/],
+    [{ action: "clear", steps: [step] }, /clear takes no steps/],
+    [{ action: "set", steps: [step] }, /set\.steps\[0\]\.title/],
+    [{ action: "update", steps: [step], updates: [step] }, /update\.updates.*steps/],
+    [{ action: "update", steps: [step], status: "done" }, /update\.status.*steps/],
+    [{ action: "update", steps: [step, step] }, /steps\[1\]\.id duplicates/],
+    [{ action: "update", steps: [{ status: "done" }] }, /steps\[0\]\.id/],
+    [{ action: "update", steps: [{ id: "scan" }] }, /steps\[0\].*status/],
+    [{ action: "update", steps: [{ ...step, status: "complete" }] }, /\.status.*done/],
+    [{ action: "update", steps: [{ ...step, note: "OK" }] }, /\.note.*anchor/],
+    [{ action: "update", steps: [{ ...step, id: "逐份核对所有报告" }] }, /\.id.*current ID/],
+    [{ action: "add", steps: [{}] }, /\.title/],
+    [{ action: "add", steps: [{ title: "核对", before: "scan", after: "draft" }] }, /before or after/],
+    [{ action: "move", steps: [{ id: "scan" }] }, /before or after/],
+    [{ action: "move", steps: [{ id: "scan", after: "scan" }] }, /\.after.*different/],
+    [{ action: "move", steps: [{ id: "scan", before: "missing" }] }, /\.before.*missing/],
+    [{ action: "remove", steps: [{ id: "scan" }, { id: "gone" }] }, /steps\[1\]\.id.*gone/],
+    [{ action: "remove", steps: [step] }, /\.status.*id/],
+    [{ action: "update", reason: 1, steps: [step] }, /reason.*text/],
+  ]) {
+    const result = await call(args);
+    assert.equal(result.ok, false, JSON.stringify(args));
+    assert.match(JSON.parse(result.output).error, problem);
+    assert.deepEqual(session.currentPlan, before);
   }
+  assert.equal(writes.length + events.length, 0);
 });
 
 test("a better report source can replace the route while keeping the goal and verified evidence", async () => {

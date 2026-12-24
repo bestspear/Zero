@@ -321,6 +321,34 @@ test("a denied write does not prompt the agent to try again during plan review",
   assert.equal(existsSync(join(dir, "denied.txt")), false);
 });
 
+test("the advertised plan format and field error allow an update and an insertion to be retried together", async (t) => {
+  const report = { id: "report", title: "Read report", status: "in_progress" };
+  const done = { id: report.id, status: "done" };
+  const verify = { id: "verify", title: "Verify total", status: "in_progress" };
+  const { run, requests, events, sessionStore } = await setup(t, [
+    calls(["plan", { action: "set", steps: [report] }]),
+    calls(["plan", { action: "update", steps: [done, verify] }]),
+    calls(
+      ["plan", { action: "update", steps: [done] }],
+      ["plan", { action: "add", steps: [{ ...verify, after: report.id }] }]
+    ),
+    calls(["plan", { action: "update", steps: [{ id: verify.id, status: "done" }] }]),
+    textReply("Verified"),
+  ]);
+  await run();
+  const plan = requests[0].body.tools.find(t => t.function.name === "plan").function;
+  assert.deepEqual(Object.keys(plan.parameters.properties), ["action", "steps", "reason"]);
+  const feedback = requests[2].body.messages.filter(m => m.role === "tool").at(-1).content;
+  assert.match(feedback, /update\.steps\[1\]\.id.*verify.*add/);
+  assert.match(feedback, /No changes applied/);
+  // The loop also publishes snapshots at the start and end of the run.
+  const snapshots = events.filter(e => e.type === "steps_updated").map(e => e.steps.map(s => s.status));
+  assert.deepEqual(snapshots, [
+    [], ["in_progress"], ["done"], ["done", "in_progress"], ["done", "done"], ["done", "done"],
+  ]);
+  assert.deepEqual(validateMessageProtocol(sessionStore.get("main").middleMessages), []);
+});
+
 test("a rejected route change never runs its dependent action or alters the goal", async (t) => {
   const { run, sessionStore, requests, events, dir } = await setup(t, [
     calls(["plan", { action: "set", steps: [{ id: "review", title: "Review draft", status: "in_progress" }] }]),
