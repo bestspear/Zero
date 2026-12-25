@@ -87,7 +87,7 @@ async function setup(t, replies = []) {
     const next = replies.shift();
     const payload = JSON.parse(body);
     const reply = typeof next === "function" ? next(payload) : next;
-    requests.push({ body: payload, res });
+    requests.push({ body: payload, res, url: req.url, auth: req.headers.authorization });
     if (reply?.error) {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify(reply));
@@ -2145,4 +2145,42 @@ test("AgentLoop executes parallel multi-tool turns concurrently and preserves ca
   assert.match(toolMsgs[2].content, /platform/);
   assert.match(toolMsgs[3].content, /p1\.txt/);
   assert.match(toolMsgs[4].content, /p2\.txt/);
+});
+
+test("an edit during reconnect replaces the model, endpoint and key in the running chat", async t => {
+  const { configStore, engine, run, requests, sessionStore, events } = await setup(t, [null, textReply("hello")]);
+  const running = run();
+  await until(() => requests.length === 1, "missing initial request");
+  requests[0].res.destroy();
+  await until(() => events.some(e => e.retry?.canRetryNow), "retry not scheduled");
+  const original = configStore.getConfig().providers[0];
+  configStore.upsertProvider({
+    ...original, baseUrl: original.baseUrl.replace("/v1", "/updated/v1"), apiKey: "new-key",
+    models: [{ id: "replacement", name: "replacement", enabled: true }],
+  });
+  assert.equal(engine.retryGate.retryNow(events.find(e => e.retry?.canRetryNow).retry.id), true);
+  await running;
+  assert.deepEqual(requests.map(r => [r.url, r.auth, r.body.model]), [
+    ["/v1/chat/completions", "Bearer test", "test"],
+    ["/updated/v1/chat/completions", "Bearer new-key", "replacement"],
+  ]);
+  assert.equal(sessionStore.get("main").lastRunConfig.model, "replacement");
+  assert.equal(sessionStore.get("main").lastOutput, "hello");
+});
+
+test("deleting a provider between two iterations never reuses old credentials or a namesake", async t => {
+  for (const namesake of [false, true]) {
+    const { configStore, run, requests, events } = await setup(t, [
+      () => {
+        const original = configStore.getConfig().providers[0];
+        if (namesake) configStore.upsertProvider({ ...original, id: "other", apiKey: "other-key" });
+        configStore.deleteProvider(original.id);
+        return calls(["plan", { action: "set", steps: [{ title: "Say hello", status: "done" }] }]);
+      },
+      textReply("unexpected"),
+    ]);
+    await run();
+    assert.equal(requests.length, 1);
+    assert.equal(events.find(e => e.type === "run_error")?.modelFailure, true);
+  }
 });

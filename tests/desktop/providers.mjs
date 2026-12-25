@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
-import { button, configure, desktop, shortcut } from "./helpers.mjs";
+import { activeSessionRow, button, configure, desktop, send, shortcut, untilIdle } from "./helpers.mjs";
 
 // Hold selected responses open so edits occur strictly between request and reply.
 let pending;
@@ -109,7 +109,7 @@ try {
     assert.equal((await config()).providers[0].baseUrl, delayed);
     await base().fill(origin + "/retry/v1");
     await fetchModels();
-    await p.getByText("retry-model", { exact: true }).waitFor();
+    await p.getByRole("dialog").getByText("retry-model", { exact: true }).waitFor();
     assert.equal(retryCalls, 2);
     pending();
     await delay(100);
@@ -124,7 +124,7 @@ try {
     await p.getByText(/正在拉取模型/).waitFor();
     assert.ok(await button(p, "拉取模型").isDisabled());
     pending();
-    await p.getByText("old-route-model", { exact: true }).waitFor();
+    await p.getByRole("dialog").getByText("old-route-model", { exact: true }).waitFor();
     console.log("PASS model discovery survives closing and reopening settings");
 
     await beginSlowFetch();
@@ -140,4 +140,102 @@ try {
 } finally {
   server.closeAllConnections();
   server.close();
+}
+
+// Both endpoints stay online so a stale provider, key or model is observable on the wire.
+const calls = [];
+let releaseCatalog;
+const replacement = createServer(async (req, res) => {
+  const reply = (status, data) =>
+    res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+  const route = req.url.match(/^\/(a|b)\/v1\/(models|chat\/completions)$/);
+  if (!route) return res.writeHead(404).end();
+  const model = route[1] === "a" ? "old" : "new";
+  const key = route[1] === "a" ? "Bearer sk-local" : "Bearer sk-local-b";
+  const unauthorized = () => reply(401, { error: { message: "Unauthorized" } });
+  if (route[2] === "models") {
+    if (req.headers.authorization !== key) return unauthorized();
+    if (route[1] === "b" && !releaseCatalog) {
+      await new Promise(resolve => { releaseCatalog = resolve; });
+    }
+    return reply(200, { data: [{ id: model }] });
+  }
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  const requested = JSON.parse(body).model;
+  calls.push([req.url, req.headers.authorization, requested]);
+  if (req.headers.authorization !== key) return unauthorized();
+  if (requested !== model) {
+    return reply(404, { error: { message: `Model ${requested} not found or not available` } });
+  }
+  reply(200, { choices: [{ message: { content: "Hello " + calls.length } }] });
+});
+await new Promise((done) => replacement.listen(0, "127.0.0.1", done));
+try {
+  await desktop(async ({ page: p }, restart) => {
+    const host = `http://127.0.0.1:${replacement.address().port}`;
+    const chat = () => p.getByRole("region", { name: "对话记录" });
+    const currentSession = () => activeSessionRow(p).getAttribute("data-conversation-id");
+    const greet = async (expected) => {
+      const next = calls.length + 1;
+      await send(p, "你好");
+      await chat().getByText("Hello " + next, { exact: true }).waitFor();
+      await untilIdle(p);
+      assert.equal(calls.length, next);
+      assert.deepEqual(calls.at(-1), expected);
+    };
+    const expectedB = ["/b/v1/chat/completions", "Bearer sk-local-b", "new"];
+    await configure(p, host + "/a/v1", "old");
+    await greet(["/a/v1/chat/completions", "Bearer sk-local", "old"]);
+    const original = await currentSession();
+
+    await p.keyboard.press(shortcut + "+,");
+    const dialog = p.getByRole("dialog");
+    await dialog.getByLabel("API Base URL").fill(host + "/b/v1");
+    await dialog.getByLabel("API Key", { exact: true }).fill("sk-local-b");
+    await button(dialog, "保存配置").click();
+    await dialog.getByText("已保存", { exact: true }).waitFor();
+    await p.keyboard.press("Escape");
+    // Enter while the new catalog is still on the wire. Sending A's old
+    // model ID to B, even briefly, would produce a terminal 404.
+    await send(p, "你好");
+    await p.waitForFunction(async () => (await window.zeroDesktop.agent.listActiveRuns()).length === 1);
+    assert.equal(calls.length, 1);
+    releaseCatalog();
+    await button(p, "new").waitFor();
+    await chat().getByText("Hello 2", { exact: true }).waitFor();
+    await untilIdle(p);
+    assert.deepEqual(calls[1], expectedB);
+    assert.equal(await currentSession(), original);
+    ({ page: p } = await restart());
+    await button(p, "new").waitFor();
+    assert.equal(await currentSession(), original);
+    await greet(expectedB);
+    await p.keyboard.press(shortcut + "+n");
+    await greet(expectedB);
+    assert.notEqual(await currentSession(), original);
+    assert.equal(calls.length, 4);
+    console.log("PASS replacing provider URL and key moves existing, restored and new chats to the refreshed model");
+
+    // Explicitly select a manual model absent from B's catalog to exercise a real 404.
+    await p.keyboard.press(shortcut + "+,");
+    const manual = p.getByPlaceholder(/手动添加模型 ID/);
+    await manual.fill("old");
+    await manual.press("Enter");
+    await p.getByText("已保存", { exact: true }).waitFor();
+    await p.keyboard.press("Escape");
+    await button(p, "new").click();
+    await button(p, "old").click();
+    await button(p, "管理供应商与加载模型").waitFor({ state: "hidden" });
+    await button(p, "old").waitFor();
+    const count = calls.length;
+    await send(p, "你好");
+    await chat().getByText(/模型.*重新选择/).waitFor();
+    await untilIdle(p);
+    assert.deepEqual(calls.slice(count), [["/b/v1/chat/completions", "Bearer sk-local-b", "old"]]);
+    console.log("PASS an unavailable model reports a selection hint without retrying");
+  });
+} finally {
+  replacement.closeAllConnections();
+  replacement.close();
 }

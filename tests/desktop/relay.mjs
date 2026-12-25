@@ -87,7 +87,8 @@ export async function withRelay(run) {
   try {
     const url = "http://127.0.0.1:" + server.address().port;
     const request = async (index) => {
-      await eventually(() => received.length >= index, "No request " + index);
+      // A first automatic retry can take 5.75s with jitter, plus renderer and IPC latency.
+      await eventually(() => received.length >= index, "No request " + index, 10_000);
       return received[index - 1];
     };
     const port = server.address().port;

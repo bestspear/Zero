@@ -592,6 +592,8 @@ export type ThinkingEffort = "low" | "medium" | "high" | "max";
 export interface ConfiguredModel {
   id: string;
   name: string;
+  /** Older catalogs predate source tracking. Manual aliases may be unlisted. */
+  source?: "manual" | "catalog";
   contextWindowTokens?: number;
   enabled: boolean;
 }

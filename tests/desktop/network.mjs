@@ -31,8 +31,7 @@ await withRelay(async ({ url, received, request, script, disconnect, reconnect }
       await visible("DISCARDED_FRAGMENT_A");
       first.res.destroy();
       await retry.waitFor();
-      // Allow one automatic retry. The next delay is at least 2550 ms
-      // with the default jitter, so reconnecting early is observable.
+      // Allow one automatic retry. The next delay is at least 8.5s with jitter.
       const second = await request(n + 2);
       second.delta("DISCARDED_FRAGMENT_B");
       await visible("DISCARDED_FRAGMENT_B");
@@ -55,7 +54,7 @@ await withRelay(async ({ url, received, request, script, disconnect, reconnect }
     {
       await fresh();
       const n = received.length;
-      script.push({ status: 429, error: "rate limit", retryAfter: 4 }, "AFTER_RATE_LIMIT");
+      script.push({ status: 429, error: "rate limit", retryAfter: 6 }, "AFTER_RATE_LIMIT");
       const started = performance.now();
       await send(p, "RATE_LIMIT");
       await retry.waitFor();
@@ -70,7 +69,7 @@ await withRelay(async ({ url, received, request, script, disconnect, reconnect }
       await network("offline");
       await network("online");
       await request(n + 2);
-      assert.ok(performance.now() - started >= 3950, "Reload or online bypassed Retry-After");
+      assert.ok(performance.now() - started >= 5950, "Reload or online bypassed Retry-After");
       await visible("AFTER_RATE_LIMIT");
       await finished(n + 2);
       await dashboard.getByText(/上次.*第 1 轮/).waitFor();
@@ -94,7 +93,7 @@ await withRelay(async ({ url, received, request, script, disconnect, reconnect }
       await composerStop(p).click();
       await resume.waitFor();
       await network("online");
-      await sleep(1900); // Past the first 1500 ms timer plus its maximum jitter.
+      await sleep(6000); // Past the first 5s timer plus its maximum jitter.
       await finished(n + 1);
       await button(p, "发送下一条").waitFor();
       assert.equal(await draft(p).inputValue(), "unsent draft");
@@ -112,27 +111,30 @@ await withRelay(async ({ url, received, request, script, disconnect, reconnect }
       const n = received.length;
       const prompt = "/plan PLAN_DURING_OUTAGE";
       const unavailable = { status: 503, error: "service unavailable" };
-      script.push(unavailable, unavailable, unavailable, unavailable);
+      const retries = 10;
+      const exhausted = n + 1 + retries;
+      script.push(...Array(1 + retries).fill(unavailable));
       await send(p, prompt);
       await retry.waitFor();
       await send(p, "AFTER_RESUME_FIFO");
       await p.getByText("排队待发 (1)").waitFor();
-      for (let attempt = 1; attempt <= 3; attempt++) {
+      for (let attempt = 1; attempt <= retries; attempt++) {
+        await retry.getByText(`第 ${attempt}/${retries} 次`).waitFor();
         await now.click();
         await request(n + attempt + 1);
       }
       await resume.waitFor();
       await button(p, "发送下一条").waitFor();
-      await finished(n + 4);
+      await finished(exhausted);
 
       // A resume can fail before producing a token too. Its own terminal
       // event must restore the action and leave the queue held.
       script.push({ status: 401, error: "invalid api key" });
       await resume.click();
-      await request(n + 5);
+      await request(exhausted + 1);
       await resume.waitFor();
       await button(p, "发送下一条").waitFor();
-      await finished(n + 5);
+      await finished(exhausted + 1);
       await chat.getByText(/请检查供应商的 API Key/).waitFor();
       await capture("credentials");
       await button(chat, "检查模型设置").click();
@@ -141,8 +143,8 @@ await withRelay(async ({ url, received, request, script, disconnect, reconnect }
       script.push("PLAN_RECOVERED", "FIFO_RELEASED");
       await resume.click();
       await visible("FIFO_RELEASED");
-      await finished(n + 7);
-      for (const { body } of received.slice(n, n + 6)) {
+      await finished(exhausted + 3);
+      for (const { body } of received.slice(n, exhausted + 2)) {
         assert.match(JSON.stringify(body), /Planning mode is ON/);
         assert.doesNotMatch(JSON.stringify(body), /AFTER_RESUME_FIFO/);
       }
@@ -160,9 +162,9 @@ await withRelay(async ({ url, received, request, script, disconnect, reconnect }
       const n = received.length;
       await disconnect();
       await send(p, "MODEL_OFFLINE");
-      await retry.getByText(/第 1\/8 次/).waitFor();
+      await retry.getByText(/第 1\/10 次/).waitFor();
       await now.click();
-      await retry.getByText(/第 2\/8 次/).waitFor();
+      await retry.getByText(/第 2\/10 次/).waitFor();
       await capture("offline");
       await button(p, "fixture").click();
       await button(p, "model-b").click();

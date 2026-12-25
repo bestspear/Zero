@@ -1,23 +1,5 @@
-export type LlmProvider = "openai" | "anthropic" | "gemini" | "ollama";
-export type ThinkingEffort = "low" | "medium" | "high" | "max";
-
-export interface ConfiguredModel {
-  id: string;
-  name: string;
-  contextWindowTokens?: number;
-  enabled: boolean;
-}
-
-export interface ProviderConfig {
-  id: string;
-  name: string;
-  protocol: LlmProvider;
-  baseUrl: string;
-  apiKey: string;
-  enabled: boolean;
-  models: ConfiguredModel[];
-  lastFetchedAt?: number;
-}
+import type { ConfiguredModel, LlmProvider, ProviderConfig, ThinkingEffort } from "../../shared/contracts/agent";
+export type { ConfiguredModel, LlmProvider, ProviderConfig, ThinkingEffort };
 
 export interface ResolvedLlmConfig {
   providerId: string;

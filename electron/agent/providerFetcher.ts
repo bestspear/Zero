@@ -106,7 +106,7 @@ export async function fetchProviderModels(params: {
     raw: unknown,
     extract: (entry: Record<string, unknown>) => { id: unknown; name?: unknown } | null,
     autoEnable: number,
-    sort = false
+    openAiCatalog = false
   ): ConfiguredModel[] => {
     if (!Array.isArray(raw)) throw new Error("Invalid models response: expected a model list");
     const catalog = new Map<string, string>();
@@ -120,15 +120,27 @@ export async function fetchProviderModels(params: {
     }
     if (raw.length && !catalog.size) throw new Error("No valid chat models found in model list");
     const entries = [...catalog.entries()];
-    if (sort) entries.sort(([a], [b]) => a.localeCompare(b));
+    if (openAiCatalog) entries.sort(([a], [b]) => a.localeCompare(b));
+    // An edited gateway can serve an entirely different catalog. Treat its
+    // first choices like a new provider if all enabled remote models vanished.
+    const previous = [...existingById.values()];
+    const replaced = previous.some(m => m.enabled && m.source !== "manual") &&
+      !previous.some(m => m.enabled && catalog.has(m.id));
+    const enableCount = openAiCatalog && previous.length && !replaced ? 0 : autoEnable;
     const models = entries.map(([id, name], index): ConfiguredModel => {
       // Preserve user choices and explicit context overrides. Remote default
       // limits must never replace the window configured in settings.
       const prev = existingById.get(id);
-      return prev ?? { id, name, enabled: index < autoEnable };
+      if (prev) return { ...prev, source: prev.source ?? "catalog" };
+      return { id, name, source: "catalog", enabled: index < enableCount };
     });
-    for (const prev of existingById.values()) {
-      if (!catalog.has(prev.id)) models.push(prev);
+    for (const prev of previous) {
+      if (catalog.has(prev.id)) continue;
+      if (prev.source === "manual") models.push(prev);
+      else if (!prev.source || prev.contextWindowTokens) {
+        // Preserve legacy aliases and custom windows for explicit re-enabling.
+        models.push({ ...prev, enabled: false });
+      }
     }
     return models;
   };
@@ -215,7 +227,7 @@ export async function fetchProviderModels(params: {
     const models = mergeCatalog(
       hasData ? json.data : json.models,
       (m) => ({ id: hasData ? m.id : m.id || m.name, name: m.name }),
-      existingById.size === 0 ? 6 : 0,
+      6,
       true
     );
     return { ok: true, models, latencyMs: Date.now() - start };

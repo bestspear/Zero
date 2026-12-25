@@ -12,6 +12,7 @@ import {
   type SpawnSubagentResult,
 } from "./coreTools";
 import {
+  awaitWithSignal,
   callLlm,
   callLlmTextOnly,
   describeModelFailure,
@@ -488,6 +489,11 @@ function hasUserTurnAfterLastPlan(session: AgentSessionRecord): boolean {
 
 class ModelRequestError extends Error {}
 
+function sameModelRoute(a: ResolvedLlmConfig, b: ResolvedLlmConfig) {
+  return a.providerId === b.providerId && a.model === b.model && a.provider === b.provider &&
+    a.baseUrl === b.baseUrl && a.apiKey === b.apiKey;
+}
+
 export class AgentLoopEngine {
   readonly retryGate = new ModelRetryGate();
   private configStore: ConfigStore;
@@ -626,6 +632,32 @@ export class AgentLoopEngine {
     });
   }
 
+  private liveModel(session: AgentSessionRecord, initial: ResolvedLlmConfig, isZh: boolean) {
+    const selected = session.role === "primary" ? session.lastRunConfig : undefined;
+    const current = this.configStore.resolveLlmConfig({
+      providerId: selected?.providerId ?? initial.providerId,
+      modelId: selected?.model ?? initial.model,
+    });
+    if (!current || (current.provider !== "ollama" && !current.apiKey.trim())) {
+      throw new ModelRequestError(isZh
+        ? "当前供应商或模型已不可用，请检查配置并重新选择模型后继续。"
+        : "Selected provider or model unavailable. Check settings and choose a model to continue.");
+    }
+    return current;
+  }
+
+  private async readyModel(
+    session: AgentSessionRecord, initial: ResolvedLlmConfig, isZh: boolean, signal: AbortSignal
+  ) {
+    for (;;) {
+      signal.throwIfAborted();
+      const current = this.liveModel(session, initial, isZh);
+      const pending = this.configStore.modelRefreshes.get(current.providerId);
+      if (!pending) return current;
+      await awaitWithSignal(pending, signal);
+    }
+  }
+
   private createTrackedSummarizer(
     session: AgentSessionRecord,
     config: ResolvedLlmConfig,
@@ -636,7 +668,17 @@ export class AgentLoopEngine {
       const estPrompt = estimateTokens(sys) + estimateTokens(usr);
       const estReqBytes = Buffer.byteLength(sys, "utf8") + Buffer.byteLength(usr, "utf8");
       try {
-        return await callLlmTextOnly(config, sys, usr, signal, (res) => {
+        // The summary belongs to the original model's budget. Refresh its
+        // connection on retries, but don't send it to a different selection.
+        const connection = async () => {
+          const isZh = session.lastRunConfig?.locale !== "en-US";
+          const live = await this.readyModel(session, config, isZh, signal);
+          if (live.providerId !== config.providerId || live.model !== config.model) {
+            throw new ModelRequestError(isZh ? "模型已变更，已取消本次摘要。" : "Model changed. Summary cancelled.");
+          }
+          return live;
+        };
+        return await callLlmTextOnly(await connection(), sys, usr, signal, (res) => {
           this.recordLlmUsage({
             session,
             config,
@@ -647,7 +689,7 @@ export class AgentLoopEngine {
             latencyMs: Date.now() - startMs,
             status: "ok",
           });
-        });
+        }, connection);
       } catch (err) {
         this.recordLlmUsage({
           session,
@@ -2096,15 +2138,7 @@ export class AgentLoopEngine {
 
     // The same session-specific window and ratio apply to preflight and
     // commit. The user can change either while a summary request is pending.
-    const resolveLiveConfig = (): ResolvedLlmConfig =>
-      this.configStore.resolveLlmConfig({
-        providerId: session.role === "primary"
-          ? (session.lastRunConfig?.providerId ?? config.providerId)
-          : config.providerId,
-        modelId: session.role === "primary"
-          ? (session.lastRunConfig?.model ?? config.model)
-          : config.model,
-      }) ?? config;
+    const resolveLiveConfig = () => this.liveModel(session, config, isZh);
 
     // Consume only between provider attempts or after an entire tool batch.
     // A return never cancels a running inference, replays a tool, or replaces
@@ -2427,7 +2461,27 @@ export class AgentLoopEngine {
             this.pastedImagesDir ? [this.pastedImagesDir] : [],
             { requiredPaths: pendingImages, selectedFiles: this.selectedFiles, isZh, signal }
           );
-          const outboundMessages = await hydrate();
+          // Hydrating images and waiting for the provider can span a settings
+          // edit. Only dispatch a payload prepared for the current route.
+          const prepare = async () => {
+            for (;;) {
+              signal.throwIfAborted();
+              const messages = await hydrate();
+              signal.throwIfAborted();
+              const current = await this.readyModel(session, config, isZh, signal);
+              if (sameModelRoute(current, iterConfig)) {
+                if (session.role === "primary" && session.lastRunConfig &&
+                    session.lastRunConfig.model !== current.model) {
+                  session.lastRunConfig.model = current.model;
+                  this.sessionStore.update(session);
+                }
+                return messages;
+              }
+              iterConfig = current;
+              compiled = compileStep();
+            }
+          };
+          const outboundMessages = await prepare();
           if (signal.aborted) break;
           sentToProvider = true;
           response = await callLlm(
@@ -2475,23 +2529,11 @@ export class AgentLoopEngine {
                     signal.throwIfAborted();
                     thinkStart = Date.now();
                     updateRetry(info, false);
-                    // Respect a corrected key, address or explicit model choice.
-                    // Never fall through to a different provider if disabled.
-                    const selected = session.role === "primary" ? session.lastRunConfig : undefined;
-                    const providerId = selected?.providerId ?? iterConfig.providerId;
-                    const modelId = selected?.model ?? iterConfig.model;
-                    const current = this.configStore.resolveLlmConfig({ providerId, modelId });
-                    if (!current || current.providerId !== providerId || current.model !== modelId ||
-                        (current.provider !== "ollama" && !current.apiKey.trim())) {
-                      throw new ModelRequestError(isZh ? "当前模型已不可用，请重新选择模型后继续。" : "Selected model unavailable. Choose a model to continue.");
-                    }
-                    const changed = current.providerId !== iterConfig.providerId || current.model !== iterConfig.model ||
-                      current.provider !== iterConfig.provider || current.baseUrl !== iterConfig.baseUrl ||
-                      current.apiKey !== iterConfig.apiKey;
-                    if (!integrateCallbacks() && !changed) return;
+                    const current = await this.readyModel(session, config, isZh, signal);
+                    if (!integrateCallbacks() && sameModelRoute(current, iterConfig)) return;
                     iterConfig = current;
                     compiled = compileStep();
-                    const messages = await hydrate();
+                    const messages = await prepare();
                     return { config: iterConfig, messages, systemPrompt: compiled.systemPrompt, tools: compiled.tools };
                   },
                   onRetry: (info) => {

@@ -1,7 +1,8 @@
+import { modelDefaults, selectModel } from "../../shared/modelSelection";
 import fs from "node:fs";
 import { DEFAULT_HARD_CONSTRAINTS, upgradePlanRule } from "../../shared/planning";
 import path from "node:path";
-import type { AgentConfig, ProviderConfig, ResolvedLlmConfig } from "./types";
+import type { AgentConfig, FetchModelsResult, ProviderConfig, ResolvedLlmConfig } from "./types";
 
 import {
   MAX_CONTEXT_WINDOW_TOKENS,
@@ -35,6 +36,9 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
 };
 
 export class ConfigStore {
+  // A provider edit and its catalog refresh arrive over separate IPC calls.
+  // Only requests for this provider need to wait for the new model IDs.
+  readonly modelRefreshes = new Map<string, Promise<FetchModelsResult>>();
   private filePath: string;
   private config: AgentConfig;
   private revision = 0;
@@ -93,6 +97,9 @@ export class ConfigStore {
                 })
                 .map((m) => ({
                   id: m.id.trim(),
+                  // Before source tracking, a never-fetched provider contained only manual entries.
+                  source: m.source === "catalog" || m.source === "manual"
+                    ? m.source : rawProv.lastFetchedAt ? undefined : "manual" as const,
                   name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : m.id.trim(),
                   enabled: m.enabled !== false,
                   ...(typeof m.contextWindowTokens === "number" &&
@@ -143,25 +150,10 @@ export class ConfigStore {
         activeModelId = modelId;
       }
 
-      // Repair stale/deleted activeProviderId / activeModelId after upgrades or provider edits
-      const activeProv = activeProviderId
-        ? providers.find((p) => p.id === activeProviderId && p.enabled && p.models.some((m) => m.enabled))
-        : undefined;
-      if (!activeProv) {
-        const fallbackProv = providers.find((p) => p.enabled && p.models.some((m) => m.enabled));
-        const nextProvId = fallbackProv?.id ?? null;
-        const nextModId = fallbackProv?.models.find((m) => m.enabled)?.id ?? null;
-        if (nextProvId !== activeProviderId || nextModId !== activeModelId) {
-          needsMigrationPersist = true;
-          activeProviderId = nextProvId;
-          activeModelId = nextModId;
-        }
-      } else if (!activeModelId || !activeProv.models.some((m) => m.id === activeModelId && m.enabled)) {
-        const nextModId = activeProv.models.find((m) => m.enabled)?.id ?? null;
-        if (nextModId !== activeModelId) {
-          needsMigrationPersist = true;
-          activeModelId = nextModId;
-        }
+      const defaults = modelDefaults({ providers, activeProviderId, activeModelId });
+      if (defaults.activeProviderId !== activeProviderId || defaults.activeModelId !== activeModelId) {
+        needsMigrationPersist = true;
+        ({ activeProviderId, activeModelId } = defaults);
       }
 
       const migrated: AgentConfig = {
@@ -329,32 +321,7 @@ export class ConfigStore {
         : this.config.hardConstraints,
     };
 
-    // Ensure activeProviderId / activeModelId remain valid if providers changed
-    if (next.activeProviderId) {
-      const prov = next.providers.find((p) => p.id === next.activeProviderId && p.enabled);
-      if (!prov) {
-        next.activeProviderId = null;
-        next.activeModelId = null;
-      } else if (
-        next.activeModelId &&
-        !prov.models.some((m) => m.id === next.activeModelId && m.enabled)
-      ) {
-        const firstEnabled = prov.models.find((m) => m.enabled);
-        next.activeModelId = firstEnabled?.id ?? null;
-      }
-    }
-
-    if (!next.activeProviderId || !next.activeModelId) {
-      for (const p of next.providers) {
-        if (!p.enabled) continue;
-        const first = p.models.find((m) => m.enabled);
-        if (first) {
-          next.activeProviderId = p.id;
-          next.activeModelId = first.id;
-          break;
-        }
-      }
-    }
+    Object.assign(next, modelDefaults(next));
 
     // Commit only after the atomic rename. A failed disk write must leave
     // both running sessions and the preferences screen on the previous values.
@@ -415,39 +382,11 @@ export class ConfigStore {
     providerId?: string;
     modelId?: string;
   }): ResolvedLlmConfig | null {
-    const provId = override?.providerId || this.config.activeProviderId;
-    const modId = override?.modelId || this.config.activeModelId;
-
-    let prov = provId
-      ? this.config.providers.find(
-          (p) => p.id === provId && p.enabled && p.models.some((m) => m.enabled)
-        )
-      : undefined;
-
-    // If modelId was explicitly requested WITHOUT an explicit providerId (or that provider is gone),
-    // find an enabled provider owning that enabled model.
-    if (
-      override?.modelId &&
-      (!prov || (!override.providerId && !prov.models.some((m) => m.enabled && m.id === override.modelId)))
-    ) {
-      const owner = this.config.providers.find(
-        (p) => p.enabled && p.models.some((m) => m.id === override.modelId && m.enabled)
-      );
-      if (owner) prov = owner;
-    }
-
-    if (!prov) {
-      prov = this.config.providers.find(
-        (p) => p.enabled && p.models.some((m) => m.enabled)
-      );
-    }
-    if (!prov) return null;
-
-    const model =
-      (modId ? prov.models.find((m) => m.id === modId && m.enabled) : undefined) ||
-      prov.models.find((m) => m.enabled);
-
-    if (!model) return null;
+    // A running request may only use its selected provider. The renderer
+    // resolves and displays a new default before a user-initiated send.
+    const selected = selectModel(this.config, override, false);
+    if (!selected) return null;
+    const { provider: prov, model } = selected;
 
     return {
       providerId: prov.id,

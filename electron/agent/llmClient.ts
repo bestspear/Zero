@@ -39,11 +39,11 @@ export interface LlmRequestOptions {
   requestTimeoutMs?: number;
   /** Max idle gap between SSE progress events / timeout for a JSON response. Defaults to 120s. */
   streamInactivityTimeoutMs?: number;
-  /** Max automatic retries on timeout, 408/429/5xx, or transient transport errors. Defaults to 3, or 8 for interactive connection failures. */
+  /** Max retries for transient failures after the initial request. Defaults to 10. */
   maxRetries?: number;
-  /** Base exponential backoff delay in ms. Defaults to 1500ms. */
+  /** Base exponential backoff delay in ms. Defaults to 5000ms. */
   retryBaseDelayMs?: number;
-  /** Custom cap for backoff and Retry-After. By default honor server delays up to 5 minutes. */
+  /** Custom cap for backoff and Retry-After. Defaults to 60s for backoff and 5 minutes for server delays. */
   retryMaxDelayMs?: number;
 }
 
@@ -99,6 +99,13 @@ function isAuthOrQuotaError(errText: string): boolean {
   );
 }
 
+function missingModel(body: string) {
+  if (/\bmodel_not_found\b|\bnot found or not available\b|\bunknown model\b|模型.{0,80}不存在/i.test(body)) return true;
+  // A busy model service can also report "not available" during an outage.
+  if (/temporar(?:y|ily)|right now|try again|model service/i.test(body)) return false;
+  return /\b(?:model|deployment)\b.{0,180}\b(?:not found|does not exist|not available)\b/i.test(body);
+}
+
 function isThinkingParamRejection(
   status: number,
   errText: string,
@@ -109,6 +116,7 @@ function isThinkingParamRejection(
   if (
     isContextOverflowError(errText) ||
     isAuthOrQuotaError(errText) ||
+    missingModel(errText) ||
     /(image_url|inlineData|does not support image|image.{0,24}not supported|vision.{0,24}not supported|multimodal.{0,24}not supported)/i.test(
       errText
     )
@@ -281,11 +289,10 @@ function safeJsonParseWithError(raw: unknown): {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 const STREAM_INACTIVITY_TIMEOUT_MS = 120_000;
-const DEFAULT_MAX_RETRIES = 3;
-const NETWORK_RETRIES = 8;
+const DEFAULT_MAX_RETRIES = 10;
 const MAX_SERVER_WAIT_MS = 300_000;
-const DEFAULT_RETRY_BASE_DELAY_MS = 1_500;
-const DEFAULT_RETRY_MAX_DELAY_MS = 30_000;
+const DEFAULT_RETRY_BASE_DELAY_MS = 5_000;
+const DEFAULT_RETRY_MAX_DELAY_MS = 60_000;
 
 export class LlmTimeoutError extends Error {
   readonly phase: "request" | "stream";
@@ -370,7 +377,7 @@ async function fetchWithTimeout(
 
 // Bound headers, body reads and retry preparation independently. Reject on
 // cancellation even when a transport or an async refresh ignores the signal.
-function awaitWithSignal<T>(
+export function awaitWithSignal<T>(
   pending: Promise<T>,
   signal: AbortSignal,
   timeoutMs?: number,
@@ -451,6 +458,15 @@ export function describeModelFailure(err: unknown, zh: boolean, key = ""): strin
   if (status === 429 || /rate.?limit|\b429\b/i.test(body)) {
     return zh ? "模型请求受到限流，请稍后继续或切换模型。" : "Rate limit reached. Try again later or switch models.";
   }
+  if (missingModel(body)) {
+    return zh
+      ? "当前供应商找不到该模型或未开放访问。请在设置中拉取模型，再为当前对话重新选择模型。"
+      : "Model not found or unavailable from this provider. Fetch models in Settings and choose a model for this chat.";
+  }
+  if (status === 404) {
+    return zh ? "找不到模型接口（404），请检查供应商的 API Base URL 和接口协议。"
+      : "Model endpoint not found (404). Check the provider's API Base URL and protocol.";
+  }
   if (err instanceof LlmTimeoutError || status === 408 || status === 504) {
     return zh ? "等待模型回复超时，请检查网络或切换模型后继续。" : "Model response timed out. Check your connection or switch models.";
   }
@@ -490,6 +506,7 @@ function classifyRetryableError(
     };
   }
   if (err instanceof LlmHttpError) {
+    if (missingModel(err.rawBody)) return { retryable: false, reason: "model not found" };
     if (exhaustedQuota.test(err.rawBody) || rejectedCredentials.test(err.rawBody)) {
       return { retryable: false, reason: "quota or credentials" };
     }
@@ -503,6 +520,7 @@ function classifyRetryableError(
     return { retryable: false, reason: `HTTP ${err.status}` };
   }
   if (err instanceof LlmStreamError) {
+    if (missingModel(err.message)) return { retryable: false, reason: "model not found" };
     if (canReplay && !exhaustedQuota.test(err.message) && !rejectedCredentials.test(err.message) &&
         !/(authentication|billing|payment|\b40[123]\b)/i.test(err.message) &&
         /(timeout|timed out|rate.?limit|overloaded|temporarily unavailable|server_error|internal_error|bad gateway|service unavailable|connection reset|ECONNRESET|\b(408|425|429|500|502|503|504|52[0-49])\b)/i.test(err.message)) {
@@ -1192,6 +1210,7 @@ async function callOpenAiCompatible(
     lastRetryAfterMs = parseRetryAfterMs(attempt.headers);
     lastErrText = await readResponseBody(handle, signal, Math.min(reqTimeoutMs, 15_000)).catch(() => "");
     handle.cleanup();
+    if (missingModel(lastErrText)) throw new LlmHttpError("LLM API error", lastStatus, lastErrText);
     // Older compatible endpoints can reject this optional field. Retry
     // the same model and thinking tier once, without changing its history.
     if (
@@ -2396,8 +2415,7 @@ export async function callLlm(
       const visible = (emittedText && !!cb?.onTextDelta) || (emittedThinking && !!cb?.onThinkingDelta);
       const cls = classifyRetryableError(err, signal, !visible || !!cb?.onRetry);
       const kind = retryKind(err, cls.reason);
-      const maxRetries = cb?.retryGate && options?.maxRetries === undefined && kind === "network" && !visible
-        ? NETWORK_RETRIES : resolvedOpts.maxRetries;
+      const { maxRetries } = resolvedOpts;
       if (!cls.retryable || attempt >= maxRetries ||
           (options?.retryMaxDelayMs === undefined && (cls.retryAfterMs ?? 0) > MAX_SERVER_WAIT_MS)) {
         throw err;
@@ -2437,29 +2455,31 @@ export async function callLlmTextOnly(
   systemPrompt: string,
   userContent: string,
   signal: AbortSignal,
-  onCompleted?: (response: LlmResponse) => void
+  onCompleted?: (response: LlmResponse) => void,
+  refreshConnection?: () => Promise<ResolvedLlmConfig>
 ): Promise<string> {
   const modelLower = config.model.toLowerCase();
   const isOpenAiReasoning = /(^|\/)(o1|o3|o4|gpt-5)/i.test(modelLower);
   const isAlwaysReasoning =
     isOpenAiReasoning ||
     /(deepseek-reasoner|deepseek-r1|qwq|kimi-k2|gemini-2\.5|gemini-3)/i.test(modelLower);
+  const messages: MiddleMessage[] = [{ role: "user", content: userContent, timestamp: Date.now() }];
+  const summaryConfig = (connection: ResolvedLlmConfig): ResolvedLlmConfig => ({
+    ...connection,
+    temperature: 0.1,
+    thinkingEnabled: isOpenAiReasoning,
+    thinkingEffort: "low",
+    // Always-reasoning models consume hidden thinking tokens from maxOutputTokens;
+    // clamping to 1200 starves the answer and breaks context compaction!
+    maxOutputTokens: isAlwaysReasoning
+      ? Math.max(4096, Math.min(8192, config.maxOutputTokens || 4096))
+      : Math.min(1600, Math.max(1200, config.maxOutputTokens || 1200)),
+  });
   const res = await callLlm(
-    {
-      ...config,
-      temperature: 0.1,
-      thinkingEnabled: isOpenAiReasoning,
-      thinkingEffort: "low",
-      // Always-reasoning models consume hidden thinking tokens from maxOutputTokens;
-      // clamping to 1200 starves the answer and breaks context compaction!
-      maxOutputTokens: isAlwaysReasoning
-        ? Math.max(4096, Math.min(8192, config.maxOutputTokens || 4096))
-        : Math.min(1600, Math.max(1200, config.maxOutputTokens || 1200)),
-    },
-    systemPrompt,
-    [{ role: "user", content: userContent, timestamp: Date.now() }],
-    [],
-    signal
+    summaryConfig(config), systemPrompt, messages, [], signal,
+    refreshConnection ? {
+      beforeRetry: async () => ({ config: summaryConfig(await refreshConnection()), systemPrompt, messages, tools: [] }),
+    } : undefined
   );
   onCompleted?.(res);
   return res.text;

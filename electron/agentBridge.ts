@@ -723,10 +723,19 @@ export class AgentBridge {
       !!provider && provider.protocol === params.protocol && provider.baseUrl === params.baseUrl.trim() &&
       provider.apiKey === params.apiKey.trim() && provider.lastFetchedAt === original?.lastFetchedAt &&
       JSON.stringify(provider.models) === JSON.stringify(original?.models);
-    const result = await fetchProviderModels(
+    const pending = fetchProviderModels(
       { ...params, existingModels: original?.models ?? params.existingModels },
       () => stillCurrent(findProvider())
     );
+    const refreshes = this.configStore.modelRefreshes;
+    const id = params.providerId;
+    refreshes.set(id, pending);
+    let result: FetchModelsResult;
+    try {
+      result = await pending;
+    } finally {
+      if (refreshes.get(id) === pending) refreshes.delete(id);
+    }
     if (!result.ok) return result;
 
     // Discovery may outlive the editor. Never restore a deleted provider, old

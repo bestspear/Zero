@@ -1,3 +1,4 @@
+import { selectModel } from "../../shared/modelSelection";
 import { hasUnresolvedPlan } from "../../shared/planning";
 import { CONVERSATION_TITLE_COLORS } from "../../shared/contracts/agent";
 import { computeCompactionTriggerTokens, MAX_CONTEXT_WINDOW_TOKENS } from "../../shared/compaction";
@@ -676,38 +677,16 @@ export function resolveConversationModel(
 } | null {
   if (!config) return null;
   const defaultCtx = config.contextWindowTokens || 200_000;
-  const pack = (prov: ProviderConfig, mod: ConfiguredModel) => ({
-    providerId: prov.id,
-    providerName: prov.name,
-    modelId: mod.id,
-    contextWindowTokens: mod.contextWindowTokens,
-    effectiveContextWindowTokens: mod.contextWindowTokens || defaultCtx,
-  });
-
-  if (conv?.providerId && conv?.modelId) {
-    const prov = config.providers.find((p) => p.id === conv.providerId && p.enabled);
-    const mod = prov?.models.find((m) => m.id === conv.modelId && m.enabled);
-    if (prov && mod) return pack(prov, mod);
-  } else if (conv?.modelId) {
-    const prov = config.providers.find(
-      (p) => p.enabled && p.models.some((m) => m.id === conv.modelId && m.enabled)
-    );
-    const mod = prov?.models.find((m) => m.id === conv.modelId && m.enabled);
-    if (prov && mod) return pack(prov, mod);
-  }
-
-  if (config.activeProviderId && config.activeModelId) {
-    const prov = config.providers.find((p) => p.id === config.activeProviderId && p.enabled);
-    const mod = prov?.models.find((m) => m.id === config.activeModelId && m.enabled);
-    if (prov && mod) return pack(prov, mod);
-  }
-
-  for (const p of config.providers) {
-    if (!p.enabled) continue;
-    const first = p.models.find((m) => m.enabled);
-    if (first) return pack(p, first);
-  }
-  return null;
+  const selected = selectModel(config, conv);
+  if (!selected) return null;
+  const { provider, model } = selected;
+  return {
+    providerId: provider.id,
+    providerName: provider.name,
+    modelId: model.id,
+    contextWindowTokens: model.contextWindowTokens,
+    effectiveContextWindowTokens: model.contextWindowTokens || defaultCtx,
+  };
 }
 
 /**
@@ -778,15 +757,28 @@ function syncContextWindowOnBreakdowns(
 // never restore an earlier budget or override a more recent model selection.
 function applyConfigSnapshot(state: AppState, config: AgentConfig) {
   if ((state.agentConfig?.revision ?? 0) > (config.revision ?? 0)) return {};
+  // Re-pin removed models even if a new catalog arrived during a send.
+  // A temporary disable/enable without a send still preserves the old pin.
+  let changed = false;
+  const conversations = state.conversations.map(c => {
+    if (!c.providerId || !c.modelId) return c;
+    const provider = config.providers.find(p => p.id === c.providerId);
+    if (!provider || provider.models.some(m => m.id === c.modelId)) return c;
+    const replacement = selectModel(config, c, false);
+    if (!replacement) return c;
+    changed = true;
+    return { ...c, modelId: replacement.model.id };
+  });
   return {
     agentConfig: config,
+    ...(changed ? { conversations } : {}),
     // Disabling the default can select a fallback. Re-enabling that old
     // option later must not silently switch new chats back to it.
     lastSelectedModel: config.activeProviderId && config.activeModelId
       ? { providerId: config.activeProviderId, modelId: config.activeModelId }
       : null,
     contextByConversation: syncContextWindowOnBreakdowns(
-      state.conversations, config, state.contextByConversation
+      conversations, config, state.contextByConversation
     ),
   };
 }
@@ -1887,7 +1879,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     // Step 1: Hydrate config, skills, sessions & active runs BEFORE triggering auto-resume
     // so live auto-resumed runs are never overwritten by stale pre-resume snapshots.
-    const [config, skills, coreTools, mcpServers, runningTasks, subRecords, backendSessions, usageSnap] =
+    const [initialConfig, skills, coreTools, mcpServers, runningTasks, subRecords, backendSessions, usageSnap] =
       await Promise.all([
         agentDesktopBridge.getConfig(),
         agentDesktopBridge.getSkills(),
@@ -1965,6 +1957,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     for (const sub of Object.values(get().subagentsById)) restoreLiveSub(sub);
 
+    const latestConfig = get().agentConfig;
+    const config = latestConfig && (latestConfig.revision ?? 0) > (initialConfig.revision ?? 0)
+      ? latestConfig : initialConfig;
     const backendDefault =
       config.activeProviderId && config.activeModelId
         ? resolveConversationModel(
@@ -2027,37 +2022,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         // without adding plan blocks to this or earlier replies.
         const plan = backendPlanByConv.get(c.id);
         if (plan) next = { ...next, currentPlan: plan };
-        // Keep valid existing pinned session models untouched; migrate stale/deleted ones cleanly!
-        if (next.providerId && next.modelId) {
-          const exactValid = config.providers.some(
-            (p) =>
-              p.id === next.providerId &&
-              p.enabled &&
-              p.models.some((m) => m.id === next.modelId && m.enabled)
-          );
-          if (exactValid) return next;
-          // Legacy provider ID changed or disabled: try matching the same modelId on any enabled provider
-          const remappedByModel = resolveConversationModel({ modelId: next.modelId }, config);
-          if (remappedByModel) {
-            return { ...next, providerId: remappedByModel.providerId, modelId: remappedByModel.modelId };
-          }
-        }
-        const fromBackend = backendModelByConv.get(c.id);
-        if (fromBackend?.model) {
-          const matched = resolveConversationModel(
-            { providerId: fromBackend.providerId, modelId: fromBackend.model },
-            config
-          );
-          if (matched) {
-            return { ...next, providerId: matched.providerId, modelId: matched.modelId };
-          }
-        }
-        // Pin the resolved default onto EVERY existing session lacking a valid pinned model so
-        // later model switches in another session NEVER silently drift existing sessions.
-        if (defaultModel) {
-          return { ...next, providerId: defaultModel.providerId, modelId: defaultModel.modelId };
-        }
-        return next;
+        // Keep a valid local choice, then prefer the session's saved pair.
+        // Never discard a known provider ID just to match a model by name.
+        const saved = backendModelByConv.get(c.id);
+        const backend = { providerId: saved?.providerId, modelId: saved?.model };
+        const exact = (p: Pick<Conversation, "providerId" | "modelId">) => p.providerId && p.modelId &&
+          config.providers.some(provider => provider.enabled && provider.id === p.providerId &&
+            provider.models.some(m => m.enabled && m.id === p.modelId));
+        if (exact(next)) return next;
+        if (exact(backend)) return { ...next, ...backend };
+        const pin = next.providerId || (!backend.providerId && next.modelId) ? next : backend;
+        const matched = resolveConversationModel(pin, config);
+        return matched ? { ...next, providerId: matched.providerId, modelId: matched.modelId } : next;
       }),
     }));
 
@@ -3641,7 +3617,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     cancellingConversationIds.delete(conv.id);
     try {
       const resolvedModel = resolveConversationModel(conv, state.agentConfig);
-      if (resolvedModel && (!conv.providerId || !conv.modelId)) {
+      if (resolvedModel && (conv.providerId !== resolvedModel.providerId || conv.modelId !== resolvedModel.modelId)) {
         set((s) => ({
           conversations: s.conversations.map((c) =>
             c.id === conv.id

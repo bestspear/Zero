@@ -19,6 +19,7 @@ await build({
       export * from "./electron/agent/llmClient";
       export * from "./electron/agent/modelRetry";
       export * from "./electron/agent/messageSanitizer";
+      export { selectModel } from "./shared/modelSelection";
     `,
     resolveDir: process.cwd(),
   },
@@ -44,6 +45,7 @@ const {
   fetchProviderModels,
   isContextOverflowError,
   sanitizeMiddleMessages,
+  selectModel,
   validateMessageProtocol,
 } = createRequire(import.meta.url)(outfile);
 
@@ -803,7 +805,9 @@ test("offline attempts have a bounded budget, with one wake per delay even on do
     onRetry(info) {
       assert.equal(info.kind, "network");
       assert.equal(info.attempt, ids.size + 1);
-      assert.equal(info.maxRetries, 8);
+      assert.equal(info.maxRetries, 10);
+      const base = Math.min(60_000, 5_000 * 2 ** (info.attempt - 1));
+      assert.ok(info.delayMs >= base * 0.85 && info.delayMs <= Math.min(60_000, base * 1.15));
       assert.ok(!ids.has(info.id));
       ids.add(info.id);
       assert.equal(gate.retryNow(info.id), true);
@@ -811,8 +815,53 @@ test("offline attempts have a bounded budget, with one wake per delay even on do
       gate.networkRestored();
     },
   }), /fetch failed/);
-  assert.equal(ids.size, 8);
-  assert.equal(fetch.mock.callCount(), 9);
+  assert.equal(ids.size, 10);
+  assert.equal(fetch.mock.callCount(), 11);
+});
+
+test("HTTP 503 retries ten times with exponential backoff even without an interactive gate", { timeout: 2000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
+  t.mock.method(Math, "random", () => 0.5); // Neutral jitter to check the base delays exactly.
+  const times = [];
+  t.mock.method(globalThis, "fetch", async () => {
+    times.push(Date.now());
+    return new Response("temporarily unavailable", { status: 503 });
+  });
+  await assert.rejects(chat({}, {
+    onRetry(info) {
+      assert.equal(info.kind, "busy");
+      assert.equal(info.attempt, times.length);
+      assert.equal(info.maxRetries, 10);
+      t.mock.timers.tick(info.delayMs);
+    },
+  }), /503/);
+  assert.deepEqual(times.slice(1).map((time, i) => time - times[i]), [
+    5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000,
+  ]);
+});
+
+test("a partial reply and a subsequent outage share one retry budget", async t => {
+  const gate = new ModelRetryGate();
+  let attempts = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (++attempts === 1) return streamingResponse(sse(
+      delta({ content: "unfinished" }), { error: { code: 503, message: "try later" } }
+    ));
+    if (attempts <= 10) throw new TypeError("fetch failed");
+    return Response.json({ choices: [{ message: { content: "recovered" } }] });
+  });
+  const answer = await chat({}, {
+    retryGate: gate,
+    onTextDelta() {},
+    onRetry(info) {
+      assert.equal(info.hadPartialOutput, info.attempt === 1);
+      assert.equal(info.maxRetries, 10);
+      assert.equal(gate.retryNow(info.id), true);
+    },
+  });
+  assert.equal(answer.text, "recovered");
+  assert.equal(answer.metrics.retryCount, 10);
+  assert.equal(attempts, 11);
 });
 
 test("network restoration cannot wake another run's overload or bypass a cancelled delay", async () => {
@@ -833,7 +882,7 @@ test("network restoration cannot wake another run's overload or bypass a cancell
   await assert.rejects(busy, { name: "AbortError" });
 });
 
-test("server-directed waits are never cut to the ordinary 30s cap or skipped on reconnect", { timeout: 2000 }, async t => {
+test("server-directed waits are never cut to the ordinary 60s cap or skipped on reconnect", { timeout: 2000 }, async t => {
   const gate = new ModelRetryGate();
   const fetch = t.mock.method(globalThis, "fetch", async () =>
     new Response("busy", { status: 503, headers: { "Retry-After": "90" } }));
@@ -921,4 +970,75 @@ test("an incomplete saved base URL never turns an API route into a hostname", as
     }
   }
   assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("permanent model errors bypass parameter probes and retries, unlike endpoint errors", async t => {
+  const bad = { error: { type: "invalid_request_error", message: "Model qwen not found or not available" } };
+  const replies = [
+    Response.json(bad, { status: 400 }),
+    Response.json(bad, { status: 503 }),
+    streamingResponse(sse({ error: { code: "model_not_found", message: "unrecognized ID" } })),
+    new Response("Not found", { status: 404 }),
+  ];
+  const fetch = t.mock.method(globalThis, "fetch", async () => replies.shift());
+  for (let i = 0; i < 4; i++) {
+    await assert.rejects(reconnect(), error => {
+      assert.match(describeModelFailure(error, true), i === 3 ? /Base URL/ : /重新选择模型/);
+      return true;
+    });
+    assert.equal(fetch.mock.callCount(), i + 1);
+  }
+});
+
+test("a temporarily unavailable model still reconnects", async t => {
+  let count = 0;
+  t.mock.method(globalThis, "fetch", async () => ++count === 1
+    ? new Response("The model is temporarily not available", { status: 503 })
+    : Response.json({ choices: [{ message: { content: "back" } }] }));
+  assert.equal((await reconnect()).text, "back");
+  assert.equal(count, 2);
+});
+
+test("a deleted provider cannot redirect a chat to a namesake ahead of its configured default", () => {
+  const fallback = { ...model, id: "default" };
+  const catalog = {
+    providers: [
+      { ...provider, id: "namesake", models: [model] },
+      { ...provider, id: "active", models: [fallback] },
+    ],
+    activeProviderId: "active", activeModelId: fallback.id,
+  };
+  const pin = { providerId: "removed", modelId: model.id };
+  assert.equal(selectModel(catalog, pin).provider.id, "active");
+  assert.equal(selectModel(catalog, pin, false), null);
+  assert.equal(selectModel(catalog, { ...pin, providerId: "namesake" }).provider.id, "namesake");
+});
+
+test("catalog replacement preserves manual and legacy entries without routing to retired models", async t => {
+  const path = join(root, "catalog-replacement");
+  const old = new ConfigStore(path);
+  old.upsertProvider({
+    ...provider, lastFetchedAt: 1, models: [
+      { ...model, source: "catalog" }, { ...model, id: "legacy" },
+      { ...model, id: "custom", source: "catalog", contextWindowTokens: 345678 },
+      { ...model, id: "alias", source: "manual" },
+    ],
+  });
+  const configStore = new ConfigStore(path);
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: [{ id: "new" }] }));
+  const result = await AgentBridge.prototype.fetchModelsForProvider.call(
+    { configStore }, { ...provider, providerId: provider.id }
+  );
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.models.map(m => [m.id, m.enabled]), [
+    ["new", true], ["legacy", false], ["custom", false], ["alias", true],
+  ]);
+  assert.equal(result.models.find(m => m.id === "custom").contextWindowTokens, 345678);
+  const restored = new ConfigStore(path);
+  const pin = { providerId: provider.id, modelId: model.id };
+  assert.equal(restored.resolveLlmConfig(pin).model, "new");
+  restored.upsertProvider({ ...provider, id: "duplicate", models: [model] });
+  restored.deleteProvider(provider.id);
+  assert.equal(restored.resolveLlmConfig(pin), null);
+  assert.equal(restored.resolveLlmConfig().providerId, "duplicate");
 });

@@ -1153,7 +1153,7 @@ export const Composer = React.memo(function Composer() {
                 type="button"
                 data-composer-control="model"
                 aria-label={modelLabel}
-                title={modelLabel}
+                title={activeModelDisplay ? `${activeModelDisplay.providerName} · ${modelLabel}` : modelLabel}
                 aria-expanded={openMenu === "model"}
                 onClick={() => setOpenMenu(openMenu === "model" ? null : "model")}
                 className="inline-flex h-7 min-w-0 items-center gap-1.5 rounded-lg px-2 text-[12px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"

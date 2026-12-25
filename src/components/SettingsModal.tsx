@@ -392,52 +392,50 @@ export const SettingsModal: React.FC = () => {
     return ++fetchSeqRef.current;
   };
 
-  const persistCurrentProvider = async (nextModels?: ConfiguredModel[]) => {
-    if (!providerDraft) return;
+  const persistCurrentProvider = async (nextModels?: ConfiguredModel[], fetchList = false) => {
+    if (!providerDraft || !selectedProvider) return;
+    const { id, protocol, baseUrl, apiKey } = providerDraft;
+    if (fetchList && pendingModelLists.has(id)) return;
     const seq = invalidateModelList();
-    if (!nextModels && !validProviderBaseUrl(providerDraft.baseUrl)) {
+    const connectionChanged = selectedProvider.protocol !== protocol ||
+      selectedProvider.baseUrl !== baseUrl || selectedProvider.apiKey !== apiKey;
+    if ((!nextModels || connectionChanged) && !validProviderBaseUrl(baseUrl)) {
+      if (nextModels) setProvModels(selectedProvider.models);
       setFetchStatus({ ok: false, msg: modelListError("Invalid API Base URL", isZh) });
       return;
     }
     setProviderWriteFailed(false);
-    try {
-      await upsertProvider({ ...providerDraft, models: nextModels ?? provModels });
-      if (fetchSeqRef.current !== seq) return;
+    const models = nextModels ?? provModels;
+    const save = upsertProvider({ ...providerDraft, models }).then(() => {
+      if (fetchList || fetchSeqRef.current !== seq) return;
       setProvSaved(true);
       setTimeout(() => {
         if (fetchSeqRef.current === seq) setProvSaved(false);
       }, 1400);
-    } catch (err) {
-      if (fetchSeqRef.current !== seq) return;
-      if (nextModels && selectedProvider) setProvModels(selectedProvider.models);
-      setFetchStatus({ ok: false, msg: err instanceof Error ? err.message : String(err) });
-    }
-  };
+    }).catch(err => {
+      if (nextModels && fetchSeqRef.current === seq) setProvModels(selectedProvider.models);
+      throw err;
+    });
 
-  const handleFetchModels = async () => {
-    if (!providerDraft) return;
-    const id = providerDraft.id;
-    if (pendingModelLists.has(id)) return;
-    if (!validProviderBaseUrl(providerDraft.baseUrl)) {
-      setFetchStatus({ ok: false, msg: modelListError("Invalid API Base URL", isZh) });
+    // A new address, protocol or key may expose an entirely different catalog.
+    // Gateways configured only with manual aliases need no discovery endpoint.
+    if (fetchList || (connectionChanged && selectedProvider.lastFetchedAt &&
+        providerDraft.enabled && (apiKey || protocol === "ollama"))) {
+      const pending = save.then(() => fetchProviderModels({
+        providerId: id, protocol, baseUrl, apiKey, existingModels: models,
+      }));
+      pendingModelLists.set(id, pending);
+      await watchModelList(pending, seq);
+      if (pendingModelLists.get(id) === pending) pendingModelLists.delete(id);
       return;
     }
-    setProviderWriteFailed(false);
-    const seq = ++fetchSeqRef.current;
-    setProvSaved(false);
-    setFetchStatus(null);
-    const pending = upsertProvider(providerDraft).then(() =>
-      fetchProviderModels({
-        providerId: id,
-        protocol: providerDraft.protocol,
-        baseUrl: providerDraft.baseUrl,
-        apiKey: providerDraft.apiKey,
-        existingModels: providerDraft.models,
-      })
-    );
-    pendingModelLists.set(id, pending);
-    await watchModelList(pending, seq);
-    if (pendingModelLists.get(id) === pending) pendingModelLists.delete(id);
+    try {
+      await save;
+    } catch (err) {
+      if (fetchSeqRef.current === seq) {
+        setFetchStatus({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+      }
+    }
   };
 
   const handleAddManualModel = async () => {
@@ -461,6 +459,7 @@ export const SettingsModal: React.FC = () => {
     const nextModel: ConfiguredModel = {
       id,
       name: id,
+      source: "manual",
       contextWindowTokens: ctxNum || undefined,
       enabled: true,
     };
@@ -854,7 +853,7 @@ export const SettingsModal: React.FC = () => {
                         <button
                           type="button"
                           disabled={fetchingModels}
-                          onClick={() => void handleFetchModels()}
+                          onClick={() => void persistCurrentProvider(undefined, true)}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1 text-[12px] font-medium text-[var(--accent-fg)] transition hover:opacity-90 disabled:opacity-50"
                         >
                           {fetchingModels ? (

@@ -1,3 +1,4 @@
+import { modelDefaults } from "../../shared/modelSelection";
 import { DEFAULT_HARD_CONSTRAINTS, upgradePlanRule } from "../../shared/planning";
 import type {
   AgentConfig,
@@ -71,13 +72,14 @@ function readWebConfig(): AgentConfig {
     const raw = window.localStorage.getItem(WEB_CONFIG_STORAGE_KEY);
     if (!raw) return DEFAULT_AGENT_CONFIG;
     const config = { ...DEFAULT_AGENT_CONFIG, ...(JSON.parse(raw) as Partial<AgentConfig>) };
-    return { ...config, hardConstraints: config.hardConstraints.map(upgradePlanRule) };
+    return { ...config, ...modelDefaults(config), hardConstraints: config.hardConstraints.map(upgradePlanRule) };
   } catch {
     return DEFAULT_AGENT_CONFIG;
   }
 }
 
-function writeWebConfig(cfg: AgentConfig): AgentConfig {
+function writeWebConfig(config: AgentConfig): AgentConfig {
+  const cfg = { ...config, ...modelDefaults(config) };
   if (typeof window !== "undefined") {
     try {
       window.localStorage.setItem(WEB_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
@@ -291,13 +293,7 @@ export const agentDesktopBridge = {
       const providers = exists
         ? cur.providers.map((p) => (p.id === provider.id ? provider : p))
         : [...cur.providers, provider];
-      const firstEnabled = provider.enabled ? provider.models.find((m) => m.enabled) : undefined;
-      return writeWebConfig({
-        ...cur,
-        providers,
-        activeProviderId: cur.activeProviderId ?? (firstEnabled ? provider.id : null),
-        activeModelId: cur.activeModelId ?? (firstEnabled ? firstEnabled.id : null),
-      });
+      return writeWebConfig({ ...cur, providers });
     }
     const config = await window.zeroDesktop.agent.upsertProvider(provider);
     if (!config) throw new Error("Agent configuration unavailable");
@@ -307,12 +303,7 @@ export const agentDesktopBridge = {
     if (!window.zeroDesktop) {
       const cur = readWebConfig();
       const providers = cur.providers.filter((p) => p.id !== providerId);
-      return writeWebConfig({
-        ...cur,
-        providers,
-        activeProviderId: cur.activeProviderId === providerId ? null : cur.activeProviderId,
-        activeModelId: cur.activeProviderId === providerId ? null : cur.activeModelId,
-      });
+      return writeWebConfig({ ...cur, providers });
     }
     return (await window.zeroDesktop.agent.deleteProvider(providerId)) ?? DEFAULT_AGENT_CONFIG;
   },

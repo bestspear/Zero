@@ -29,7 +29,7 @@ await build({
   }],
 });
 const { fetchProviderModels, AgentBridge } = createRequire(import.meta.url)(outfile);
-const manual = { id: "manual", name: "Custom", contextWindowTokens: 456789, enabled: true };
+const manual = { id: "manual", name: "Custom", source: "manual", contextWindowTokens: 456789, enabled: true };
 const params = { protocol: "openai", baseUrl: "http://127.0.0.1:8787/v1", apiKey: "sk-local", existingModels: [manual] };
 const models = () => Response.json({ data: [{ id: "fresh" }] });
 
@@ -52,7 +52,7 @@ test("model discovery recovers from a 503 and an interrupted response body witho
   const result = await fetchProviderModels({ ...params, baseUrl: "http://127.0.0.1:" + server.address().port + "/v1" });
   assert.equal(calls, 3);
   assert.equal(result.ok, true);
-  assert.deepEqual(result.models, [{ id: "fresh", name: "fresh", enabled: false }, manual]);
+  assert.deepEqual(result.models, [{ id: "fresh", name: "fresh", source: "catalog", enabled: false }, manual]);
 });
 
 test("model-list timeouts cover stuck headers and bodies under one 15-second deadline", async (t) => {
@@ -112,7 +112,7 @@ test("provider deletion, edits or a new manual model cancel scheduled discovery 
   for (const [n, change] of [null, { apiKey: "replacement" }, { baseUrl: "http://127.0.0.1:8888" },
     { models: [manual, { id: "extra", name: "Extra" }] }].entries()) {
     let providers = [provider];
-    const configStore = { getConfig: () => ({ providers }) };
+    const configStore = { getConfig: () => ({ providers }), modelRefreshes: new Map() };
     const pending = AgentBridge.prototype.fetchModelsForProvider.call({ configStore }, { ...params, providerId: "test" });
     await settle();
     providers = change ? [{ ...provider, ...change }] : [];
