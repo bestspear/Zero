@@ -344,6 +344,8 @@ export interface Conversation {
   titleIsCustom?: boolean;
   /** Local sidebar preference. Omitted to follow the current theme's default text color. */
   titleColor?: ConversationTitleColor;
+  /** A final reply arrived while this conversation wasn't being viewed. */
+  unreadCompletion?: boolean;
   workspacePath: string;
   pinned: boolean;
   createdAt: number;

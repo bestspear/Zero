@@ -33,6 +33,7 @@ export interface Messages {
     emptyProjectHint: string;
     unpin: string;
     pin: string;
+    unreadCompletion: string;
     rename: string;
     conversationLabel: string;
     titleColors: Record<ConversationTitleColor | "default", string>;
@@ -333,6 +334,7 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
       emptyProjectHint: "暂无对话",
       unpin: "取消置顶",
       pin: "置顶",
+      unreadCompletion: "任务已完成，尚未查看",
       rename: "重命名",
       conversationLabel: "标记",
       titleColors: {
@@ -674,6 +676,7 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
       emptyProjectHint: "No conversations",
       unpin: "Unpin",
       pin: "Pin",
+      unreadCompletion: "Task completed, unread",
       rename: "Rename",
       conversationLabel: "Label",
       titleColors: {

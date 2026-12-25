@@ -21,7 +21,7 @@ test("nested forks preserve separate worker documents and exclude turns awaiting
   const docs = Object.fromEntries(ids.map((id, i) => [id, { id, conversationId: "root", content: "doc" + i }]));
   const source = {
     id: "root", projectId: "project", title: "Chat", titleColor: "blue", status: "running",
-    activeRunId: "adopting", liveRetry: { id: "reconnect" },
+    activeRunId: "adopting", liveRetry: { id: "reconnect" }, unreadCompletion: true,
     messages: [
       { role: "user", id: "u1", content: "original", attachments: [{ name: "a.png" }] },
       { role: "assistant", id: "m1", runId: "first", status: "done", blocks: [
@@ -36,6 +36,8 @@ test("nested forks preserve separate worker documents and exclude turns awaiting
   const { branch, copies } = forkTimeline(source, docs, "fork", branchTitle(source, [source], false), input);
   assert.equal(branch.titleColor, undefined);
   assert.equal(source.titleColor, "blue");
+  assert.equal(branch.unreadCompletion, undefined);
+  assert.equal(source.unreadCompletion, true);
   assert.equal(branch.status, "idle");
   assert.equal(branch.messages.length, 2);
   assert.equal(branch.liveRetry, undefined);

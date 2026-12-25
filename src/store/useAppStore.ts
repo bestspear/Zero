@@ -1081,6 +1081,7 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
           titleIsCustom: c.titleIsCustom === true || (cleanMessages.length === 0 && Boolean(c.title) &&
             !Object.values(TRANSLATIONS).some(t => t.store.newConversationTitle === c.title)),
           titleColor: CONVERSATION_TITLE_COLORS.find(color => color === c.titleColor),
+          ...(c.unreadCompletion === true ? { unreadCompletion: true } : {}),
           loopRound: Number.isSafeInteger(c.loopRound) && (c.loopRound ?? 0) > 0 ? c.loopRound : undefined,
           workspacePath,
           pinned: Boolean(c.pinned),

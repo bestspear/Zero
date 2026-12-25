@@ -71,6 +71,48 @@ function observeCompletions(t) {
   return notices;
 }
 
+test("each background completion stays unread until that conversation is viewed", t => {
+  const notices = observeCompletions(t);
+  const rows = createSidebarSelector();
+  store.setState({ conversations: [main(), { ...main(), id: "b" }, { ...main(), id: "c" }] });
+  const unread = () => rows(state()).filter(c => c.unreadCompletion).map(c => c.id);
+  for (const conversationId of ["main", "b", "c"]) {
+    const run = { conversationId, runId: "reply-" + conversationId };
+    event("run_started", run);
+    event("run_completed", { ...run, completedResponse: true });
+  }
+  assert.deepEqual(unread(), []);
+  t.mock.timers.tick(250);
+  assert.equal(notices.length, 3);
+  assert.deepEqual(unread(), ["b", "c"]);
+  const before = rows(state());
+  store.setState({ activeConversationId: "c" });
+  assert.deepEqual(unread(), ["b"]);
+  assert.equal(rows(state())[1], before[1]);
+  assert.equal(rows(state())[2].lastUserInputAt, before[2].lastUserInputAt);
+  store.setState({ activeConversationId: "b" });
+  store.setState({ activeConversationId: "main" });
+  assert.deepEqual(unread(), []);
+});
+
+test("a short visit during the notification delay counts, a covered chat remains unseen", t => {
+  observeCompletions(t);
+  store.setState({ conversations: [main(), { ...main(), id: "other" }], activeConversationId: "other" });
+  event("run_started", { runId: "quick" });
+  event("run_completed", { completedResponse: true });
+  store.setState({ activeConversationId: "main" });
+  store.setState({ activeConversationId: "other" });
+  t.mock.timers.tick(250);
+  assert.ok(!main().unreadCompletion);
+  store.setState({ activeConversationId: "main", browserFullView: true });
+  event("run_started", { runId: "covered" });
+  event("run_completed", { completedResponse: true });
+  t.mock.timers.tick(250);
+  assert.ok(main().unreadCompletion);
+  store.setState({ browserFullView: false });
+  assert.ok(!main().unreadCompletion);
+});
+
 test("completion alerts ignore stale, repeated, replayed and non-response events", t => {
   const notices = observeCompletions(t);
   const reply = { completedResponse: true };
@@ -84,6 +126,7 @@ test("completion alerts ignore stale, repeated, replayed and non-response events
   t.mock.timers.tick(1000);
   assert.deepEqual(notices, [{ conversationId: "main", runId: "live" }]);
 
+  store.setState({ activeConversationId: "other" });
   for (const type of ["run_cancelled", "run_error", "run_completed"]) {
     event("run_started", { runId: type });
     event(type);
@@ -99,20 +142,24 @@ test("completion alerts ignore stale, repeated, replayed and non-response events
   event("run_completed", reply);
   t.mock.timers.tick(1000);
   assert.equal(notices.length, 1);
+  assert.ok(!main().unreadCompletion);
 });
 
 test("a queue and worker continuation announce only the final owner reply", async t => {
   const notices = observeCompletions(t);
   await state().sendPrompt("first");
   state().enqueuePrompt("second");
+  store.setState({ activeConversationId: "other" });
   event("run_completed", { completedResponse: true });
   t.mock.timers.tick(1000);
   await tick();
   assert.equal(sent.length, 2);
+  assert.ok(!main().unreadCompletion);
   spawn();
   event("run_completed", { completedResponse: true });
   t.mock.timers.tick(1000);
   assert.deepEqual(notices, []);
+  assert.ok(!main().unreadCompletion);
   child("run_completed", { completedResponse: true });
   callback("a");
   event("run_started", { runId: "run-cb-42-a" });
@@ -121,6 +168,7 @@ test("a queue and worker continuation announce only the final owner reply", asyn
   event("run_completed", { completedResponse: true });
   t.mock.timers.tick(1000);
   assert.deepEqual(notices, [{ conversationId: "main", runId: "run-cb-42-a" }]);
+  assert.ok(main().unreadCompletion);
 });
 
 test("waiting for background work in one chat does not delay another chat's alert", t => {

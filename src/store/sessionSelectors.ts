@@ -15,7 +15,7 @@ export function activeSessionInfo(state: { conversations: Conversation[]; active
 }
 
 export type SidebarSession = Pick<Conversation,
-  "id" | "title" | "titleColor" | "projectId" | "pinned" | "status" | "createdAt"
+  "id" | "title" | "titleColor" | "unreadCompletion" | "projectId" | "pinned" | "status" | "createdAt"
 > & { lastUserInputAt: number };
 
 export function createSidebarSelector() {
@@ -25,9 +25,9 @@ export function createSidebarSelector() {
     if (conversations === previous) return rows;
     const next = conversations.map((conversation, index) => {
       if (conversation === previous?.[index]) return rows[index];
-      const { id, title, titleColor, projectId, pinned, status, createdAt } = conversation;
+      const { id, title, titleColor, unreadCompletion, projectId, pinned, status, createdAt } = conversation;
       const row = {
-        id, title, titleColor, projectId, pinned, status, createdAt,
+        id, title, titleColor, unreadCompletion, projectId, pinned, status, createdAt,
         lastUserInputAt: getConversationUserOrderTime(conversation),
       };
       return shallow(rows[index], row) ? rows[index] : row;

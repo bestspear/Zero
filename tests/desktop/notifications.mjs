@@ -6,6 +6,9 @@ import {
 } from "./helpers.mjs";
 import { eventually, withRelay } from "./relay.mjs";
 
+const row = (page, title) => page.locator("aside").getByRole("group", { name: title, exact: true });
+const dot = (page, title) => row(page, title).locator("[data-unread-completion]");
+
 await withRelay(async ({ url, script, request }) => {
   await desktop(async ({ page: p, app }) => {
     const trackPlayback = () => {
@@ -48,6 +51,7 @@ await withRelay(async ({ url, script, request }) => {
     await draft(p).fill("在另一个会话中保留的草稿");
     second.finish("下周的目标已列出。");
     await notice.waitFor();
+    await dot(p, "项目进度汇总").waitFor();
     assert.equal(await draft(p).inputValue(), "在另一个会话中保留的草稿");
     assert.notEqual(await sessionTitle(p).innerText(), "项目进度汇总");
     const box = await notice.boundingBox();
@@ -68,6 +72,7 @@ await withRelay(async ({ url, script, request }) => {
     await shot("completion");
     await notice.getByRole("button", { name: /项目进度汇总/ }).click();
     await notice.waitFor({ state: "hidden" });
+    await dot(p, "项目进度汇总").waitFor({ state: "detached" });
     assert.equal(await sessionTitle(p).innerText(), "项目进度汇总");
     await p.getByText("下周的目标已列出。", { exact: true }).waitFor();
     console.log("PASS a queue plays the bundled audio once and clicking its banner returns to the right conversation");
@@ -87,6 +92,7 @@ await withRelay(async ({ url, script, request }) => {
     script.push("已完成更新。");
     await send(p, "更新进度。");
     await notice.waitFor();
+    assert.equal(await dot(p, "项目进度汇总").count(), 0);
     assert.deepEqual(await sounds(), []);
     await button(notice, "关闭通知").click();
     await notice.waitFor({ state: "detached" });
@@ -141,11 +147,68 @@ await withRelay(async ({ url, script, request }) => {
     await p.keyboard.press(shortcut + "+n");
     background.finish("确认成功。");
     await eventually(() => app.evaluate(() => !!globalThis.nativeAlert), "no system notification");
+    await dot(p, "项目进度汇总").waitFor();
     assert.equal(await notice.count(), 0);
     await app.evaluate(() => { globalThis.nativeAlert.emit("click"); });
     await p.getByText("确认成功。", { exact: true }).waitFor();
+    await dot(p, "项目进度汇总").waitFor({ state: "detached" });
     assert.equal(await sessionTitle(p).innerText(), "项目进度汇总");
     assert.equal((await sounds()).length, 4);
     console.log("PASS native notification click restores the conversation without a duplicate in-app banner");
+  });
+});
+
+await withRelay(async ({ url, script, request }) => {
+  await desktop(async ({ page: p }, restart) => {
+    await configure(p, url + "/v1", "fixture");
+    await p.keyboard.press(shortcut + "+,");
+    await button(p, "通用与工具").click();
+    for (const name of ["任务完成通知", "任务完成提示音"]) {
+      await p.getByRole("switch", { name }).click();
+    }
+    await p.keyboard.press("Escape");
+    const titles = ["核对月报", "整理会议记录"];
+    script.push({ silent: true }, { silent: true });
+    for (const [i, title] of titles.entries()) {
+      await renameActiveSession(p, title);
+      await send(p, title);
+      await request(i + 1);
+      await p.keyboard.press(shortcut + "+n");
+    }
+    assert.equal(await p.locator("[data-unread-completion]").count(), 0);
+    (await request(2)).finish("会议记录整理完成。");
+    (await request(1)).finish("月报核对完成。");
+    for (const title of titles) await dot(p, title).waitFor();
+    assert.equal(await p.getByRole("status").filter({ hasText: "任务已完成" }).count(), 0);
+    const first = row(p, titles[0]);
+    const bounds = await dot(p, titles[0]).boundingBox();
+    const name = await first.getByText(titles[0], { exact: true }).boundingBox();
+    assert.ok(bounds.width >= 6 && bounds.width <= 9 && bounds.x + bounds.width < name.x);
+    assert.ok(Math.abs(bounds.y + bounds.height / 2 - name.y - name.height / 2) < 1);
+    await first.click({ button: "right" });
+    await p.keyboard.press("Escape");
+    await first.hover();
+    await button(first, "置顶").click();
+    await dot(p, titles[0]).waitFor();
+    await p.mouse.move(400, 300);
+    if (process.env.ZERO_NOTIFICATION_SHOTS) {
+      await p.locator("aside").first().screenshot({ path: join(process.env.ZERO_NOTIFICATION_SHOTS, "unread.png") });
+    }
+    ({ page: p } = await restart());
+    for (const title of titles) await dot(p, title).waitFor();
+    const pinned = row(p, titles[0]);
+    const titleX = async () => (await pinned.getByText(titles[0], { exact: true }).boundingBox()).x;
+    const unreadX = await titleX();
+    await pinned.click();
+    await dot(p, titles[0]).waitFor({ state: "detached" });
+    assert.equal(await titleX(), unreadX);
+    await dot(p, titles[1]).waitFor();
+    await row(p, titles[1]).press("Enter");
+    await dot(p, titles[1]).waitFor({ state: "detached" });
+    await p.keyboard.press(shortcut + "+n");
+    ({ page: p } = await restart());
+    for (const title of titles) await row(p, title).waitFor();
+    assert.equal(await p.locator("[data-unread-completion]").count(), 0);
+    console.log("PASS independent unread dots survive muted notifications, pinning and restart until click or keyboard selection");
   });
 });

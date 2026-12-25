@@ -207,6 +207,7 @@ export const Sidebar: React.FC = () => {
     const menuOpen = menu?.kind === "conversation" && menu.id === conv.id;
     const waitingApproval = conv.status === "waiting_approval" || activity.waitingApproval.has(conv.id);
     const isSessionRunning = conv.status === "running" || activity.running.has(conv.id);
+    const unread = conv.unreadCompletion && !isSessionRunning && !waitingApproval;
 
     return (
       <div
@@ -214,21 +215,25 @@ export const Sidebar: React.FC = () => {
         data-conversation-id={conv.id}
         aria-current={isActive ? "true" : undefined}
         aria-label={conv.title}
+        aria-description={unread ? t.sidebar.unreadCompletion : undefined}
         {...rowActions("conversation", conv.id, () => selectConversation(conv.id), isEditing)}
         className={`group relative flex cursor-pointer items-center gap-2 rounded-lg py-1.5 pr-2 text-[13px] transition-colors focus-visible:outline-1 focus-visible:outline-[var(--border-focus)] ${
-          indented ? "pl-7" : "pl-2.5"
+          indented ? "pl-7" : "pl-6"
         } ${menuOpen ? "ring-1 ring-inset ring-[var(--border-focus)]" : ""} ${
           isActive
             ? "bg-[var(--bg-active)] text-[var(--text-primary)] font-medium"
             : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         }`}
       >
-        {(isSessionRunning || waitingApproval) && (
-          <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-            {!waitingApproval ? (
+        {(isSessionRunning || waitingApproval || unread) && (
+          <span className={`absolute flex size-3.5 items-center justify-center ${indented ? "left-2" : "left-1"}`}>
+            {waitingApproval ? (
+              <span title={locale === "zh-CN" ? "等待审批" : "Awaiting approval"} className="h-2 w-2 rounded-full bg-amber-400" />
+            ) : isSessionRunning ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--text-secondary)]" />
             ) : (
-              <span title={locale === "zh-CN" ? "等待审批" : "Awaiting approval"} className="h-2 w-2 rounded-full bg-amber-400" />
+              <span data-unread-completion aria-hidden="true" title={t.sidebar.unreadCompletion}
+                className="size-[7px] rounded-full bg-blue-500 dark:bg-blue-400" />
             )}
           </span>
         )}

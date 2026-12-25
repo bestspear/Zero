@@ -6,19 +6,47 @@ export interface CompletedTask {
   runId: string;
 }
 
+function setUnread(id: string, unread: boolean) {
+  useAppStore.setState(state => {
+    const index = state.conversations.findIndex(c => c.id === id);
+    if (index < 0 || Boolean(state.conversations[index].unreadCompletion) === unread) return state;
+    const conversations = state.conversations.slice();
+    conversations[index] = { ...conversations[index], unreadCompletion: unread || undefined };
+    return { conversations };
+  });
+}
+
 // A worker can return just after its owner goes idle. Let the callback or
 // the next queued prompt take over before announcing the final reply.
 export function watchTaskCompletions(onComplete: (task: CompletedTask) => void) {
-  const pending = new Map<string, { runId: string; timer?: ReturnType<typeof setTimeout> }>();
+  const pending = new Map<string, { runId: string; seen: boolean; timer?: ReturnType<typeof setTimeout> }>();
   const forget = (id: string) => {
     clearTimeout(pending.get(id)?.timer);
     pending.delete(id);
   };
+  // A visit counts even if the user switches away before the timer fires.
+  // This also covers selection via search, project navigation or a notification.
+  let viewed: string | undefined;
+  const trackView = () => {
+    const state = useAppStore.getState();
+    const covered = state.browserFullView || state.settingsOpen || state.commandPaletteOpen ||
+      state.addProjectModalOpen || state.filePreviewTarget || (typeof document !== "undefined" && document.hidden);
+    const id = covered ? undefined : state.activeConversationId;
+    if (id === viewed) return;
+    viewed = id;
+    if (!id) return;
+    const task = pending.get(id);
+    if (task) task.seen = true;
+    setUnread(id, false);
+  };
+  trackView();
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", trackView);
   const unsubscribe = useAppStore.subscribe((state, previous) => {
+    trackView();
     const end = state.lastTaskEnd;
     if (end && end !== previous.lastTaskEnd) {
       forget(end.conversationId);
-      if (end.notify) pending.set(end.conversationId, { runId: end.runId });
+      if (end.notify) pending.set(end.conversationId, { runId: end.runId, seen: end.conversationId === viewed });
     }
     if (!pending.size) return;
     if (end === previous.lastTaskEnd && state.conversations === previous.conversations &&
@@ -36,6 +64,7 @@ export function watchTaskCompletions(onComplete: (task: CompletedTask) => void) 
       } else if (task.timer === undefined) {
         task.timer = setTimeout(() => {
           pending.delete(id);
+          if (!task.seen) setUnread(id, true);
           onComplete({ conversationId: id, runId: task.runId });
         }, 200);
       }
@@ -43,6 +72,7 @@ export function watchTaskCompletions(onComplete: (task: CompletedTask) => void) 
   });
   return () => {
     unsubscribe();
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", trackView);
     for (const id of pending.keys()) forget(id);
   };
 }
