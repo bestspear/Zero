@@ -50,7 +50,7 @@ function expandHomePath(p: string): string {
   return p;
 }
 
-async function resolveWithin(
+export async function resolveWithin(
   root: string,
   relPath?: string | null,
   allowOutsideRoot = false

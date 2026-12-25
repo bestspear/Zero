@@ -106,6 +106,43 @@ function missingModel(body: string) {
   return /\b(?:model|deployment)\b.{0,180}\b(?:not found|does not exist|not available)\b/i.test(body);
 }
 
+class ImageInputError extends Error {
+  constructor(readonly kind: "unsupported" | "invalid" | "size") {
+    super("Provider rejected image input (" + kind + ")");
+    this.name = "ImageInputError";
+  }
+}
+
+// Check before probing optional parameters. Each probe would resend the full
+// image payload. A mere mention of an image field isn't a permanent rejection.
+function checkImageRejection(messages: MiddleMessage[], body: string, status?: number) {
+  if (!messages.some(m => m.role === "user" && m.images?.some(img => img.base64))) return;
+  if (status && [401, 402, 403, 404, 408, 429, 504].includes(status)) return;
+  if (isAuthOrQuotaError(body) || isContextOverflowError(body) || missingModel(body)) return;
+
+  const text = body.slice(0, 8192).replace(/[_-]+/g, " ").toLowerCase();
+  if (/\b(?:timeout|timed out|temporarily|overloaded|connection reset|econnreset)\b|超时|暂时无法/.test(text)) return;
+  if (status === 413 ||
+      /\b(?:images?|file size|payload|request (?:body|size|entity))\b.{0,32}\b(?:too (?:large|big)|exceeds?|exceeded|larger than)\b/.test(text) ||
+      /\btoo many images\b|(?:图片|图像|请求体).{0,12}(?:过大|太大|超过|超出|过多)/.test(text)) {
+    throw new ImageInputError("size");
+  }
+  if (/\b(?:invalid|corrupt(?:ed)?|malformed|undecodable) (?:base64 |input )?image\b/.test(text) ||
+      /\b(?:unsupported|invalid) (?:image (?:format|type)|mime type|media type|base64)\b/.test(text) ||
+      /\b(?:image (?:format|type|data)|media type|mime type|base64)\b.{0,32}\b(?:invalid|unsupported|not supported|does not match|decoding failed)\b/.test(text) ||
+      /\b(?:failed to|unable to|cannot|could not) (?:decode|parse|process) (?:the |input )?(?:image|base64)\b/.test(text) ||
+      /\bimage (?:does not match|is not valid|is corrupt|could not be decoded)\b/.test(text) ||
+      /(?:图片|图像|base64).{0,10}(?:无效|损坏|解码失败|格式不支持)|不支持.{0,8}(?:图片|图像)格式/.test(text)) {
+    throw new ImageInputError("invalid");
+  }
+  if (/\b(?:does not support|doesn't support|cannot accept|unsupported) (?:input )?(?:modality:?\s*)?["']?(?:images?|vision|multimodal)\b/.test(text) ||
+      /\b(?:images?|vision|multimodal|inline ?data)(?: (?:url|inputs?|modality|content|data|processing)){0,2}["']?(?: (?:is|are))? (?:currently )?(?:not supported|unsupported|not allowed|only supported|not enabled)\b/.test(text) ||
+      /\b(?:text only model|only supports text)\b/.test(text) ||
+      /(?:不支持|无法接收).{0,12}(?:图片|图像|多模态|视觉)|(?:图片|图像|多模态|视觉).{0,12}不(?:受)?支持|仅支持文本/.test(text)) {
+    throw new ImageInputError("unsupported");
+  }
+}
+
 function isThinkingParamRejection(
   status: number,
   errText: string,
@@ -437,6 +474,18 @@ function retryKind(err: unknown, reason: string): ModelRetryState["kind"] {
 // Keep diagnostics from arbitrary provider bodies out of user-facing connection
 // errors. Leave unrelated API and tool errors intact for their normal handlers.
 export function describeModelFailure(err: unknown, zh: boolean, key = ""): string | undefined {
+  if (err instanceof ImageInputError) {
+    if (err.kind === "unsupported") {
+      return zh ? "当前模型或接口不支持图片输入。请切换到支持图片的模型或移除图片后重试。"
+        : "This model or endpoint does not support image input. Switch to a vision model or remove the images and retry.";
+    }
+    if (err.kind === "size") {
+      return zh ? "含图片的请求超过了供应商的大小或数量限制。请压缩图片或分批发送。"
+        : "The request exceeds the provider's size or image count limit. Compress the images or send fewer at a time.";
+    }
+    return zh ? "模型无法读取图片。请将图片重新导出为 PNG 或 JPEG 后再发送。"
+      : "The model could not read the image. Export it as PNG or JPEG and send it again.";
+  }
   const status = err instanceof LlmHttpError ? err.status : undefined;
   const body = err instanceof LlmHttpError ? err.rawBody : err instanceof LlmStreamError ? err.message : "";
   if (status === 402 || exhaustedQuota.test(body)) {
@@ -1210,6 +1259,7 @@ async function callOpenAiCompatible(
     lastRetryAfterMs = parseRetryAfterMs(attempt.headers);
     lastErrText = await readResponseBody(handle, signal, Math.min(reqTimeoutMs, 15_000)).catch(() => "");
     handle.cleanup();
+    checkImageRejection(messages, lastErrText, lastStatus);
     if (missingModel(lastErrText)) throw new LlmHttpError("LLM API error", lastStatus, lastErrText);
     // Older compatible endpoints can reject this optional field. Retry
     // the same model and thinking tier once, without changing its history.
@@ -1288,6 +1338,7 @@ async function callOpenAiCompatible(
       lastRetryAfterMs = parseRetryAfterMs(strippedAttempt.headers);
       lastErrText = await readResponseBody(strippedHandle, signal, Math.min(reqTimeoutMs, 15_000)).catch(() => lastErrText);
       strippedHandle.cleanup();
+      checkImageRejection(messages, lastErrText, lastStatus);
     }
     throw new LlmHttpError("LLM API error", lastStatus, lastErrText, lastRetryAfterMs);
   }
@@ -1748,6 +1799,7 @@ async function callAnthropic(
     anthRetryAfterMs = parseRetryAfterMs(attempt.headers);
     anthLastErr = await readResponseBody(handle, signal, Math.min(reqTimeoutMs, 15_000)).catch(() => "");
     handle.cleanup();
+    checkImageRejection(messages, anthLastErr, anthLastStatus);
     if (idx < anthLadder.length - 1 && isAnthropicHistoryThinkingMismatch(anthLastErr)) {
       steppedDownForHistoryMismatch = true;
       // Jump directly to budget: null for this turn only
@@ -2217,6 +2269,7 @@ async function callGemini(
     gemRetryAfterMs = parseRetryAfterMs(attempt.headers);
     gemLastErr = await readResponseBody(handle, signal, Math.min(reqTimeoutMs, 15_000)).catch(() => "");
     handle.cleanup();
+    checkImageRejection(messages, gemLastErr, gemLastStatus);
     if (
       idx < geminiLadder.length - 1 &&
       isThinkingParamRejection(gemLastStatus, gemLastErr, geminiLadder[idx].mode !== "off")
@@ -2405,6 +2458,7 @@ export async function callLlm(
       };
     } catch (err) {
       if (signal.aborted) throw makeAbortError();
+      if (err instanceof LlmStreamError) checkImageRejection(messages, err.message);
       // Some transports surface an upstream disconnect as AbortError.
       // Only the caller signal denotes a user-initiated Stop or steering.
       if (isAbortError(err)) {

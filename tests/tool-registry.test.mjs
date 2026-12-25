@@ -18,9 +18,9 @@ test("the serialized built-in tools retain their order and reviewed schema and d
     "browser", "fs", "computer", "skill", "exec", "session",
     "artifact", "plan", "subagent", "wait", "mcp",
   ]);
-  // Plan actions share one steps array. Worker plans still require titles.
+  // fs.read advertises supported image formats alongside text.
   const digest = createHash("sha256").update(JSON.stringify(CORE_TOOL_SCHEMAS)).digest("hex");
-  assert.equal(digest, "044aff3a9116f423f5d1984e301a694dd492fe150e6ef41e203028eb46a68cc2");
+  assert.equal(digest, "9e3007544ab1aceba215ea4d6ef9c7fedb3a24b441ce9632fd40033f3fda7cf6");
 });
 
 function context() {
@@ -60,6 +60,68 @@ test("browser defaults to visible navigation and passes the trusted run separate
   ctx.signal = AbortSignal.abort(new Error("stopped"));
   await executeCoreTool("browser", { action: "new_tab" }, ctx);
   assert.equal(calls.length, 0);
+});
+
+const screenshotPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+test("explicit browser screenshot actions return the original image separately from the tool text", async () => {
+  const byteLength = Buffer.byteLength(screenshotPng, "base64");
+  const data = { format: "png", byteLength, dataUrl: "data:image/png;base64," + screenshotPng };
+  let slots = 0;
+  const ctx = {
+    ...context(),
+    reserveImageSlot: () => { slots++; },
+    browserEngine: { executeTool: async name => {
+      assert.equal(name, "browser_screenshot");
+      return { ok: true, data };
+    } },
+  };
+  for (const action of ["screenshot", "browser_screenshot"]) {
+    const result = await executeCoreTool("browser", { action }, ctx);
+    assert.equal(result.ok, true);
+    assert.equal(result.image.name, "browser-screenshot.png");
+    assert.equal(result.image.mimeType, "image/png");
+    assert.equal(result.image.base64, screenshotPng);
+    assert.deepEqual(JSON.parse(result.output), { format: "png", byteLength });
+  }
+  assert.equal(slots, 2);
+  ctx.reserveImageSlot = () => { throw new Error("Too many images"); };
+  const full = await executeCoreTool("browser", { action: "screenshot" }, ctx);
+  assert.equal(full.ok, false);
+  assert.equal(full.image, undefined);
+  assert.equal(full.output, "Too many images");
+});
+
+test("browser screenshots report missing or damaged captures without leaking bytes into tool text", async () => {
+  for (const dataUrl of [undefined, "data:image/png;base64,YnJva2Vu", "data:image/jpeg;base64," + screenshotPng]) {
+    const ctx = {
+      ...context(),
+      browserEngine: { executeTool: async () => ({ ok: true, data: { dataUrl } }) },
+    };
+    const result = await executeCoreTool("browser", { action: "screenshot" }, ctx);
+    assert.equal(result.ok, false);
+    assert.equal(result.category, "web");
+    assert.equal(result.image, undefined);
+    assert.doesNotMatch(result.output, /data:image|YnJva2Vu|iVBOR/);
+  }
+});
+
+test("other browser actions and failed captures never attach images or reserve a slot", async () => {
+  let slots = 0;
+  for (const [action, ok] of [["snapshot", true], ["evaluate", true], ["screenshot", false]]) {
+    const ctx = {
+      ...context(),
+      reserveImageSlot: () => { slots++; },
+      browserEngine: { executeTool: async () => ({
+        ok, data: { dataUrl: "data:image/png;base64," + screenshotPng }, error: "capture failed",
+      }) },
+    };
+    const result = await executeCoreTool("browser", { action }, ctx);
+    assert.equal(result.ok, ok);
+    assert.equal(result.image, undefined);
+    assert.doesNotMatch(result.output, /data:image|iVBOR/);
+  }
+  assert.equal(slots, 0);
 });
 
 test("all built-ins dispatch through their registered handlers with the expected output categories", async () => {

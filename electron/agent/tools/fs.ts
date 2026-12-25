@@ -1,9 +1,11 @@
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { detectImageMimeType, readVisionImageFile } from "../../filePreviewService";
 import {
   listWorkspaceDir,
   readWorkspaceFile,
+  resolveWithin,
   searchWorkspaceFiles,
 } from "../../workspaceService";
 import type { CoreTool } from "./contracts";
@@ -32,7 +34,7 @@ export const fsTool: CoreTool = {
   schema: {
     name: "fs",
     description:
-      "Workspace file ops. Actions: list, read, write, edit(target->replacement), search, mkdir, delete.",
+      "Workspace file ops. Actions: list, read (text or PNG/JPEG/GIF/WebP pixels), write, edit(target->replacement), search, mkdir, delete.",
     parameters: {
       type: "object",
       properties: {
@@ -90,6 +92,19 @@ export const fsTool: CoreTool = {
     }
 
     if (action === "read") {
+      const imageMime = detectImageMimeType(rel);
+      if (imageMime && imageMime !== "image/svg+xml") {
+        ctx.reserveImageSlot?.();
+        const { targetCanon } = await resolveWithin(ctx.workspacePath, rel, Boolean(ctx.fullAccess));
+        const image = await readVisionImageFile(targetCanon, ctx.signal);
+        return {
+          ok: true,
+          category: "file",
+          summary: `读取图片 ${rel}`,
+          output: `Image (${image.mimeType}): ${rel}. Visual data is available for the next reply only.`,
+          image: { path: rel, name: path.basename(rel), ...image },
+        };
+      }
       const file = await readWorkspaceFile(ctx.workspacePath, rel, Boolean(ctx.fullAccess));
       if (file.isBinary) {
         return {

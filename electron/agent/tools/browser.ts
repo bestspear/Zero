@@ -1,4 +1,5 @@
-import type { CoreTool } from "./contracts";
+import { visionImageFromBase64 } from "../../filePreviewService";
+import type { CoreTool, ToolExecutionOutput } from "./contracts";
 import { parseObjectOrJsonString, truncateText } from "./values";
 
 const BROWSER_ACTION_MAP: Record<string, string> = {
@@ -82,19 +83,37 @@ export const browserTool: CoreTool = {
     }
 
     const res = await ctx.browserEngine.executeTool(mapped, toolArgs, ctx.signal, ctx.browserOwner);
+    const summary = `browser.${action}${args.url ? ` ${String(args.url).slice(0, 48)}` : ""}`;
+    let image: ToolExecutionOutput["image"];
+    if (res.ok && mapped === "browser_screenshot") {
+      const dataUrl = (res.data as { dataUrl?: unknown } | undefined)?.dataUrl;
+      const prefix = typeof dataUrl === "string" && /^data:image\/(png|jpeg);base64,/.exec(dataUrl);
+      try {
+        if (!prefix) throw new Error("Missing or unsupported browser screenshot.");
+        const format = prefix[1];
+        ctx.reserveImageSlot?.();
+        image = visionImageFromBase64(dataUrl.slice(prefix[0].length), "browser-screenshot." + format);
+        if (image.mimeType !== "image/" + format) throw new Error("Invalid browser screenshot format.");
+      } catch (error) {
+        return {
+          ok: false,
+          category: "web",
+          summary,
+          output: error instanceof Error ? error.message : "Invalid browser screenshot.",
+        };
+      }
+    }
     const formatted = JSON.stringify(
       res.ok ? res.data : { error: res.error },
-      (k, v) =>
-        k === "dataUrl" && typeof v === "string"
-          ? `${v.slice(0, 64)}... (${v.length} chars)`
-          : v,
+      (k, v) => k === "dataUrl" && typeof v === "string" ? undefined : v,
       2
     );
     return {
       ok: res.ok,
       category: "web",
-      summary: `browser.${action}${args.url ? ` ${String(args.url).slice(0, 48)}` : ""}`,
+      summary,
       output: truncateText(formatted, 10000),
+      ...(image ? { image } : {}),
     };
   },
 };

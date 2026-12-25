@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -175,6 +175,98 @@ async function setup(t, replies = []) {
   });
   return { ...deps, dir, run, engine, events, requests, callbacks, hooks, steer, openBridge };
 }
+
+const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+const readTool = path => ["fs", { action: "read", path }];
+const requestImages = request => request.body.messages.flatMap(m =>
+  Array.isArray(m.content) ? m.content.filter(p => p.type === "image_url").map(p => p.image_url.url) : []);
+
+test("mixed reads attach real image bytes in tool order for one request without saving pixels", async t => {
+  const { dir, run, browserEngine, requests, sessionStore, events } = await setup(t, [
+    calls(readTool("one.jpg"), readTool("note.txt"), readTool("two.gif"), ["browser", { action: "screenshot" }]),
+    calls(readTool("note.txt")), textReply("done"),
+  ]);
+  writeFileSync(join(dir, "one.jpg"), Buffer.from(png, "base64"));
+  writeFileSync(join(dir, "two.gif"), Buffer.from(gif, "base64"));
+  writeFileSync(join(dir, "note.txt"), "sample text");
+  const screenshot = "data:image/png;base64," + png;
+  browserEngine.executeTool = async () => ({ ok: true, data: { dataUrl: screenshot } });
+  await run();
+  assert.deepEqual(requestImages(requests[0]), []);
+  assert.deepEqual(requestImages(requests[1]), [screenshot, "data:image/gif;base64," + gif, screenshot]);
+  const wire = requests[1].body.messages;
+  const start = wire.findIndex(m => m.role === "tool");
+  assert.deepEqual(wire.slice(start, start + 4).map(m => m.tool_call_id), ["call-0", "call-1", "call-2", "call-3"]);
+  assert.match(wire[start + 1].content, /sample text/);
+  assert.deepEqual(requestImages(requests[2]), []);
+  const session = sessionStore.get("main");
+  assert.deepEqual(validateMessageProtocol(session.middleMessages), []);
+  assert.doesNotMatch(JSON.stringify({ session, events }), /Tool images in order|iVBORw0KGgo|R0lGODlh/);
+});
+
+test("an empty model reply retries the exact image that was read even after the file changes", async t => {
+  const { dir, run, requests } = await setup(t, [
+    calls(readTool("chart.png")),
+    () => {
+      writeFileSync(join(dir, "chart.png"), Buffer.from(gif, "base64"));
+      return textReply("");
+    },
+    textReply("done"),
+  ]);
+  writeFileSync(join(dir, "chart.png"), Buffer.from(png, "base64"));
+  await run();
+  assert.deepEqual(requestImages(requests[1]), ["data:image/png;base64," + png]);
+  assert.deepEqual(requestImages(requests[2]), requestImages(requests[1]));
+});
+
+test("unreadable or unauthorized images only produce tool errors, other binaries remain text summaries", async t => {
+  const names = ["invalid.png", "huge.png", "missing.png", "other.bin"];
+  if (process.platform !== "win32") names.push("outside.png");
+  const { dir, run, requests, sessionStore } = await setup(t, [
+    calls(...names.map(readTool)), textReply("done"),
+  ]);
+  writeFileSync(join(dir, "invalid.png"), "bad image");
+  writeFileSync(join(dir, "huge.png"), "");
+  truncateSync(join(dir, "huge.png"), 10 * 1024 * 1024 + 1);
+  writeFileSync(join(dir, "other.bin"), Buffer.from([0, 1]));
+  if (process.platform !== "win32") {
+    const external = join(bundleDir, "fixture.png");
+    writeFileSync(external, Buffer.from(png, "base64"));
+    symlinkSync(external, join(dir, "outside.png"));
+  }
+  await run();
+  assert.deepEqual(requestImages(requests[1]), []);
+  const results = sessionStore.get("main").middleMessages.filter(m => m.role === "tool");
+  assert.match(results[0].content, /Invalid image/);
+  assert.match(results[1].content, /10 MB/);
+  assert.equal(results[2].status, "error");
+  assert.match(results[3].content, /Binary file/);
+  if (process.platform !== "win32") assert.match(results[4].content, /outside workspace/);
+});
+
+test("new steering images take priority over a full batch of parallel image reads", async t => {
+  const paths = Array.from({ length: 9 }, (_, i) => i + ".png");
+  const { dir, run, engine, sessionStore, requests, events } = await setup(t, [
+    calls(...paths.map(readTool)), null, textReply("done"),
+  ]);
+  for (const name of paths) writeFileSync(join(dir, name), Buffer.from(png, "base64"));
+  writeFileSync(join(dir, "new.gif"), Buffer.from(gif, "base64"));
+  const pending = run();
+  await until(() => events.some(e => e.type === "text_delta"), "no image request");
+  assert.equal(requestImages(requests[1]).length, 8);
+  assert.match(JSON.stringify(requests[1].body.messages), /Image limit reached/);
+  sessionStore.enqueueInterjection("main", {
+    id: "new-input", prompt: "compare", createdAt: Date.now(),
+    attachments: [{ id: "new", name: "new.gif", path: "new.gif", kind: "image" }],
+  });
+  engine.notifySessionInterjection("main");
+  await pending;
+  const images = requestImages(requests[2]);
+  assert.equal(images.length, 8);
+  assert.equal(images.at(-1), "data:image/gif;base64," + gif);
+  assert.match(JSON.stringify(requests[2].body.messages), /No image for: call-7/);
+});
 
 test("upgrading the old plan rule preserves custom constraints, empty lists and compression settings", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "zero-plan-config-"));

@@ -1429,6 +1429,30 @@ function visionImageExtension(bytes: Buffer): string | undefined {
     return ".webp";
 }
 
+function validateVisionImage(bytes: Buffer) {
+  if (bytes.length > MAX_VISION_IMAGE_BYTES) throw previewError("EFBIG", "Image exceeds 10 MB");
+  const ext = visionImageExtension(bytes);
+  if (!ext) throw previewError("EFORMAT", "Invalid image. Use PNG, JPEG, GIF or WebP.");
+  return { mimeType: IMAGE_MIMES[ext], base64: bytes.toString("base64") };
+}
+
+/** Only call after resolving the canonical path under the caller's file access policy. */
+export async function readVisionImageFile(targetCanon: string, signal?: AbortSignal) {
+  const stat = await statPreviewFile(targetCanon);
+  if (stat.size > MAX_VISION_IMAGE_BYTES) throw previewError("EFBIG", "Image exceeds 10 MB");
+  return validateVisionImage(await fsp.readFile(targetCanon, { signal }));
+}
+
+export function visionImageFromBase64(data: string, name: string): ImageAttachmentRef {
+  if (Buffer.byteLength(data, "base64") > MAX_VISION_IMAGE_BYTES) {
+    throw previewError("EFBIG", "Image exceeds 10 MB");
+  }
+  if (data.length % 4 === 1 || !/^[a-z0-9+/]+={0,2}$/i.test(data)) {
+    throw previewError("EFORMAT", "Invalid base64 image data");
+  }
+  return { path: name, name, ...validateVisionImage(Buffer.from(data, "base64")) };
+}
+
 export interface SavedPastedImageResult {
   path: string;
   name: string;
@@ -1513,6 +1537,8 @@ export async function hydrateMultimodalMessages(
   options: {
     selectedFiles?: ReadonlySet<string>;
     requiredPaths?: ReadonlySet<string>;
+    /** Space for tool results already validated in memory. New user input wins. */
+    reservedImageSlots?: number;
     isZh?: boolean;
     signal?: AbortSignal;
   } = {}
@@ -1545,7 +1571,8 @@ export async function hydrateMultimodalMessages(
     );
   }
   const activeSlots = [...required.values()];
-  for (let i = slots.length - 1; i >= 0 && activeSlots.length < MAX_VISION_IMAGES_PER_REQUEST; i--) {
+  const limit = MAX_VISION_IMAGES_PER_REQUEST - Math.max(0, options.reservedImageSlots ?? 0);
+  for (let i = slots.length - 1; i >= 0 && activeSlots.length < limit; i--) {
     if (required.get(slots[i].ref.path) !== slots[i]) activeSlots.push(slots[i]);
   }
   const resolveFile = await previewScope(workspaceRoot, {
@@ -1560,23 +1587,10 @@ export async function hydrateMultimodalMessages(
     const key = `${slot.msgIdx}:${slot.imgIdx}`;
     const ref = slot.ref;
     try {
-      let buf: Buffer;
-      if (ref.base64) {
-        buf = Buffer.from(ref.base64, "base64");
-      } else {
-        const { targetCanon } = await resolveFile(ref.path);
-        const stat = await statPreviewFile(targetCanon);
-        if (stat.size > MAX_VISION_IMAGE_BYTES) throw previewError("EFBIG", "Image too large");
-        buf = await fsp.readFile(targetCanon, { signal });
-      }
-      if (buf.length > MAX_VISION_IMAGE_BYTES) throw previewError("EFBIG", "Image too large");
-      const ext = visionImageExtension(buf);
-      if (!ext) throw previewError("EFORMAT", "Unsupported image");
-      hydratedByKey.set(key, {
-        ...ref,
-        mimeType: IMAGE_MIMES[ext],
-        base64: buf.toString("base64"),
-      });
+      const image = ref.base64
+        ? validateVisionImage(Buffer.from(ref.base64, "base64"))
+        : await readVisionImageFile((await resolveFile(ref.path)).targetCanon, signal);
+      hydratedByKey.set(key, { ...ref, ...image });
     } catch (error) {
       signal?.throwIfAborted();
       if (required.get(ref.path) !== slot) continue;

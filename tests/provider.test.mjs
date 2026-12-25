@@ -335,6 +335,97 @@ test("Ollama can discover tags and chat through the same local base without an A
   assert.deepEqual(urls, ["http://127.0.0.1:11434/api/tags", baseUrl + "chat/completions"]);
 });
 
+const picture = {
+  path: "pixel.gif", name: "pixel.gif", mimeType: "image/gif",
+  base64: "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",
+};
+function imageChat(patch = {}, history = []) {
+  return callLlm(
+    { ...config, model: "qwen-image-test", thinkingEnabled: true, thinkingEffort: "high", maxOutputTokens: 4096, ...patch },
+    "system", [...history, { ...user("describe"), images: [picture] }], [], new AbortController().signal,
+    {}, { maxRetries: 1, retryBaseDelayMs: 0 }
+  );
+}
+
+test("a provider rejecting images gets one upload, without parameter probes or retries", async t => {
+  let rejection;
+  const fetch = t.mock.method(globalThis, "fetch", async () => rejection.clone());
+  const cases = [
+    ["openai", 400, "Invalid content type. image_url is only supported by certain models.", /不支持图片/, /vision model/],
+    ["ollama", 400, "当前模型不支持图片输入", /不支持图片/, /vision model/],
+    ["anthropic", 400, "Could not process image", /无法读取图片/, /PNG or JPEG/],
+    ["gemini", 422, "Unsupported MIME type image/gif", /无法读取图片/, /PNG or JPEG/],
+    ["gemini", 400, "Image input modality is not enabled for this model.", /不支持图片/, /vision model/],
+    ["anthropic", 400, "image does not match provided media type image/png", /无法读取图片/, /PNG or JPEG/],
+    ["openai", 503, "This model does not support image input", /不支持图片/, /vision model/],
+    ["anthropic", 400, "image exceeds 5 MB", /压缩图片/, /Compress/],
+    ["gemini", 413, "Request Entity Too Large", /压缩图片/, /Compress/],
+  ];
+  for (const [provider, status, message, zh, en] of cases) {
+    const before = fetch.mock.callCount();
+    rejection = Response.json({
+      error: { type: "invalid_request_error", message: message + " data:image/gif;base64," + picture.base64 },
+    }, { status });
+    await assert.rejects(imageChat({ provider }), error => {
+      assert.match(describeModelFailure(error, true), zh);
+      assert.match(describeModelFailure(error, false), en);
+      assert.ok(!error.message.includes(picture.base64));
+      return true;
+    });
+    assert.equal(fetch.mock.callCount(), before + 1, message);
+  }
+});
+
+test("a tool history fallback and error envelopes cannot trigger another rejected upload", async t => {
+  const history = [
+    user("inspect"),
+    { role: "assistant", content: "", toolCalls: [{ id: "t1", name: "read", args: {} }] },
+    { role: "tool", toolCallId: "t1", toolName: "read", content: "ok" },
+  ];
+  const replies = [
+    new Response("image input is not supported", { status: 422 }),
+    Response.json({ error: { code: "invalid_image_format", message: "bad data" } }),
+    streamingResponse(sse({ error: { type: "server_error", message: "invalid base64 image" } })),
+  ];
+  const fetch = t.mock.method(globalThis, "fetch", async () => replies.shift());
+  for (let i = 0; i < 3; i++) {
+    await assert.rejects(imageChat({ model: "plain-gateway", thinkingEnabled: false }, history), error => {
+      assert.match(describeModelFailure(error, true), i ? /无法读取图片/ : /不支持图片/);
+      return true;
+    });
+    assert.equal(fetch.mock.callCount(), i + 1);
+  }
+});
+
+test("image requests still reconnect, negotiate optional parameters and report actual context overflow", async t => {
+  const bodies = [];
+  const replies = [
+    new Response("Could not process image: upstream timed out", { status: 503 }),
+    Response.json({ error: { message: "Unknown field stream_options" } }, { status: 422 }),
+    new Response("Model image-retry: unsupported parameter reasoning_effort", { status: 400 }),
+    Response.json({ choices: [{ message: { content: "ok" } }] }),
+    new Response("Image input exceeds the maximum context length", { status: 413 }),
+    new Response("Request Entity Too Large", { status: 413 }),
+  ];
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    bodies.push(JSON.parse(init.body));
+    return replies.shift();
+  });
+  assert.equal((await imageChat({ model: "image-retry" })).text, "ok");
+  assert.equal(bodies.length, 4);
+  assert.equal(bodies[1].stream_options.include_usage, true);
+  assert.equal(bodies[2].stream_options, undefined);
+  assert.equal(bodies[2].reasoning_effort, "high");
+  assert.equal(bodies[3].reasoning_effort, undefined);
+  for (const body of bodies) {
+    const parts = body.messages.at(-1).content;
+    assert.equal(parts.find(p => p.type === "image_url").image_url.url, "data:image/gif;base64," + picture.base64);
+  }
+  await assert.rejects(imageChat(), err => isContextOverflowError(err.rawBody));
+  await assert.rejects(chat(), err => err.status === 413 && !describeModelFailure(err, true));
+  assert.equal(bodies.length, 6);
+});
+
 test("Gemini filters non-chat models and replays a model tool call with its signature", async (t) => {
   const baseUrl = "http://127.0.0.1:12345/v1beta";
   const endpoint = { provider: "gemini", baseUrl, model: "gemini-3-test", apiKey: "dummy" };

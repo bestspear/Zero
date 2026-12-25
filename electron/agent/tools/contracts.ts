@@ -4,7 +4,7 @@ import type { McpManager } from "../mcpManager";
 import type { SessionStore } from "../sessionStore";
 import type { SkillStore } from "../skillStore";
 import type { TaskManager } from "../taskManager";
-import type { AgentSessionRecord, CoreToolSchema, PinnedCoreOverrides, PlanStep } from "../types";
+import type { AgentSessionRecord, CoreToolSchema, ImageAttachmentRef, PinnedCoreOverrides, PlanStep } from "../types";
 
 export const ARTIFACT_KINDS = ["plan", "report", "walkthrough", "code"] as const;
 
@@ -38,6 +38,8 @@ export interface ToolExecutionContext {
   autoApprove?: boolean;
   fullAccess?: boolean;
   signal: AbortSignal;
+  /** Check the shared per-turn limit before parallel reads allocate image buffers. */
+  reserveImageSlot?: () => void;
   browserEngine: BrowserEngine;
   browserOwner?: BrowserReveal;
   skillStore: SkillStore;
@@ -58,6 +60,8 @@ export interface ToolExecutionContext {
 
 export interface ToolExecutionOutput {
   ok: boolean;
+  /** Validated pixels for the next model call only. Never store in tool text or UI events. */
+  image?: ImageAttachmentRef;
   subagentFailed?: boolean;
   output: string;
   category: "file" | "search" | "terminal" | "edit" | "mcp" | "web";

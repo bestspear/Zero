@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { button, configure, desktop, draft, send, shortcut, composerStop, untilIdle } from "./helpers.mjs";
-import { eventually, withRelay } from "./relay.mjs";
+import { eventually, tools, withRelay } from "./relay.mjs";
 
 // Keep the OS clipboard untouched. Generate two distinguishable, decodable PNGs.
 async function picture(page, color, name) {
@@ -475,5 +475,29 @@ await withRelay(async ({ url, script, received, request }) => {
     await reply("sent-replacement");
     checkRequest(await request(19), [orange], "keep my draft");
     console.log("PASS deleted selected image preserves the draft, shows a warning and accepts a replacement");
+
+    await fresh();
+    writeFileSync(join(workspace, green.name), Buffer.from(green.url.split(",")[1], "base64"));
+    script.push(tools(["fs", { action: "read", path: green.name }]), "opened-local-image");
+    await send(p, "请打开绿图.png 看看颜色");
+    await reply("opened-local-image");
+    assert.ok(!JSON.stringify((await request(20)).body).includes("data:image/"));
+    checkRequest(await request(21), [green], "call_0");
+    assert.doesNotMatch(await history().innerText(), /data:image|Tool images in order/);
+    console.log("PASS the explicit file read sends pixels only to the model without an extra chat bubble");
+
+    await fresh();
+    script.push(
+      tools(["browser", { action: "new_tab", mode: "headless", url: url + "/page" }]),
+      tools(["browser", { action: "screenshot", mode: "headless" }]),
+      "captured-page"
+    );
+    await send(p, "查看测试页面的截图");
+    await reply("captured-page");
+    const capture = (await request(24)).body.messages;
+    const shot = capture.at(-1).content.find(part => part.type === "image_url");
+    assert.match(shot.image_url.url, /^data:image\/png;base64,iVBOR/);
+    assert.doesNotMatch(capture.filter(m => m.role === "tool").at(-1).content, /data:image|iVBOR/);
+    console.log("PASS browser screenshot of the local fixture is delivered as a PNG image block");
   });
 });
