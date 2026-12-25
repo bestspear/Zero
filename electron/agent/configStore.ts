@@ -97,9 +97,7 @@ export class ConfigStore {
                 })
                 .map((m) => ({
                   id: m.id.trim(),
-                  // Before source tracking, a never-fetched provider contained only manual entries.
-                  source: m.source === "catalog" || m.source === "manual"
-                    ? m.source : rawProv.lastFetchedAt ? undefined : "manual" as const,
+                  source: m.source === "catalog" || m.source === "manual" ? m.source : undefined,
                   name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : m.id.trim(),
                   enabled: m.enabled !== false,
                   ...(typeof m.contextWindowTokens === "number" &&
@@ -117,6 +115,7 @@ export class ConfigStore {
             apiKey: typeof rawProv.apiKey === "string" ? rawProv.apiKey : "",
             enabled: rawProv.enabled !== false,
             models,
+            ...(rawProv.catalogStale === true ? { catalogStale: true } : {}),
             ...(typeof rawProv.lastFetchedAt === "number" ? { lastFetchedAt: rawProv.lastFetchedAt } : {}),
           });
         }
@@ -321,6 +320,19 @@ export class ConfigStore {
         : this.config.hardConstraints,
     };
 
+    if (Array.isArray(patch.providers)) {
+      // The editor saves credentials before discovery. Remember the boundary
+      // through failed fetches without keeping another copy of the old key.
+      const prior = new Map(this.config.providers.map(p => [p.id, p]));
+      next.providers = next.providers.map(provider => {
+        const old = prior.get(provider.id);
+        if (!old?.models.length) return provider;
+        const changed = old.protocol !== provider.protocol || old.apiKey !== provider.apiKey ||
+          old.baseUrl.replace(/\/+$/, "") !== provider.baseUrl.replace(/\/+$/, "");
+        return changed || (old.catalogStale && provider.catalogStale === undefined)
+          ? { ...provider, catalogStale: true } : provider;
+      });
+    }
     Object.assign(next, modelDefaults(next));
 
     // Commit only after the atomic rename. A failed disk write must leave

@@ -722,9 +722,10 @@ export class AgentBridge {
     const stillCurrent = (provider: ProviderConfig | undefined) =>
       !!provider && provider.protocol === params.protocol && provider.baseUrl === params.baseUrl.trim() &&
       provider.apiKey === params.apiKey.trim() && provider.lastFetchedAt === original?.lastFetchedAt &&
+      provider.catalogStale === original?.catalogStale &&
       JSON.stringify(provider.models) === JSON.stringify(original?.models);
     const pending = fetchProviderModels(
-      { ...params, existingModels: original?.models ?? params.existingModels },
+      { ...params, existingModels: original?.models ?? params.existingModels, catalogStale: original?.catalogStale },
       () => stillCurrent(findProvider())
     );
     const refreshes = this.configStore.modelRefreshes;
@@ -750,7 +751,7 @@ export class AgentBridge {
       };
     }
     const config = this.configStore.upsertProvider({
-      ...current, models: result.models, lastFetchedAt: Date.now(),
+      ...current, models: result.models, lastFetchedAt: Date.now(), catalogStale: false,
     });
     return { ...result, config };
   }

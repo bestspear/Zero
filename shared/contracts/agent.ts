@@ -607,6 +607,8 @@ export interface ProviderConfig {
   enabled: boolean;
   models: ConfiguredModel[];
   lastFetchedAt?: number;
+  /** Connection changed since the last successful discovery, possibly before a restart. */
+  catalogStale?: boolean;
 }
 
 export interface FetchModelsResult {

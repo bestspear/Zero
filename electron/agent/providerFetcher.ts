@@ -92,6 +92,7 @@ export async function fetchProviderModels(params: {
   baseUrl: string;
   apiKey: string;
   existingModels?: ConfiguredModel[];
+  catalogStale?: boolean;
 }, isCurrent: () => boolean = () => true): Promise<FetchModelsResult> {
   const start = Date.now();
   const deadline = start + DISCOVERY_BUDGET_MS;
@@ -124,23 +125,20 @@ export async function fetchProviderModels(params: {
     // An edited gateway can serve an entirely different catalog. Treat its
     // first choices like a new provider if all enabled remote models vanished.
     const previous = [...existingById.values()];
-    const replaced = previous.some(m => m.enabled && m.source !== "manual") &&
-      !previous.some(m => m.enabled && catalog.has(m.id));
+    const replaced = params.catalogStale || (previous.some(m => m.enabled && m.source !== "manual") &&
+      !previous.some(m => m.enabled && catalog.has(m.id)));
     const enableCount = openAiCatalog && previous.length && !replaced ? 0 : autoEnable;
     const models = entries.map(([id, name], index): ConfiguredModel => {
-      // Preserve user choices and explicit context overrides. Remote default
-      // limits must never replace the window configured in settings.
+      // The live catalog owns names. Carry over settings only for matching IDs.
       const prev = existingById.get(id);
-      if (prev) return { ...prev, source: prev.source ?? "catalog" };
+      if (prev) return {
+        ...prev, name, source: !params.catalogStale && prev.source === "manual" ? "manual" : "catalog",
+      };
       return { id, name, source: "catalog", enabled: index < enableCount };
     });
-    for (const prev of previous) {
-      if (catalog.has(prev.id)) continue;
-      if (prev.source === "manual") models.push(prev);
-      else if (!prev.source || prev.contextWindowTokens) {
-        // Preserve legacy aliases and custom windows for explicit re-enabling.
-        models.push({ ...prev, enabled: false });
-      }
+    // Unlisted aliases are valid only on the connection where they were added.
+    if (!params.catalogStale) {
+      models.push(...previous.filter(m => m.source === "manual" && !catalog.has(m.id)));
     }
     return models;
   };

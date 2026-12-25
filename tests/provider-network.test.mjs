@@ -52,7 +52,10 @@ test("model discovery recovers from a 503 and an interrupted response body witho
   const result = await fetchProviderModels({ ...params, baseUrl: "http://127.0.0.1:" + server.address().port + "/v1" });
   assert.equal(calls, 3);
   assert.equal(result.ok, true);
-  assert.deepEqual(result.models, [{ id: "fresh", name: "fresh", source: "catalog", enabled: false }, manual]);
+  assert.deepEqual(result.models, [
+    { id: "fresh", name: "fresh", source: "catalog", enabled: false },
+    { ...manual, name: "Renamed" },
+  ]);
 });
 
 test("model-list timeouts cover stuck headers and bodies under one 15-second deadline", async (t) => {

@@ -144,13 +144,17 @@ try {
 
 // Both endpoints stay online so a stale provider, key or model is observable on the wire.
 const calls = [];
+const catalogs = {
+  a: [{ id: "old" }, { id: "old-extra" }, { id: "shared", name: "Shared A" }],
+  b: [{ id: "new" }, { id: "shared", name: "Shared B" }],
+};
 let releaseCatalog;
 const replacement = createServer(async (req, res) => {
   const reply = (status, data) =>
     res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(data));
   const route = req.url.match(/^\/(a|b)\/v1\/(models|chat\/completions)$/);
   if (!route) return res.writeHead(404).end();
-  const model = route[1] === "a" ? "old" : "new";
+  const catalog = catalogs[route[1]];
   const key = route[1] === "a" ? "Bearer sk-local" : "Bearer sk-local-b";
   const unauthorized = () => reply(401, { error: { message: "Unauthorized" } });
   if (route[2] === "models") {
@@ -158,14 +162,14 @@ const replacement = createServer(async (req, res) => {
     if (route[1] === "b" && !releaseCatalog) {
       await new Promise(resolve => { releaseCatalog = resolve; });
     }
-    return reply(200, { data: [{ id: model }] });
+    return reply(200, { data: catalog });
   }
   let body = "";
   for await (const chunk of req) body += chunk;
   const requested = JSON.parse(body).model;
   calls.push([req.url, req.headers.authorization, requested]);
   if (req.headers.authorization !== key) return unauthorized();
-  if (requested !== model) {
+  if (!catalog.some((model) => model.id === requested)) {
     return reply(404, { error: { message: `Model ${requested} not found or not available` } });
   }
   reply(200, { choices: [{ message: { content: "Hello " + calls.length } }] });
@@ -176,6 +180,22 @@ try {
     const host = `http://127.0.0.1:${replacement.address().port}`;
     const chat = () => p.getByRole("region", { name: "对话记录" });
     const currentSession = () => activeSessionRow(p).getAttribute("data-conversation-id");
+    const config = () => p.evaluate(() => window.zeroDesktop.agent.getConfig());
+    const assertCatalogB = async () => {
+      const { activeModelId, providers } = await config();
+      assert.equal(activeModelId, "new");
+      assert.equal(providers[0].baseUrl, host + "/b/v1");
+      assert.deepEqual(providers[0].models.map((m) => m.id), ["new", "shared"]);
+      assert.equal(providers[0].models[1].name, "Shared B");
+
+      await p.keyboard.press(shortcut + "+,");
+      const dialog = p.getByRole("dialog");
+      for (const { id } of catalogs.b) await button(dialog, `移除模型 ${id}`).waitFor();
+      // Count disabled rows too. The composer menu only shows enabled models.
+      assert.equal(await dialog.getByRole("button", { name: /^移除模型 / }).count(), catalogs.b.length);
+      await p.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+    };
     const greet = async (expected) => {
       const next = calls.length + 1;
       await send(p, "你好");
@@ -189,8 +209,23 @@ try {
     await greet(["/a/v1/chat/completions", "Bearer sk-local", "old"]);
     const original = await currentSession();
 
-    await p.keyboard.press(shortcut + "+,");
+    // Both an alias and a customized catalog model should stay local to A.
+    await button(p, "old").click();
+    const context = button(p, "设置 old-extra 上下文大小");
+    await context.click();
+    await button(p, "400K").click();
+    await context.filter({ hasText: "400K" }).waitFor();
+    await button(p, "管理供应商与加载模型").click();
     const dialog = p.getByRole("dialog");
+    const alias = dialog.getByPlaceholder(/手动添加模型 ID/);
+    await alias.fill("old-alias");
+    await alias.press("Enter");
+    await dialog.getByText("已保存", { exact: true }).waitFor();
+    const modelsA = (await config()).providers[0].models;
+    assert.equal(modelsA.find((m) => m.id === "old-alias").source, "manual");
+    assert.equal(modelsA.find((m) => m.id === "old-extra").contextWindowTokens, 400_000);
+    assert.equal(modelsA.find((m) => m.id === "shared").name, "Shared A");
+
     await dialog.getByLabel("API Base URL").fill(host + "/b/v1");
     await dialog.getByLabel("API Key", { exact: true }).fill("sk-local-b");
     await button(dialog, "保存配置").click();
@@ -207,9 +242,11 @@ try {
     await untilIdle(p);
     assert.deepEqual(calls[1], expectedB);
     assert.equal(await currentSession(), original);
+    await assertCatalogB();
     ({ page: p } = await restart());
     await button(p, "new").waitFor();
     assert.equal(await currentSession(), original);
+    await assertCatalogB();
     await greet(expectedB);
     await p.keyboard.press(shortcut + "+n");
     await greet(expectedB);

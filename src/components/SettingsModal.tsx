@@ -405,7 +405,8 @@ export const SettingsModal: React.FC = () => {
       return;
     }
     setProviderWriteFailed(false);
-    const models = nextModels ?? provModels;
+    // A late discovery may have replaced the list since this editor opened.
+    const models = nextModels ?? selectedProvider.models;
     const save = upsertProvider({ ...providerDraft, models }).then(() => {
       if (fetchList || fetchSeqRef.current !== seq) return;
       setProvSaved(true);

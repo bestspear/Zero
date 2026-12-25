@@ -1014,7 +1014,7 @@ test("a deleted provider cannot redirect a chat to a namesake ahead of its confi
   assert.equal(selectModel(catalog, { ...pin, providerId: "namesake" }).provider.id, "namesake");
 });
 
-test("catalog replacement preserves manual and legacy entries without routing to retired models", async t => {
+test("same-site discovery prunes legacy and overridden IDs missing from the catalog but keeps manual aliases", async t => {
   const path = join(root, "catalog-replacement");
   const old = new ConfigStore(path);
   old.upsertProvider({
@@ -1031,9 +1031,9 @@ test("catalog replacement preserves manual and legacy entries without routing to
   );
   assert.equal(result.ok, true);
   assert.deepEqual(result.models.map(m => [m.id, m.enabled]), [
-    ["new", true], ["legacy", false], ["custom", false], ["alias", true],
+    ["new", true], ["alias", true],
   ]);
-  assert.equal(result.models.find(m => m.id === "custom").contextWindowTokens, 345678);
+
   const restored = new ConfigStore(path);
   const pin = { providerId: provider.id, modelId: model.id };
   assert.equal(restored.resolveLlmConfig(pin).model, "new");
@@ -1041,4 +1041,40 @@ test("catalog replacement preserves manual and legacy entries without routing to
   restored.deleteProvider(provider.id);
   assert.equal(restored.resolveLlmConfig(pin), null);
   assert.equal(restored.resolveLlmConfig().providerId, "duplicate");
+});
+
+test("a smaller catalog after a failed site change and restart contains only the new site's models", async t => {
+  const path = join(root, "smaller-catalog");
+  const store = new ConfigStore(path);
+  const previous = {
+    ...provider, lastFetchedAt: 1, models: [
+      { ...model, source: "catalog", contextWindowTokens: 345678 },
+      { ...model, id: "removed", contextWindowTokens: 123456 },
+      { ...model, id: "old-manual", source: "manual" },
+      { ...model, id: "old-disabled", enabled: false, source: "catalog" },
+    ],
+  };
+  store.upsertProvider(previous);
+  const next = { ...previous, baseUrl: provider.baseUrl + "/other" };
+  store.upsertProvider(next);
+  const discover = configStore => AgentBridge.prototype.fetchModelsForProvider.call(
+    { configStore }, { ...next, providerId: next.id }
+  );
+  const replies = [
+    new Response("unauthorized", { status: 401 }),
+    Response.json({ data: [{ id: model.id, name: "New name" }, { id: "added" }] }),
+    Response.json({ data: [] }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => replies.shift());
+  assert.equal((await discover(store)).ok, false);
+  assert.equal(store.getConfig().providers[0].models.length, 4);
+  const restarted = new ConfigStore(path);
+  const refreshed = await discover(restarted);
+  assert.deepEqual(refreshed.models.map(m => m.id), ["added", model.id]);
+  assert.equal(refreshed.models[0].enabled, true);
+  assert.equal(refreshed.models[1].name, "New name");
+  assert.equal(refreshed.models[1].contextWindowTokens, 345678);
+  assert.deepEqual(new ConfigStore(path).getConfig().providers[0].models.map(m => m.id), ["added", model.id]);
+  assert.deepEqual((await discover(restarted)).models, []);
+  assert.equal(new ConfigStore(path).resolveLlmConfig(), null);
 });
