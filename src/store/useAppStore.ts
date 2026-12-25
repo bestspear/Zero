@@ -1,5 +1,5 @@
 import { selectModel } from "../../shared/modelSelection";
-import { hasUnresolvedPlan } from "../../shared/planning";
+import { hasUnresolvedPlan, parsePlanStepStatus } from "../../shared/planning";
 import { CONVERSATION_TITLE_COLORS } from "../../shared/contracts/agent";
 import { computeCompactionTriggerTokens, MAX_CONTEXT_WINDOW_TOKENS } from "../../shared/compaction";
 import { create } from "zustand";
@@ -210,14 +210,6 @@ function workspaceFor(project: WorkspaceInfo, conv?: Conversation): WorkspaceInf
   return { name: project.name, path: path && !isBrokenFrontendWorkspacePath(path) ? path : project.path };
 }
 
-const VALID_STEP_STATUSES = new Set<StepItem["status"]>([
-  "pending",
-  "in_progress",
-  "done",
-  "skipped",
-  "failed",
-]);
-
 function sanitizePersistedPlan(raw: unknown): StepItem[] | undefined {
   if (raw === undefined) return undefined;
   if (!Array.isArray(raw)) return [];
@@ -229,9 +221,7 @@ function sanitizePersistedPlan(raw: unknown): StepItem[] | undefined {
     const title = typeof obj.title === "string" ? obj.title.trim() : "";
     if (!title) continue;
     const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : `step-${out.length + 1}`;
-    const status: StepItem["status"] = VALID_STEP_STATUSES.has(obj.status as StepItem["status"])
-      ? (obj.status as StepItem["status"])
-      : "pending";
+    const status = parsePlanStepStatus(obj.status) ?? "pending";
     const anchor = typeof obj.anchor === "string" ? obj.anchor.trim() : "";
     out.push({ id, title, status, ...(anchor ? { anchor } : {}) });
   }

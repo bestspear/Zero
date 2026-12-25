@@ -18,9 +18,9 @@ test("the serialized built-in tools retain their order and reviewed schema and d
     "browser", "fs", "computer", "skill", "exec", "session",
     "artifact", "plan", "subagent", "wait", "mcp",
   ]);
-  // fs.read advertises supported image formats alongside text.
+  // fs.read lists image formats and plan.update describes same-ID status changes.
   const digest = createHash("sha256").update(JSON.stringify(CORE_TOOL_SCHEMAS)).digest("hex");
-  assert.equal(digest, "9e3007544ab1aceba215ea4d6ef9c7fedb3a24b441ce9632fd40033f3fda7cf6");
+  assert.equal(digest, "991b069bd04a990dc492465c510fa21c9ebcc2ab839c4db75e3c8259a16287f0");
 });
 
 function context() {

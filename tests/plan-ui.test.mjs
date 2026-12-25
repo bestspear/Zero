@@ -50,7 +50,7 @@ const reply = runId => ({
 });
 const workspace = {
   conversations: ["main", "other", "steered"].map(id => ({
-    id, currentPlan: cached, messages: [reply(id)],
+    id, currentPlan: id === "main" ? [{ ...cached[0], status: "completed" }] : cached, messages: [reply(id)],
   })),
 };
 global.window = {
@@ -58,6 +58,12 @@ global.window = {
   localStorage: { getItem: key => key === "zero.workspaceState.v2" ? JSON.stringify(workspace) : null, setItem() {} },
 };
 const { store, render } = createRequire(import.meta.url)(outfile);
+
+test("a cached completed step does not reappear as a pending goal before reconnect", () => {
+  const plan = store.getState().conversations[0].currentPlan;
+  assert.deepEqual(plan, [{ ...cached[0], status: "done" }]);
+  assert.deepEqual(render(plan, false), ["", "", ""]);
+});
 
 test("only the dock shows current steps, escaping evidence and counting verified work", () => {
   const [dock, timeline, tool] = render(revised);

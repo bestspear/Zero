@@ -8,6 +8,7 @@ const plan = (action, args) => ["plan", { action, ...args }];
 const read = path => ["fs", { action: "read", path }];
 const history = p => p.getByRole("region", { name: "对话记录", exact: true });
 const dock = p => p.locator("[data-plan-dock]");
+const currentPlanFromSession = p => p.evaluate(async () => (await window.zeroDesktop.agent.listSessions())[0].currentPlan);
 const inlinePlan = '[data-plan-timeline], [data-plan-step], [data-plan-dock], [data-tool="plan"]';
 
 function finishWithPlan(stream, action, args) {
@@ -47,7 +48,6 @@ await withRelay(async ({ url, script, received, request }) => {
     const slow = { id: "manual", title: "逐笔手动汇总报价", status: "pending" };
     const verify = { id: "verify", title: "核对汇总表的月份和税额", status: "in_progress", anchor: clue };
     const result = { id: "result", title: "报告含税总额", status: "pending" };
-    const currentPlan = () => p.evaluate(async () => (await window.zeroDesktop.agent.listSessions())[0].currentPlan);
     const pinnedPlan = (r) => {
       // A replaced step can remain in history, but cannot remain a current objective.
       const pinned = r.body.messages.at(-1).content.match(/<pinned_core_context>([\s\S]*?)<\/pinned_core_context>/)?.[1];
@@ -106,7 +106,7 @@ await withRelay(async ({ url, script, received, request }) => {
     ({ page: p } = await restart());
     await button(p, "继续执行").waitFor();
     await checkInserted();
-    assert.equal((await currentPlan())[1].anchor, clue);
+    assert.equal((await currentPlanFromSession(p))[1].anchor, clue);
     console.log("PASS a tool finding becomes an earlier plan step and stays visible across pause and restart");
 
     const answer = "七月采购报价含税总额为 2150 元。";
@@ -133,7 +133,7 @@ await withRelay(async ({ url, script, received, request }) => {
     assert.ok(!pinnedPlan(await request(7)).includes(slow.title));
     await p.getByText(answer, { exact: true }).last().waitFor();
     await untilIdle(p);
-    assert.deepEqual((await currentPlan()).map(s => [s.id, s.status, s.anchor]), [
+    assert.deepEqual((await currentPlanFromSession(p)).map(s => [s.id, s.status, s.anchor]), [
       ["index", "done", undefined], ["verify", "done", clue], ["result", "done", undefined],
     ]);
     await checkPlan(p, []);
@@ -223,5 +223,32 @@ await withRelay(async ({ url, script, received, request }) => {
     assert.equal(received.length, 11);
     await checkPlan(p, [["missing", "failed"]]);
     console.log("PASS a blocked goal stays above the input after restart without triggering a loop on a greeting");
+
+    // A later turn can work on the same failed step. Hold each response so
+    // the intermediate dock state is observed before the next tool call.
+    script.push({ silent: true }, { silent: true }, { silent: true });
+    await send(p, "八月原件已经补齐，请继续核对原来的目标。");
+    const resumed = await request(12);
+    const pinned = resumed.body.messages.at(-1).content.split("## Current Plan").at(-1);
+    assert.match(pinned, /\[!\] missing: 核实八月报价/);
+    assert.match(pinned, /same id.*in_progress.*done/);
+    finishWithPlan(resumed, "update", { steps: [{ id: blocked.id, status: "in_progress", anchor: "复核补件中" }] });
+    const checking = await request(13);
+    await dock(p).getByText("复核补件中", { exact: true }).waitFor();
+    await checkPlan(p, [["missing", "in_progress"]]);
+    assert.doesNotMatch(await dock(p).innerText(), /失败|缺少八月原件/);
+    finishWithPlan(checking, "update", { steps: [{ id: blocked.id, status: "completed", anchor: "原件已核实" }] });
+    const resolved = await request(14);
+    await checkPlan(p, []);
+    assert.match(resolved.body.messages.at(-1).content, /\[x\] missing: 核实八月报价.*原件已核实/);
+    resolved.finish("八月原件已核实。");
+    await history(p).getByText("八月原件已核实。", { exact: true }).waitFor();
+    await untilIdle(p);
+    assert.equal(received.length, 14);
+    ({ page: p } = await restart());
+    await history(p).getByText("八月原件已核实。", { exact: true }).waitFor();
+    await checkPlan(p, []);
+    assert.deepEqual(await currentPlanFromSession(p), [{ ...blocked, status: "done", anchor: "原件已核实" }]);
+    console.log("PASS the same failed ID reopens, completes and stays resolved after restart");
   });
 });

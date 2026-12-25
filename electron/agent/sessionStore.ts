@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { parsePlanStepStatus } from "../../shared/planning";
 import { getDefaultWorkspace } from "../workspaceService";
 import { interruptedWorkerCallback } from "./subagentFailure";
 import { sanitizeMiddleMessages } from "./messageSanitizer";
@@ -88,13 +89,6 @@ function* encodeSessions(sessions: AgentSessionRecord[]): Generator<string> {
   yield chunk + "]";
 }
 
-const VALID_PLAN_STATUSES = new Set<PlanStep["status"]>([
-  "pending",
-  "in_progress",
-  "done",
-  "skipped",
-  "failed",
-]);
 const VALID_SESSION_STATUSES = new Set<NonNullable<AgentSessionRecord["status"]>>([
   "idle",
   "running",
@@ -264,8 +258,7 @@ function normalizePlanSteps(raw: unknown): { steps: PlanStep[]; changed: boolean
       continue;
     }
     const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : `step-${steps.length + 1}`;
-    const rawStatus = obj.status as PlanStep["status"];
-    const status: PlanStep["status"] = VALID_PLAN_STATUSES.has(rawStatus) ? rawStatus : "pending";
+    const status = parsePlanStepStatus(obj.status) ?? "pending";
     if (id !== obj.id || status !== obj.status || title !== obj.title) changed = true;
     const anchor = typeof obj.anchor === "string" ? obj.anchor.trim() : "";
     steps.push({ id, title, status, ...(anchor ? { anchor } : {}) });

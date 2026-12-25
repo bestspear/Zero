@@ -1,9 +1,9 @@
+import { parsePlanStepStatus, PLAN_STEP_STATUSES } from "../../../shared/planning";
 import type { PlanStep } from "../types";
 import type { CoreTool } from "./contracts";
 
 type Fields = Record<string, unknown>;
 const actions = ["set", "update", "add", "remove", "move", "clear"];
-const statuses: PlanStep["status"][] = ["pending", "in_progress", "done", "skipped", "failed"];
 // A worker's initial plan always contains complete steps, never patches.
 export const planStepSchema = {
   type: "object",
@@ -11,7 +11,7 @@ export const planStepSchema = {
   properties: {
     id: { type: "string" },
     title: { type: "string" },
-    status: { type: "string", enum: statuses },
+    status: { type: "string", enum: PLAN_STEP_STATUSES },
     anchor: { type: "string", description: "Evidence or lead. Empty clears it." },
   },
   required: ["title"],
@@ -34,8 +34,8 @@ function stepId(value: unknown, path: string): string {
 function stepFrom(item: Fields, id: string, path: string, old?: PlanStep): PlanStep {
   const title = item.title === undefined ? old?.title : item.title;
   if (typeof title !== "string" || !title.trim()) throw new Error(path + ".title must be a non-empty string.");
-  const status = item.status === undefined ? old?.status ?? "pending" : item.status as PlanStep["status"];
-  if (!statuses.includes(status)) throw new Error(path + ".status must be one of " + statuses.join(", ") + ".");
+  const status = item.status === undefined ? old?.status ?? "pending" : parsePlanStepStatus(item.status);
+  if (!status) throw new Error(path + ".status must be one of " + PLAN_STEP_STATUSES.join(", ") + ".");
   const anchor = item.anchor === undefined ? old?.anchor : item.anchor;
   if (anchor !== undefined && typeof anchor !== "string") throw new Error(path + ".anchor must be text.");
   return { id, title: title.trim(), status, ...(anchor?.trim() ? { anchor: anchor.trim() } : {}) };
@@ -190,7 +190,7 @@ export const planTool: CoreTool = {
     name: "plan",
     description:
       "Use steps for set (full plan with titles), add (title), update (id + changes), remove (id) or move (id + position). " +
-      "Position with before or after by ID. Update status explicitly. clear takes no steps.",
+      "Position with before or after by ID. Update the same id on retry (in_progress), verified success (done) or failure (failed). clear takes no steps.",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -236,7 +236,7 @@ export const planTool: CoreTool = {
     const failedCount = count("failed");
     const inProgressCount = count("in_progress");
     const pendingCount = count("pending");
-    const remainingCount = pendingCount + inProgressCount;
+    const remainingCount = pendingCount + inProgressCount + failedCount;
     const reason = typeof args.reason === "string" ? args.reason.trim() : "";
     const summary = steps.length ? "调整执行计划（" + completedCount + "/" + steps.length + "）" : "已清空执行计划";
     return {
@@ -246,7 +246,7 @@ export const planTool: CoreTool = {
       output: JSON.stringify({
         action: args.action, ...(reason ? { reason } : {}),
         completedCount, skippedCount, failedCount, inProgressCount, pendingCount, remainingCount,
-        allResolved: remainingCount === 0 && failedCount === 0, steps,
+        allResolved: remainingCount === 0, steps,
       }, null, 2),
     };
   },

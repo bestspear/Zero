@@ -1,4 +1,11 @@
-import type { StepItem } from "./contracts/agent";
+import type { StepItem, StepStatus } from "./contracts/agent";
+
+export const PLAN_STEP_STATUSES = ["pending", "in_progress", "done", "skipped", "failed"] as const;
+
+/** Some models use the task-level spelling for a completed plan step. */
+export function parsePlanStepStatus(value: unknown): StepStatus | undefined {
+  return value === "completed" ? "done" : PLAN_STEP_STATUSES.find(status => status === value);
+}
 
 /** A blocked route still has evidence the next turn may need to find an alternative. */
 export function hasUnresolvedPlan(steps?: readonly StepItem[]): boolean {

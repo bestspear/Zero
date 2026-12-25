@@ -223,6 +223,34 @@ test("a failed check remains unresolved even if all other report steps are finis
   assert.equal(retried.allResolved, true);
 });
 
+test("failed steps can reopen, fail again or finish directly without replacing their IDs", async () => {
+  const { edit, events } = fixture();
+  const update = (...steps) => edit({ action: "update", steps });
+  const blocked = await update(
+    { id: "scan", status: "failed", anchor: "缺少一份报告" },
+    { id: "draft", status: "failed", anchor: "缺少模板" }
+  );
+  assert.equal(blocked.remainingCount, 2);
+  assert.equal(blocked.failedCount, 2);
+  const retry = await update(
+    { id: "scan", status: "in_progress", anchor: "补件核对中" },
+    { id: "draft", status: "completed", anchor: "模板已补齐，汇总已写好" }
+  );
+  assert.deepEqual(retry.steps.map(s => s.status), ["done", "in_progress", "done"]);
+  assert.equal(retry.failedCount, 0);
+  assert.equal(retry.remainingCount, 1);
+  assert.equal(retry.completedCount, 2);
+  const again = await update({ id: "scan", status: "failed", anchor: "补件日期有误" });
+  assert.equal(again.failedCount, 1);
+  assert.equal(again.allResolved, false);
+  const verified = await update({ id: "scan", status: "done", anchor: "日期已核实" });
+  assert.deepEqual(verified.steps[1], { id: "scan", title: "逐份核对所有报告", status: "done", anchor: "日期已核实" });
+  assert.deepEqual(verified.steps.map(s => s.id), ["s-1", "scan", "draft"]);
+  assert.equal(verified.remainingCount, 0);
+  assert.equal(verified.allResolved, true);
+  assert.deepEqual(events.map(steps => steps[1].status), ["failed", "in_progress", "failed", "done"]);
+});
+
 test("invalid edits leave the report plan, persisted copy and UI unchanged and return usable IDs", async () => {
   const { session, writes, events, call } = fixture();
   const before = structuredClone(session);

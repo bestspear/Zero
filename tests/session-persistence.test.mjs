@@ -53,6 +53,23 @@ test("large histories stream in multiple chunks and preserve JSON, unicode and i
   assert.deepEqual(actual, read());
 });
 
+test("loading saved plans preserves completed work and keeps failures editable", () => {
+  const dir = mkdtempSync(join(root, "old-plan-"));
+  const store = new SessionStore(dir);
+  const session = store.getOrCreate({ id: "monthly", workspacePath: dir, firstUserPrompt: "reports" });
+  session.currentPlan = [
+    { id: "one", title: "Read", status: "completed" },
+    { id: "two", title: "Check", status: "failed", anchor: "Missing file" },
+    { id: "three", title: "Write", status: "invalid" },
+  ];
+  store.flushSync();
+  const restored = new SessionStore(dir);
+  const steps = restored.get("monthly").currentPlan;
+  assert.deepEqual(steps.map(s => s.status), ["done", "failed", "pending"]);
+  assert.equal(steps[1].anchor, "Missing file");
+  restored.flushSync();
+});
+
 test("ongoing mutations allow consistent checkpoints and schedule the latest changes", async (t) => {
   const { store, add, read } = setup(t);
   const main = add("main");
