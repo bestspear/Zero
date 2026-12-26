@@ -5025,21 +5025,30 @@ useAppStore.subscribe((state, prev) => {
   }
 });
 
-if (typeof window !== "undefined") {
-  window.addEventListener("beforeunload", () => {
-    if (workspaceLoadFailed) return;
-    flushLiveDeltas?.();
-    const state = useAppStore.getState();
-    flushPersistNow(state);
-    try {
-      const running = Object.values(state.subagentsById).filter(s => s.status === "running");
-      if (running.length) window.sessionStorage.setItem(LIVE_SUBAGENTS_KEY, JSON.stringify(running));
-      else window.sessionStorage.removeItem(LIVE_SUBAGENTS_KEY);
-    } catch {
-      // Session storage is best-effort for transient, uncommitted deltas.
-    }
-  });
+// Electron may run window beforeunload listeners in registration order even
+// for capture listeners. Flush pending UI changes before taking one snapshot.
+const closeFlushers = new Set<() => void>();
+export function onWorkspaceClosing(flush: () => void) {
+  closeFlushers.add(flush);
+  return () => closeFlushers.delete(flush);
 }
+
+export function saveWorkspaceOnClose() {
+  if (workspaceLoadFailed) return;
+  flushLiveDeltas?.();
+  for (const flush of closeFlushers) flush();
+  const state = useAppStore.getState();
+  flushPersistNow(state);
+  try {
+    const running = Object.values(state.subagentsById).filter(s => s.status === "running");
+    if (running.length) window.sessionStorage.setItem(LIVE_SUBAGENTS_KEY, JSON.stringify(running));
+    else window.sessionStorage.removeItem(LIVE_SUBAGENTS_KEY);
+  } catch {
+    // Session storage is best-effort for transient, uncommitted deltas.
+  }
+}
+
+if (typeof window !== "undefined") window.addEventListener("beforeunload", saveWorkspaceOnClose);
 
 export function useI18n(): Messages {
   const locale = useAppStore((s) => s.locale);

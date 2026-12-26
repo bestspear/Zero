@@ -66,10 +66,11 @@ await withRelay(async ({ url, request }) => {
 
     (await request(1)).finish("周报完成");
     await eventually(async () => (await rows().count()) === 3, "Finished session did not leave the compact list");
+    // One marker is visible, the second completion is still in the alert delay at shutdown.
+    await project().getByTitle("任务已完成，尚未查看").waitFor();
     (await request(2)).finish("笔记整理完成");
     await untilIdle(p);
     assert.deepEqual(await labels(), all.slice(0, 2));
-    await project().getByTitle("任务已完成，尚未查看").waitFor();
     ({ page: p } = await restart());
     await compact().waitFor();
     assert.deepEqual(await labels(), all.slice(0, 2));

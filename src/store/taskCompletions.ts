@@ -1,5 +1,5 @@
 import { backgroundActivity } from "./conversationActivity";
-import { useAppStore } from "./useAppStore";
+import { onWorkspaceClosing, useAppStore } from "./useAppStore";
 
 export interface CompletedTask {
   conversationId: string;
@@ -43,14 +43,13 @@ export function watchTaskCompletions(onComplete: (task: CompletedTask) => void) 
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", trackView);
   // Run before the store's beforeunload snapshot. Only idle tasks with a pending
   // alert qualify; closing the window must not play a sound or send a banner.
-  const savePendingUnread = () => {
+  const stopClosing = onWorkspaceClosing(() => {
     for (const [id, task] of pending) {
       if (task.timer === undefined) continue;
       forget(id);
       if (!task.seen) setUnread(id, true);
     }
-  };
-  globalThis.window?.addEventListener?.("beforeunload", savePendingUnread, true);
+  });
   const unsubscribe = useAppStore.subscribe((state, previous) => {
     trackView();
     const end = state.lastTaskEnd;
@@ -82,7 +81,7 @@ export function watchTaskCompletions(onComplete: (task: CompletedTask) => void) 
   });
   return () => {
     unsubscribe();
-    globalThis.window?.removeEventListener?.("beforeunload", savePendingUnread, true);
+    stopClosing();
     if (typeof document !== "undefined") document.removeEventListener("visibilitychange", trackView);
     for (const id of pending.keys()) forget(id);
   };

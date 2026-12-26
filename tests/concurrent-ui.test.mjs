@@ -12,13 +12,13 @@ const outfile = join(dir, "store.cjs");
 await build({
   stdin: {
     resolveDir: process.cwd(),
-    contents: `export { useAppStore } from "./src/store/useAppStore";
+    contents: `export { saveWorkspaceOnClose, useAppStore } from "./src/store/useAppStore";
       export { watchTaskCompletions } from "./src/store/taskCompletions";
       export * from "./src/store/sessionSelectors";`,
   },
   bundle: true, platform: "node", outfile,
 });
-const { useAppStore: store, watchTaskCompletions } = createRequire(import.meta.url)(outfile);
+const { saveWorkspaceOnClose, useAppStore: store, watchTaskCompletions } = createRequire(import.meta.url)(outfile);
 const { createSidebarSelector, activeSessionInfo, selectBackgroundActivity, visibleProjectSessions } = createRequire(import.meta.url)(outfile);
 const state = store.getState;
 const main = () => state().conversations.find(c => c.id === "main");
@@ -65,6 +65,8 @@ after(() => {
 });
 
 function observeCompletions(t) {
+  // Drain the store's pending save before switching to an isolated clock.
+  saveWorkspaceOnClose();
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const notices = [];
   t.after(watchTaskCompletions(task => notices.push(task)));
@@ -112,7 +114,10 @@ test("each background completion stays unread until that conversation is viewed"
 });
 
 test("closing during the notification delay preserves only unseen, finished conversations", t => {
-  global.window = Object.assign(new EventTarget(), global.window);
+  let saved;
+  window.localStorage.setItem = (key, value) => {
+    if (key === "zero.workspaceState.v2") saved = JSON.parse(value);
+  };
   const notices = observeCompletions(t);
   store.setState({
     conversations: [main(), ...["first", "second", "worker"].map(id => ({ ...main(), id }))],
@@ -127,10 +132,10 @@ test("closing during the notification delay preserves only unseen, finished conv
   complete("second");
   complete("main");
   complete("worker");
-  const unread = () => state().conversations.filter(c => c.unreadCompletion).map(c => c.id);
-  assert.deepEqual(unread(), []);
-  window.dispatchEvent(new Event("beforeunload"));
-  assert.deepEqual(unread(), ["first", "second"]);
+  const unread = snapshot => snapshot.conversations.filter(c => c.unreadCompletion).map(c => c.id);
+  assert.deepEqual(unread(state()), []);
+  saveWorkspaceOnClose();
+  assert.deepEqual(unread(saved), ["first", "second"]);
   t.mock.timers.tick(250);
   assert.deepEqual(notices, []);
 });
