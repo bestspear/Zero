@@ -2,9 +2,12 @@ import React, { useCallback, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Folder,
   FolderOpen,
   Languages,
+  ListOrdered,
   Loader2,
   Moon,
   PanelLeftClose,
@@ -17,11 +20,14 @@ import {
   Sun,
   X,
 } from "lucide-react";
+import { PROJECT_SESSION_LIMITS } from "../../shared/contracts/agent";
 import { ConversationMenu, titleColorClasses } from "./ConversationMenu";
 import { SidebarMenu, type SidebarMenuAnchor } from "./SidebarMenu";
 import type { Messages } from "../i18n/translations";
 import { isMacDesktop } from "../services/desktopBridge";
-import { createSidebarSelector, selectBackgroundActivity, type SidebarSession } from "../store/sessionSelectors";
+import {
+  createSidebarSelector, selectBackgroundActivity, sidebarActivity, visibleProjectSessions, type SidebarSession,
+} from "../store/sessionSelectors";
 import {
   compareConversationsByUserInput,
   useAppStore,
@@ -43,6 +49,9 @@ function formatRelative(ts: number, t: Messages): string {
 
 type RowKind = "conversation" | "project";
 
+const projectAction = "grid size-6 place-items-center rounded-md transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] focus-visible:outline-1 focus-visible:outline-[var(--border-focus)]";
+const selectedAction = "bg-[var(--bg-active)] text-[var(--text-primary)]";
+
 export const Sidebar: React.FC = () => {
   const t = useI18n();
   const locale = useAppStore((s) => s.locale);
@@ -58,6 +67,7 @@ export const Sidebar: React.FC = () => {
   const selectProject = useAppStore((s) => s.selectProject);
   const renameProject = useAppStore((s) => s.renameProject);
   const toggleProjectCollapse = useAppStore((s) => s.toggleProjectCollapse);
+  const setProjectSessionView = useAppStore((s) => s.setProjectSessionView);
   const removeProject = useAppStore((s) => s.removeProject);
   const setAddProjectModalOpen = useAppStore((s) => s.setAddProjectModalOpen);
 
@@ -75,10 +85,11 @@ export const Sidebar: React.FC = () => {
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
 
   const [editing, setEditing] = useState<{ kind: RowKind; id: string } | null>(null);
-  const [menu, setMenu] = useState<(SidebarMenuAnchor & { kind: RowKind }) | null>(null);
+  const [menu, setMenu] = useState<(SidebarMenuAnchor & { kind: RowKind | "limit" }) | null>(null);
   const dismissMenu = useCallback(() => setMenu(null), []);
   const menuTarget = menu?.kind === "conversation" && conversations.find(c => c.id === menu.id);
   const projectTarget = menu?.kind === "project" && projects.find(p => p.id === menu.id);
+  const limitTarget = menu?.kind === "limit" && projects.find(p => p.id === menu.id);
   const [forking, setForking] = useState(false);
   const [forkError, setForkError] = useState("");
   const activity = useAppStore(selectBackgroundActivity);
@@ -205,8 +216,9 @@ export const Sidebar: React.FC = () => {
     const isActive = conv.id === activeConversationId;
     const isEditing = editing?.kind === "conversation" && editing.id === conv.id;
     const menuOpen = menu?.kind === "conversation" && menu.id === conv.id;
-    const waitingApproval = conv.status === "waiting_approval" || activity.waitingApproval.has(conv.id);
-    const isSessionRunning = conv.status === "running" || activity.running.has(conv.id);
+    const status = sidebarActivity(conv, activity);
+    const waitingApproval = status === "waiting_approval";
+    const isSessionRunning = status === "running";
     const unread = conv.unreadCompletion && !isSessionRunning && !waitingApproval;
 
     return (
@@ -273,9 +285,16 @@ export const Sidebar: React.FC = () => {
     const isEditing = editing?.kind === "project" && editing.id === project.id;
     const isOpen = !project.collapsed;
     const menuOpen = menu?.kind === "project" && menu.id === project.id;
+    const limitOpen = limitTarget && limitTarget.id === project.id;
+    const compact = !!project.compactSessions;
+    const compactLabel = compact ? t.sidebar.restoreSessions : t.sidebar.compactSessions;
+    const folderLabel = isOpen ? t.sidebar.collapseProject : t.sidebar.expandProject;
+    const visible = visibleProjectSessions(bucket.unpinned, project, activity);
+    const hiddenUnread = visible.length < bucket.unpinned.length &&
+      bucket.unpinned.some(c => c.unreadCompletion && !visible.includes(c));
     const activate = () => {
-      void selectProject(project.id);
       if (project.collapsed) toggleProjectCollapse(project.id);
+      void selectProject(project.id);
     };
 
     return (
@@ -301,44 +320,72 @@ export const Sidebar: React.FC = () => {
                 e.stopPropagation();
                 toggleProjectCollapse(project.id);
               }}
-              aria-label={isOpen ? "Collapse project" : "Expand project"}
-              className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+              aria-label={folderLabel}
+              aria-expanded={isOpen}
+              title={folderLabel}
+              className="relative flex h-6 shrink-0 items-center gap-2 rounded px-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
             >
-              {isOpen ? (
-                <ChevronDown className="h-3 w-3" />
-              ) : (
-                <ChevronRight className="h-3 w-3" />
+              {isOpen ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
+              {isOpen ? <FolderOpen className="size-3.5" /> : <Folder className="size-3.5" />}
+              {hiddenUnread && (
+                <span title={t.sidebar.unreadCompletion} className="absolute right-0 top-1 size-1.5 rounded-full bg-blue-500 dark:bg-blue-400" />
               )}
             </button>
-            {isOpen ? (
-              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-            ) : (
-              <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-            )}
             {isEditing
               ? renameInput(project.name, (name) => renameProject(project.id, name))
               : <span className="truncate font-medium">{project.name}</span>}
           </div>
 
-          <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
+          {!isEditing && <div className="flex shrink-0 items-center gap-0.5 text-[var(--text-muted)] group-hover:text-[var(--text-secondary)] group-focus-within:text-[var(--text-secondary)]">
+            <button
+              type="button"
+              aria-label={t.sidebar.sessionLimit}
+              aria-haspopup="menu"
+              aria-expanded={!!limitOpen}
+              title={`${t.sidebar.sessionLimit} · ${project.sessionLimit ?? t.sidebar.allSessions}`}
+              className={`${projectAction} ${limitOpen || (project.sessionLimit && !compact) ? selectedAction : ""}`}
+              onClick={event => {
+                event.stopPropagation();
+                if (limitOpen) return dismissMenu();
+                const row = event.currentTarget;
+                const rect = row.getBoundingClientRect();
+                setMenu({ kind: "limit", id: project.id, row, x: rect.left + rect.width / 2, y: rect.bottom + 4 });
+              }}
+            >
+              <ListOrdered aria-hidden className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label={compactLabel}
+              aria-pressed={compact}
+              title={compactLabel}
+              className={`${projectAction} ${compact ? selectedAction : ""}`}
+              onClick={event => {
+                event.stopPropagation();
+                setProjectSessionView(project.id, project.sessionLimit, !compact);
+              }}
+            >
+              {compact ? <ChevronsUpDown aria-hidden className="size-3.5" /> : <ChevronsDownUp aria-hidden className="size-3.5" />}
+            </button>
             <button
               type="button"
               title={t.sidebar.newConversationInProject}
+              aria-label={t.sidebar.newConversationInProject}
               onClick={(e) => {
                 e.stopPropagation();
                 createConversation(project.id);
               }}
-              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+              className={projectAction}
             >
               <Plus className="h-3.5 w-3.5" />
             </button>
-          </div>
+          </div>}
         </div>
 
         {/* Conversations inside Project */}
         {isOpen && (
           <div className="mt-0.5 space-y-0.5">
-            {bucket.unpinned.map((conv) => renderConversationRow(conv, true))}
+            {visible.map((conv) => renderConversationRow(conv, true))}
 
             {bucket.pinnedCount > 0 && bucket.unpinned.length === 0 && (
               <button
@@ -459,6 +506,30 @@ export const Sidebar: React.FC = () => {
         </div>
       </div>
 
+      {menu && limitTarget && (
+        <SidebarMenu anchor={menu} label={t.sidebar.sessionLimit} dismiss={dismissMenu}>
+          <div className="px-2 py-1 text-[11.5px] text-[var(--text-secondary)]">{t.sidebar.sessionLimit}</div>
+          <div className="flex gap-0.5">
+            {[...PROJECT_SESSION_LIMITS, undefined].map(limit => (
+              <button
+                key={limit ?? "all"}
+                type="button"
+                role="menuitemradio"
+                aria-checked={limitTarget.sessionLimit === limit}
+                tabIndex={-1}
+                className="h-7 flex-1 rounded-md text-[var(--text-secondary)] tabular-nums outline-none hover:bg-[var(--bg-hover)] focus-visible:ring-1 focus-visible:ring-[var(--border-focus)] aria-checked:bg-[var(--bg-active)] aria-checked:font-medium aria-checked:text-[var(--text-primary)]"
+                onClick={() => {
+                  setProjectSessionView(limitTarget.id, limit);
+                  dismissMenu();
+                  menu.row.focus({ preventScroll: true });
+                }}
+              >
+                {limit ?? t.sidebar.allSessions}
+              </button>
+            ))}
+          </div>
+        </SidebarMenu>
+      )}
       {menu && projectTarget && (
         <SidebarMenu
           anchor={menu}

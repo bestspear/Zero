@@ -67,7 +67,9 @@ await withRelay(async ({ url, request, received, script }) => {
         assert.ok(Math.abs(btn.y - row.buttons[0].y) <= 1, "buttons on different rows " + info);
         assert.ok(btn.left >= edge - 0.5 && btn.right <= row.right + 0.5, "overlap or clipping " + info);
         assert.ok(btn.width >= 24 && btn.height >= 24 && btn.hit, "unusable control " + info);
-        if (labels !== undefined && [...selectors, "queue", "steer"].includes(btn.name)) {
+        if (btn.name === "steer") {
+          assert.ok(btn.icon && !btn.text && btn.width === btn.height, "Steer should be a square icon button " + info);
+        } else if (labels !== undefined && [...selectors, "queue"].includes(btn.name)) {
           assert.equal(btn.text, labels, "unexpected label visibility " + info);
           if (!labels) assert.ok(btn.icon, "missing compact icon " + info);
         }
@@ -118,10 +120,14 @@ await withRelay(async ({ url, request, received, script }) => {
     await draft(page).fill(pending);
     const busy = ["steer", "queue", "stop"];
     await check(busy, false);
+    const steer = button(toolbar, "插队");
+    assert.match(await steer.getAttribute("title"), /插队.*(⌘↵|Ctrl\+Enter)/);
+    assert.ok((await steer.getAttribute("aria-keyshortcuts")).split(" ").includes(shortcut + "+Enter"));
     await capture("compact-running");
     await page.getByTitle("Switch to English").click();
     await button(page, "Settings").waitFor();
     await check(busy, false);
+    assert.match(await button(toolbar, "Steer").getAttribute("title"), /Steer/);
     await page.getByTitle("切换为简体中文").click();
     await button(page, "设置").waitFor();
     await page.keyboard.press(shortcut + "+b");

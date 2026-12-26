@@ -45,6 +45,11 @@ await withRelay(async ({ url, received, request }) => {
     await drag(1, 2);
     const reordered = ["queue-charlie", "queue-bravo", "queue-alpha"];
     await expectOrder(reordered);
+    const steer = rows.first().getByRole("button", { name: "插队", exact: true });
+    assert.match(await steer.getAttribute("title"), /插队/);
+    assert.equal((await steer.textContent()).trim(), "");
+    assert.ok(await steer.locator("svg").isVisible());
+    assert.equal(await steer.evaluate(btn => document.getElementById(btn.getAttribute("aria-describedby"))?.textContent), reordered[0]);
     assert.equal(received.length, 1);
     assert.equal(current.closed, false);
     console.log("PASS queue handles move prompts by keyboard and pointer in both directions, Escape cancels a drag");

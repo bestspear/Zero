@@ -12,10 +12,10 @@ export interface SidebarMenuAnchor {
 interface Props {
   anchor: SidebarMenuAnchor;
   label: string;
-  actions: { label: string; icon: LucideIcon; run: () => void; busy?: boolean }[];
+  actions?: { label: string; icon: LucideIcon; run: () => void; busy?: boolean }[];
   children?: ReactNode;
-  deleteLabel: string;
-  onDelete: () => void;
+  deleteLabel?: string;
+  onDelete?: () => void;
   dismiss: () => void;
 }
 
@@ -26,17 +26,21 @@ export function SidebarMenu({ anchor, label, actions, children, deleteLabel, onD
   useLayoutEffect(() => {
     const el = menu.current!;
     // A full-view native browser sits on top of the renderer outside the sidebar.
-    const sidebar = fullBrowser ? anchor.row.closest("aside")?.getBoundingClientRect() : undefined;
+    const trigger = anchor.row instanceof HTMLButtonElement ? anchor.row : null;
+    const sidebar = fullBrowser || trigger ? anchor.row.closest("aside")?.getBoundingClientRect() : undefined;
     const right = sidebar?.right ?? window.innerWidth;
     el.style.maxWidth = (sidebar?.width ?? window.innerWidth) - 16 + "px";
     const { width, height } = el.getBoundingClientRect();
-    const left = Math.min(anchor.x, right - width - 8);
-    const top = anchor.y + height + 8 > window.innerHeight ? anchor.y - height : anchor.y;
+    const left = Math.min(trigger ? anchor.x - width / 2 : anchor.x, right - width - 8);
+    const above = trigger ? trigger.getBoundingClientRect().top - 4 : anchor.y;
+    const top = anchor.y + height + 8 > window.innerHeight ? above - height : anchor.y;
     el.style.left = Math.max(8, left) + "px";
     el.style.top = Math.max(8, top) + "px";
-    el.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true });
+    const selected = trigger && el.querySelector<HTMLButtonElement>('button[aria-checked="true"]');
+    (selected || el.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus({ preventScroll: true });
 
     const outside = (event: PointerEvent) => {
+      if (trigger?.contains(event.target as Node)) return; // The button toggles its own menu.
       if (!el.contains(event.target as Node)) dismiss();
     };
     document.addEventListener("pointerdown", outside, true);
@@ -90,7 +94,7 @@ export function SidebarMenu({ anchor, label, actions, children, deleteLabel, onD
       style={{ boxShadow: "var(--shadow-popover)" }}
       className="no-drag fixed z-40 w-max min-w-48 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 text-[12.5px]"
     >
-      {actions.map(({ label, icon: Icon, run, busy }) => (
+      {actions?.map(({ label, icon: Icon, run, busy }) => (
         <button
           key={label}
           type="button"
@@ -107,8 +111,8 @@ export function SidebarMenu({ anchor, label, actions, children, deleteLabel, onD
           {label}
         </button>
       ))}
-      {children ?? <div className="my-1 border-t border-[var(--border-subtle)]" />}
-      <button
+      {children ?? (onDelete && <div className="my-1 border-t border-[var(--border-subtle)]" />)}
+      {onDelete && <button
         type="button"
         role="menuitem"
         tabIndex={-1}
@@ -120,7 +124,7 @@ export function SidebarMenu({ anchor, label, actions, children, deleteLabel, onD
       >
         <Trash2 aria-hidden className="size-3.5 shrink-0" />
         {deleteLabel}
-      </button>
+      </button>}
     </div>
   );
 }

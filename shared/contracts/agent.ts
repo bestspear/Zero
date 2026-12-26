@@ -34,6 +34,8 @@ export interface WorkspaceInfo {
   name: string;
 }
 
+export const PROJECT_SESSION_LIMITS = [5, 10, 20, 50] as const;
+
 export interface Project {
   id: string;
   name: string;
@@ -41,6 +43,8 @@ export interface Project {
   path: string;
   isDefault?: boolean;
   collapsed?: boolean;
+  sessionLimit?: (typeof PROJECT_SESSION_LIMITS)[number];
+  compactSessions?: boolean;
   createdAt: number;
 }
 

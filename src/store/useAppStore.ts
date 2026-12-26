@@ -1,6 +1,6 @@
 import { selectModel } from "../../shared/modelSelection";
 import { hasUnresolvedPlan, parsePlanStepStatus } from "../../shared/planning";
-import { CONVERSATION_TITLE_COLORS } from "../../shared/contracts/agent";
+import { CONVERSATION_TITLE_COLORS, PROJECT_SESSION_LIMITS } from "../../shared/contracts/agent";
 import { computeCompactionTriggerTokens, MAX_CONTEXT_WINDOW_TOKENS } from "../../shared/compaction";
 import { create } from "zustand";
 import {
@@ -1013,6 +1013,8 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
           nameIsCustom: p.nameIsCustom === true,
           isDefault,
           collapsed: Boolean(p.collapsed),
+          sessionLimit: PROJECT_SESSION_LIMITS.find(limit => limit === p.sessionLimit),
+          compactSessions: p.compactSessions === true,
           createdAt:
             typeof p.createdAt === "number" && Number.isFinite(p.createdAt)
               ? p.createdAt
@@ -1542,6 +1544,7 @@ interface AppState {
   selectProject: (projectId: string) => Promise<void>;
   renameProject: (projectId: string, name: string) => void;
   toggleProjectCollapse: (projectId: string) => void;
+  setProjectSessionView: (projectId: string, limit: Project["sessionLimit"], compact?: boolean) => void;
   removeProject: (projectId: string) => void;
   loadDir: (relPath?: string) => Promise<void>;
   toggleDir: (relPath: string) => Promise<void>;
@@ -2579,6 +2582,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({
       projects: s.projects.map((p) =>
         p.id === projectId ? { ...p, collapsed: !p.collapsed } : p
+      ),
+    }));
+  },
+
+  setProjectSessionView: (projectId, sessionLimit, compactSessions = false) => {
+    set((s) => ({
+      projects: s.projects.map((p) =>
+        p.id === projectId ? { ...p, collapsed: false, sessionLimit, compactSessions } : p
       ),
     }));
   },

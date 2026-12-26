@@ -19,7 +19,7 @@ await build({
   bundle: true, platform: "node", outfile,
 });
 const { useAppStore: store, watchTaskCompletions } = createRequire(import.meta.url)(outfile);
-const { createSidebarSelector, activeSessionInfo, selectBackgroundActivity } = createRequire(import.meta.url)(outfile);
+const { createSidebarSelector, activeSessionInfo, selectBackgroundActivity, visibleProjectSessions } = createRequire(import.meta.url)(outfile);
 const state = store.getState;
 const main = () => state().conversations.find(c => c.id === "main");
 const last = () => main().messages.at(-1);
@@ -70,6 +70,22 @@ function observeCompletions(t) {
   t.after(watchTaskCompletions(task => notices.push(task)));
   return notices;
 }
+
+test("compact project view keeps foreground, approval and background work plus two idle chats in input order", () => {
+  const rows = ["running", "recent", "approval", "previous", "older", "command", "subagent"].map(id => ({
+    id, status: id === "approval" ? "waiting_approval" : id === "running" ? "running" : "idle",
+  }));
+  const activity = selectBackgroundActivity({
+    runningTasks: [{ status: "running", callbackSessionId: "command" }],
+    subagentsById: { worker: { status: "running", id: "worker", parentConversationId: "subagent", messages: [] } },
+  });
+  const view = project => visibleProjectSessions(rows, project, activity).map(row => row.id);
+  assert.deepEqual(view({ sessionLimit: 5 }), ["running", "recent", "approval", "previous", "older"]);
+  assert.deepEqual(view({ compactSessions: true, sessionLimit: 5 }),
+    ["running", "recent", "approval", "previous", "command", "subagent"]);
+  assert.deepEqual(view({ collapsed: true, compactSessions: true }), []);
+  assert.equal(visibleProjectSessions(rows, {}, activity), rows);
+});
 
 test("each background completion stays unread until that conversation is viewed", t => {
   const notices = observeCompletions(t);

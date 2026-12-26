@@ -1,5 +1,5 @@
 import { shallow } from "zustand/vanilla/shallow";
-import type { Conversation, SubagentViewState, TrackedTaskSnapshot } from "../types/agent";
+import type { Conversation, Project, SubagentViewState, TrackedTaskSnapshot } from "../types/agent";
 import { backgroundActivity } from "./conversationActivity";
 import { getConversationUserOrderTime } from "./useAppStore";
 
@@ -17,6 +17,22 @@ export function activeSessionInfo(state: { conversations: Conversation[]; active
 export type SidebarSession = Pick<Conversation,
   "id" | "title" | "titleColor" | "unreadCompletion" | "projectId" | "pinned" | "status" | "createdAt"
 > & { lastUserInputAt: number };
+
+type BackgroundActivity = ReturnType<typeof backgroundActivity>;
+
+export function sidebarActivity(row: SidebarSession, activity: BackgroundActivity) {
+  if (row.status === "waiting_approval" || activity.waitingApproval.has(row.id)) return "waiting_approval";
+  if (row.status === "running" || activity.running.has(row.id)) return "running";
+  return "idle";
+}
+
+// Input is already sorted by user activity. Live sessions never consume a recent slot.
+export function visibleProjectSessions(rows: SidebarSession[], project: Project, activity: BackgroundActivity) {
+  if (project.collapsed) return [];
+  if (!project.compactSessions) return project.sessionLimit ? rows.slice(0, project.sessionLimit) : rows;
+  let recent = 0;
+  return rows.filter(row => sidebarActivity(row, activity) !== "idle" || recent++ < 2);
+}
 
 export function createSidebarSelector() {
   let previous: Conversation[] | undefined;

@@ -27,6 +27,12 @@ export interface Messages {
     addProject: string;
     defaultProjectBadge: string;
     newConversationInProject: string;
+    collapseProject: string;
+    expandProject: string;
+    sessionLimit: string;
+    allSessions: string;
+    compactSessions: string;
+    restoreSessions: string;
     removeProject: string;
     removeDefault: string;
     pinnedCountInProject: (n: number) => string;
@@ -328,6 +334,12 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
       addProject: "添加项目",
       defaultProjectBadge: "默认",
       newConversationInProject: "在此项目下新建对话",
+      collapseProject: "收起项目",
+      expandProject: "展开项目",
+      sessionLimit: "显示对话数量",
+      allSessions: "全部",
+      compactSessions: "只显示运行中的对话和最近两条对话",
+      restoreSessions: "恢复原来的对话列表",
       removeProject: "删除项目",
       removeDefault: "删除默认空间",
       pinnedCountInProject: (n) => `${n} 条置顶对话`,
@@ -669,6 +681,12 @@ export const TRANSLATIONS: Record<Locale, Messages> = {
       addProject: "Add Project",
       defaultProjectBadge: "Default",
       newConversationInProject: "New conversation in this project",
+      collapseProject: "Collapse project",
+      expandProject: "Expand project",
+      sessionLimit: "Conversations shown",
+      allSessions: "All",
+      compactSessions: "Show active conversations and the two most recent others",
+      restoreSessions: "Restore previous conversation list",
       removeProject: "Delete project",
       removeDefault: "Delete default workspace",
       pinnedCountInProject: (n) =>

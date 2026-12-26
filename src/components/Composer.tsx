@@ -6,6 +6,7 @@ import {
   Brain,
   ChevronDown,
   Compass,
+  CornerDownLeft,
   Cpu,
   FileCode2,
   GripVertical,
@@ -23,6 +24,7 @@ import {
 } from "lucide-react";
 import {
   getDroppedFilePath,
+  isMacDesktop,
   searchWorkspaceFiles,
 } from "../services/desktopBridge";
 import { resolveConversationModel, useAppStore, useI18n } from "../store/useAppStore";
@@ -91,6 +93,9 @@ export const Composer = React.memo(function Composer() {
   const activePlan = activeConv?.currentPlan;
   const hasQueuedInput = pendingInterjections.length > 0 || queuedItems.length > 0;
   const isZh = locale === "zh-CN";
+  const steerLabel = isZh ? "插队" : "Steer";
+  const steerHint = isZh ? "立即插队，用这条消息引导当前任务" : "Steer the current task with this message";
+  const steerShortcut = isMacDesktop() ? "⌘↵" : "Ctrl+Enter";
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
@@ -589,15 +594,12 @@ export const Composer = React.memo(function Composer() {
                           onClick={() =>
                             void promoteQueuedToInterject(activeConversationId, item.id)
                           }
-                          title={
-                            isZh
-                              ? "立即插队注入当前运行，串联上下文并由 Agent 调整计划"
-                              : "Interject into the active run with full context continuity"
-                          }
-                          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-active)]"
+                          aria-label={steerLabel}
+                          aria-describedby={`queued-prompt-${item.id}`}
+                          title={steerHint}
+                          className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]"
                         >
-                          <Zap className="h-3 w-3 text-amber-400" />
-                          <span>{isZh ? "插队" : "Steer"}</span>
+                          <CornerDownLeft aria-hidden className="h-3.5 w-3.5" />
                         </button>
                       )}
                       <button
@@ -846,8 +848,8 @@ export const Composer = React.memo(function Composer() {
           placeholder={
             isBusy
               ? isZh
-                ? "运行中：回车排队待发，⌘↵ 立即插队引导..."
-                : "Running: Enter to queue, ⌘↵ to steer mid-run..."
+                ? `运行中：回车排队待发，${steerShortcut} 立即插队引导...`
+                : `Running: Enter to queue, ${steerShortcut} to steer mid-run...`
               : imageAttachments.length
                 ? isZh ? "输入与图片相关的问题，或直接发送图片…" : "Ask about these images or send them as they are…"
                 : t.composer.placeholder
@@ -1357,17 +1359,13 @@ export const Composer = React.memo(function Composer() {
                       type="button"
                       disabled={!!images.error || images.waiting}
                       data-composer-control="steer"
-                      aria-label={isZh ? "插队" : "Steer"}
+                      aria-label={steerLabel}
+                      aria-keyshortcuts="Meta+Enter Control+Enter"
                       onClick={() => void images.submit(true)}
-                      title={
-                        isZh
-                          ? "立即插队并串联上下文 (⌘↵)"
-                          : "Interject mid-run with context continuity (⌘↵)"
-                      }
-                      className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-active)]"
+                      title={`${steerHint} (${steerShortcut})`}
+                      className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-primary)] transition hover:bg-[var(--bg-active)] focus-visible:outline-2 focus-visible:outline-[var(--border-focus)] disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      <Zap className="h-3 w-3 text-amber-500 dark:text-amber-400" />
-                      <span>{isZh ? "插队" : "Steer"}</span>
+                      <CornerDownLeft aria-hidden className="h-4 w-4" />
                     </button>
                     <button
                       type="button"
