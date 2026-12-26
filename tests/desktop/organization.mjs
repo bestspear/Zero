@@ -39,7 +39,15 @@ await desktop(async ({ page: p, workspace }, restart) => {
   await p.getByTitle("切换为简体中文").click();
   await folder("常用空间").waitFor();
   assert.equal(await folder("个人项目").getAttribute("title"), workspace);
-  await folder("常用空间").click();
+  const otherProject = folder("常用空间");
+  const otherName = otherProject.getByText("常用空间", { exact: true });
+  await otherName.click();
+  await button(otherProject, "展开项目").waitFor();
+  assert.equal(await activeSessionRow(p).getAttribute("data-conversation-id"), active);
+  await otherName.click();
+  await button(otherProject, "收起项目").waitFor();
+  assert.equal(await draft(p).inputValue(), "草稿仍属于当前会话");
+  await otherProject.locator("..").locator("[data-conversation-id]").first().click();
   await p.locator("header").getByText("常用空间", { exact: true }).waitFor({ state: "attached" });
   assert.equal(readFileSync(join(workspace, "sample.txt"), "utf8"), "Local test token 7419");
   console.log("PASS project and default workspace aliases survive locale changes and restart without moving files or selecting another chat");

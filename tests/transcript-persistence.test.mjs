@@ -72,6 +72,27 @@ function profile(t, disk) {
 }
 
 for (const disk of [false, true]) {
+  test((disk ? "file" : "localStorage") + " never restores loop rounds from an earlier app launch", t => {
+    const p = profile(t, disk);
+    for (const [conversationId, loopRound] of [["main", 2], ["other", 50]]) {
+      const run = { conversationId, runId: "run-" + conversationId };
+      p.send("run_started", run);
+      p.send("context_updated", { ...run, loopRound, breakdown: { totalTokens: 100 } });
+      if (conversationId === "main") p.send("run_completed", run);
+    }
+    const rounds = store => store.getState().conversations.map(c => c.loopRound);
+    p.close();
+    assert.deepEqual(rounds(p.renderer), [2, 50], "saving must not mutate live conversations");
+    const saved = JSON.parse(p.bytes());
+    assert.ok(saved.conversations.every(c => !Object.hasOwn(c, "loopRound")));
+    // Older builds persisted this field on both completed and interrupted sessions.
+    for (const c of saved.conversations) c.loopRound = 99;
+    p.replace(JSON.stringify(saved));
+    const restored = p.boot();
+    assert.deepEqual(rounds(restored), [undefined, undefined]);
+    assert.equal(restored.getState().conversations[0].messages[0].content, "first question");
+  });
+
   test((disk ? "file" : "localStorage") + " keeps full recent tool outputs, diffs and inline prompts after restart", t => {
     const p = profile(t, disk);
     p.send("run_started", { conversationId: "other", runId: "background" });

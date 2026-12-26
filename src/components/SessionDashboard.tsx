@@ -166,7 +166,7 @@ function SessionMetrics({ conversation }: Pick<Props, "conversation">) {
   const round = conversation.loopRound;
   const roundText = round
     ? (zh ? `第 ${round} 轮` : `Round ${round}`)
-    : active ? (zh ? "准备中" : "Starting") : "—";
+    : active ? (zh ? "准备中" : "Starting") : (zh ? "0 轮" : "0 rounds");
   const locale = zh ? "zh-CN" : "en-US";
   const number = (n: number) => n.toLocaleString(locale);
   const tokenFormatter = new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 6 });

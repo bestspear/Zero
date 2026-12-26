@@ -479,6 +479,8 @@ function conversationsForStorage(conversations: Conversation[]): Conversation[] 
   return conversations.map((c) => ({
     ...c,
     liveRetry: undefined,
+    // Only a still-running primary task can restore its round on renderer reload.
+    loopRound: undefined,
     messages: c.messages.map((m) => {
       if (m.role !== "user" || !m.attachments.length) return m;
       const cleanAtts = stripAttachmentPreviewUrls(m.attachments);
@@ -1084,7 +1086,6 @@ function loadPersistedWorkspace(defaultPath: string, locale: Locale): PersistedW
             !Object.values(TRANSLATIONS).some(t => t.store.newConversationTitle === c.title)),
           titleColor: CONVERSATION_TITLE_COLORS.find(color => color === c.titleColor),
           ...(c.unreadCompletion === true ? { unreadCompletion: true } : {}),
-          loopRound: Number.isSafeInteger(c.loopRound) && (c.loopRound ?? 0) > 0 ? c.loopRound : undefined,
           workspacePath,
           pinned: Boolean(c.pinned),
           createdAt: safeCreatedAt,

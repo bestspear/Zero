@@ -64,7 +64,6 @@ export const Sidebar: React.FC = () => {
 
   const projects = useAppStore((s) => s.projects);
   const activeProjectId = useAppStore((s) => s.activeProjectId);
-  const selectProject = useAppStore((s) => s.selectProject);
   const renameProject = useAppStore((s) => s.renameProject);
   const toggleProjectCollapse = useAppStore((s) => s.toggleProjectCollapse);
   const setProjectSessionView = useAppStore((s) => s.setProjectSessionView);
@@ -292,10 +291,15 @@ export const Sidebar: React.FC = () => {
     const visible = visibleProjectSessions(bucket.unpinned, project, activity);
     const hiddenUnread = visible.length < bucket.unpinned.length &&
       bucket.unpinned.some(c => c.unreadCompletion && !visible.includes(c));
-    const activate = () => {
-      if (project.collapsed) toggleProjectCollapse(project.id);
-      void selectProject(project.id);
-    };
+    const folderIcon = (
+      <span className="relative flex h-6 shrink-0 items-center gap-2 px-0.5 text-[var(--text-muted)] group-hover:text-[var(--text-secondary)]">
+        {isOpen ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
+        {isOpen ? <FolderOpen className="size-3.5" /> : <Folder className="size-3.5" />}
+        {hiddenUnread && (
+          <span title={t.sidebar.unreadCompletion} className="absolute right-0 top-1 size-1.5 rounded-full bg-blue-500 dark:bg-blue-400" />
+        )}
+      </span>
+    );
 
     return (
       <div key={project.id} className="mb-2.5">
@@ -303,38 +307,33 @@ export const Sidebar: React.FC = () => {
         <div
           data-project-id={project.id}
           aria-label={project.name}
-          {...rowActions("project", project.id, activate, isEditing)}
+          {...rowActions("project", project.id, () => toggleProjectCollapse(project.id), isEditing)}
           title={project.path}
           className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded-lg px-1.5 py-1.5 text-[13px] transition-colors focus-visible:outline-1 focus-visible:outline-[var(--border-focus)] ${
             menuOpen ? "ring-1 ring-inset ring-[var(--border-focus)]" : ""
           } ${
             isActiveProj
-              ? "text-[var(--text-primary)]"
+              ? "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           }`}
         >
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          {isEditing ? (
+            <>
+              {folderIcon}
+              {renameInput(project.name, (name) => renameProject(project.id, name))}
+            </>
+          ) : (
             <button
               type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleProjectCollapse(project.id);
-              }}
               aria-label={folderLabel}
+              aria-description={project.name}
               aria-expanded={isOpen}
-              title={folderLabel}
-              className="relative flex h-6 shrink-0 items-center gap-2 rounded px-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+              className="flex h-6 min-w-0 flex-1 items-center gap-1.5 rounded text-left focus-visible:outline-1 focus-visible:outline-[var(--border-focus)]"
             >
-              {isOpen ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
-              {isOpen ? <FolderOpen className="size-3.5" /> : <Folder className="size-3.5" />}
-              {hiddenUnread && (
-                <span title={t.sidebar.unreadCompletion} className="absolute right-0 top-1 size-1.5 rounded-full bg-blue-500 dark:bg-blue-400" />
-              )}
+              {folderIcon}
+              <span className="truncate font-medium">{project.name}</span>
             </button>
-            {isEditing
-              ? renameInput(project.name, (name) => renameProject(project.id, name))
-              : <span className="truncate font-medium">{project.name}</span>}
-          </div>
+          )}
 
           {!isEditing && <div className="flex shrink-0 items-center gap-0.5 text-[var(--text-muted)] group-hover:text-[var(--text-secondary)] group-focus-within:text-[var(--text-secondary)]">
             <button

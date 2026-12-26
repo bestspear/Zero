@@ -23,6 +23,8 @@ await withRelay(async ({ url, script, request, received }) => {
     assert.equal(await toggle.getAttribute("aria-expanded"), "true");
     assert.equal(await toggle.getAttribute("aria-pressed"), "false");
     assert.doesNotMatch(await panel.innerText(), /第\s*\d+\s*轮/);
+    const loopValue = "dt:has-text('Agent Loop') + dd";
+    assert.equal(await panel.locator(loopValue).innerText(), "0 轮");
     await draft(p).hover();
     await hidden();
     await toggle.press("Enter");
@@ -107,10 +109,17 @@ await withRelay(async ({ url, script, request, received }) => {
     ({ page: p } = await restart());
     await button(p.locator("header"), "Session dashboard").hover();
     const restored = p.getByRole("region", { name: "Session dashboard" });
-    await restored.getByText(/Last run · Round 2/).waitFor();
     await restored.getByText("0.042298M", { exact: true }).waitFor();
+    assert.equal(await restored.locator(loopValue).innerText(), "0 rounds");
     assert.equal(received.length, 2);
-    console.log("PASS last loop iteration stays with its original conversation and never leaks into a new chat");
+    script.push({ silent: true });
+    await send(p, "重启后继续");
+    const next = await request(3);
+    await button(p.locator("header"), "Session dashboard").hover();
+    await restored.locator(loopValue).filter({ hasText: /^Round 1$/ }).waitFor();
+    finishStream(next, 21_500, { content: "继续完成" });
+    await untilIdle(p);
+    console.log("PASS restart clears the loop counter, preserves cumulative usage and starts the next turn at round 1");
   });
 });
 

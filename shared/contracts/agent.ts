@@ -362,7 +362,7 @@ export interface Conversation {
   status: "idle" | "running" | "waiting_approval";
   liveFocus?: string;
   liveRetry?: ModelRetryState;
-  /** One-based step of the current or most recent primary run. */
+  /** Runtime-only, one-based step of the current or most recent primary run. */
   loopRound?: number;
   activeRunId?: string;
   /** Per-session selected provider ID (isolated from other sessions & global default) */
