@@ -111,6 +111,30 @@ test("each background completion stays unread until that conversation is viewed"
   assert.deepEqual(unread(), []);
 });
 
+test("closing during the notification delay preserves only unseen, finished conversations", t => {
+  global.window = Object.assign(new EventTarget(), global.window);
+  const notices = observeCompletions(t);
+  store.setState({
+    conversations: [main(), ...["first", "second", "worker"].map(id => ({ ...main(), id }))],
+    runningTasks: [{ kind: "command", callbackSessionId: "worker", status: "running" }],
+  });
+  const complete = conversationId => {
+    const run = { conversationId, runId: "close-" + conversationId };
+    event("run_started", run);
+    event("run_completed", { ...run, completedResponse: true });
+  };
+  complete("first");
+  complete("second");
+  complete("main");
+  complete("worker");
+  const unread = () => state().conversations.filter(c => c.unreadCompletion).map(c => c.id);
+  assert.deepEqual(unread(), []);
+  window.dispatchEvent(new Event("beforeunload"));
+  assert.deepEqual(unread(), ["first", "second"]);
+  t.mock.timers.tick(250);
+  assert.deepEqual(notices, []);
+});
+
 test("a short visit during the notification delay counts, a covered chat remains unseen", t => {
   observeCompletions(t);
   store.setState({ conversations: [main(), { ...main(), id: "other" }], activeConversationId: "other" });
